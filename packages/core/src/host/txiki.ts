@@ -2,7 +2,36 @@
 // bun:ffi. txiki.js's own tjs:ffi takes 64-bit integers as numbers and `ptr` only as a TypedArray,
 // so raw addresses go as u64 numbers there; the Android host's takes them as bun:ffi does.
 import { bunDefinitions, txikiDefinitions, txikiWide, widenFunctions } from "./ffi-types.ts";
-import type { HostLibrary, RawDefinitions, RuntimeHost } from "./types.ts";
+import type { HostLibrary, HostThreads, RawDefinitions, RuntimeHost } from "./types.ts";
+
+interface TxikiScope {
+  /** Defined in a Worker only. */
+  postMessage?: unknown;
+  close?: () => void;
+  Worker: new (specifier: string) => unknown;
+  /** The app's bundle as a file a Worker loads, extracted by the prelude of a macOS executable (txiki-build.ts). */
+  __tarveWorkerEntry?: string;
+}
+
+/**
+ * txiki.js's Workers use the process's descriptors themselves and, as web Workers, live until
+ * closed: a macOS app's ends once the app is done (src/main-thread.ts).
+ */
+function txikiThreads(): HostThreads {
+  const scope = globalThis as unknown as TxikiScope;
+  return {
+    get isMain() { return typeof scope.postMessage !== "function"; },
+    start() {
+      const entry = scope.__tarveWorkerEntry;
+      if (!entry) throw new Error("This txiki.js executable holds no app bundle for a Worker: build it with tarve build --runtime txiki --target darwin-*.");
+      // An error the Worker ends with is printed there, and ends the native loop with 1 (tarve_main_attach).
+      new scope.Worker(entry);
+      return { exitCode: loopCode => Promise.resolve(loopCode) };
+    },
+    ownStdio() {},
+    close: () => scope.close!(),
+  };
+}
 
 /** What the prelude (txiki/prelude.ts, android/prelude.ts) publishes as __tarveTxikiFfi. */
 export interface TxikiFfi {
@@ -34,5 +63,7 @@ export function createTxikiHost(ffi: TxikiFfi, tjs: { readonly version?: unknown
     isSingleExecutable: () => false,
     pacedGc: undefined,
     fullGc: () => null,
+    // Android's QuickJS host runs beside the activity's own main thread.
+    threads: txiki ? txikiThreads() : undefined,
   };
 }

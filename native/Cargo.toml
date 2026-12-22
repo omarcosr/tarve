@@ -185,11 +185,19 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5.2"
 objc2_06 = { package = "objc2", version = "0.6" }
+# Whether a window without a title bar is zoomed (src/runtime/window_chrome.rs); winit's.
+objc2-app-kit = { version = "0.2.2", features = ["NSResponder", "NSScreen", "NSView", "NSWindow"] }
 # VoiceOver: AccessKit's NSAccessibility adapter (accesskit_macos), subclassing winit's view.
 # Unpatched, unlike Windows' and AT-SPI's: it exposes no set size, and it passes focus
 # asked of a disabled node on to the app.
 accesskit = { version = "=0.25.2", features = ["serde"] }
 accesskit_winit = { version = "=0.34.0", default-features = false, features = ["rwh_06"] }
+# The main thread's loop (src/bridge/main_loop.rs): pthread_main_np, and the kqueue that forwards
+# SIGINT and SIGTERM to the app; in the tree already (winit).
+libc = "0.2"
+# A redraw asked for off the main thread (src/window_ext.rs): queued on the main queue; in the
+# tree already (objc2 0.6).
+dispatch2 = "0.3"
 
 # src/net/tests.rs: a certificate authority made for each run, trusted by no real store.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
@@ -363,6 +371,11 @@ arboard = { path = "vendor/arboard" }
 [[example]]
 name = "qjs_host"
 required-features = ["qjs-prototype"]
+
+# macOS: owns main(), as the window runs on the process main thread (tests/main_thread.rs).
+[[test]]
+name = "main_thread"
+harness = false
 
 [profile.dev]
 opt-level = 1

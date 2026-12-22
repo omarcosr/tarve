@@ -256,6 +256,7 @@ async function bundleForTxiki(options: BuildOptions, target: BuildTarget, define
       ...META_DEFINE,
       "import.meta.dirname": "globalThis.__tarveDirname",
       TARVE_TXIKI_PLATFORM: JSON.stringify(config.platform),
+      TARVE_TXIKI_ARCH: JSON.stringify(target.endsWith("-arm64") ? "arm64" : "x64"),
       TARVE_TXIKI_NATIVE_NAME: JSON.stringify(config.nativeName),
     },
   }, temporary);

@@ -772,6 +772,22 @@ fn release_app_bar(hwnd: usize) {
 #[cfg(all(test, target_os = "windows"))]
 mod app_bar_tests;
 
+/// Asks for a redraw of the window, if it is still open, from any thread. Off the main thread,
+/// winit on macOS runs the request on the main thread and waits for it, which never happens
+/// while the main thread waits for the caller (a renderer joining its raster thread): there it
+/// goes on the main queue instead, which the window's loop runs.
+pub(crate) fn request_redraw(window: &std::sync::Weak<Window>) {
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::pthread_main_np() } == 0 {
+        let window = window.clone();
+        dispatch2::DispatchQueue::main().exec_async(move || request_redraw(&window));
+        return;
+    }
+    if let Some(window) = window.upgrade() {
+        window.request_redraw();
+    }
+}
+
 /// Releases the window's AppBar, if it is one; call before the window goes away.
 pub(crate) fn release_window(window: &Window) {
     #[cfg(target_os = "windows")]

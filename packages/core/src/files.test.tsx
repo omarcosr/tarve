@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { createDeviceRequests } from "./app/device";
@@ -126,10 +127,12 @@ describe("file services", () => {
 
   test("the app's identity names its config folder and Tarve's files in it, which move there from the package's folder that stays", async () => {
     const base = mkdtempSync(join(tmpdir(), "tarve-config-"));
-    const saved = { APPDATA: process.env.APPDATA, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, HOME: process.env.HOME };
+    const saved = { APPDATA: process.env.APPDATA, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
     process.env.APPDATA = base;
     process.env.XDG_CONFIG_HOME = base;
-    if (process.platform === "darwin") process.env.HOME = base;
+    const realOs = { ...os };
+    // Bun's os.homedir() keeps the home the process started with, whatever HOME says later.
+    if (process.platform === "darwin") mock.module("node:os", () => ({ ...realOs, homedir: () => base }));
     const config = process.platform === "darwin" ? join(base, "Library", "Application Support") : base;
     const notes = join(config, "dev.tarve_Notes");
     const old = join(config, "notes");
@@ -207,6 +210,7 @@ describe("file services", () => {
       app.close();
     } finally {
       useAppIdentity(undefined);
+      if (process.platform === "darwin") mock.module("node:os", () => realOs);
       for (const [name, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;

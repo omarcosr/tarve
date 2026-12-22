@@ -1,7 +1,7 @@
 //! Android: the NativeActivity entry point and the services desktop builds get from the OS.
 //!
 //! `android_main` owns the activity's looper, so the winit event loop runs on its thread
-//! (`run_on_main`, used by `tarve_start`). The app runs beside it on its own thread:
+//! (`crate::main_thread`, used by `tarve_start`). The app runs beside it on its own thread:
 //! a Go app built as `libtarveapp.so` (`TarveAndroidMain`), otherwise the JS bundle in
 //! the APK's `assets/tarve/app.js` on the embedded QuickJS-ng (`qjs.rs`). Both reach the
 //! native runtime through the same C ABI as Bun, Node.js and txiki.js on the desktop.
@@ -11,7 +11,7 @@ use jni::objects::{JObject, JString, JValue};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{BufRead, BufReader};
 use std::os::fd::FromRawFd;
-use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use winit::platform::android::activity::AndroidApp;
 
@@ -24,12 +24,6 @@ mod qjs;
 pub(crate) mod system_bars;
 
 static APP: OnceLock<AndroidApp> = OnceLock::new();
-static MAIN: OnceLock<Mutex<mpsc::Sender<MainJob>>> = OnceLock::new();
-
-enum MainJob {
-    Run(Box<dyn FnOnce() + Send>),
-    Finish,
-}
 
 pub(crate) fn app() -> Option<AndroidApp> {
     APP.get().cloned()
@@ -56,16 +50,6 @@ pub(crate) fn wake_loop() {
     }
 }
 
-/// Runs `job` on the android_main thread: winit polls the activity's looper there.
-pub(crate) fn run_on_main(job: impl FnOnce() + Send + 'static) -> Result<(), String> {
-    MAIN.get()
-        .ok_or("Tarve on Android starts from android_main (NativeActivity)")?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .send(MainJob::Run(Box::new(job)))
-        .map_err(|_| "The Android activity has finished".into())
-}
-
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     // winit builds one event loop per process, and the runtime one app. An activity
@@ -85,8 +69,14 @@ fn android_main(app: AndroidApp) {
     insets::attach();
     editor::attach();
     lifecycle::attach();
-    let (tx, rx) = mpsc::channel();
-    let _ = MAIN.set(Mutex::new(tx.clone()));
+    // winit polls the activity's looper on this thread: `tarve_start` hands the window here.
+    let main = match crate::main_thread::claim() {
+        Ok(main) => main,
+        Err(error) => {
+            log(LOG_ERROR, &format!("tarve: {error}"));
+            return;
+        }
+    };
     let guest = app;
     let spawned = std::thread::Builder::new()
         .name("tarve-app".into())
@@ -97,7 +87,7 @@ fn android_main(app: AndroidApp) {
             if let Err(message) = run_app(&guest) {
                 log(LOG_ERROR, &format!("tarve: {message}"));
             }
-            let _ = tx.send(MainJob::Finish);
+            crate::main_thread::finish(0);
         });
     if let Err(error) = spawned {
         log(
@@ -106,12 +96,7 @@ fn android_main(app: AndroidApp) {
         );
         return;
     }
-    while let Ok(job) = rx.recv() {
-        match job {
-            MainJob::Run(job) => job(),
-            MainJob::Finish => break,
-        }
-    }
+    main.run();
     // The app has ended: end the process with it, so the next launch starts clean
     // instead of finding the event loop and the native app already used.
     finish_activity();

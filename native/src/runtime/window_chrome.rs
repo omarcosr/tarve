@@ -51,7 +51,41 @@ pub(super) fn os_maximized(window: &Window) -> bool {
 
 #[cfg(not(target_os = "windows"))]
 pub(super) fn os_maximized(window: &Window) -> bool {
+    maximized(window)
+}
+
+/// Whether the window is maximized (winit's `is_maximized`).
+#[cfg(not(target_os = "macos"))]
+pub(super) fn maximized(window: &Window) -> bool {
     window.is_maximized()
+}
+
+/// AppKit calls no window without a title bar and a resize frame zoomed, so winit's
+/// `is_maximized` gives the window both for the call and takes them away again: its content view
+/// resizes twice, and each `Resized` that reads the state brings two more. Such a window is
+/// maximized when it fills its screen's visible frame, where zooming puts it.
+#[cfg(target_os = "macos")]
+pub(super) fn maximized(window: &Window) -> bool {
+    use objc2_app_kit::{NSView, NSWindowStyleMask};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    else {
+        return false;
+    };
+    // SAFETY: winit's view of this window, on the main thread that runs its event loop.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = view.window() else {
+        return false;
+    };
+    if ns_window
+        .styleMask()
+        .contains(NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable)
+    {
+        return ns_window.isZoomed();
+    }
+    ns_window
+        .screen()
+        .is_some_and(|screen| ns_window.frame() == screen.visibleFrame())
 }
 
 /// DWM's open, close, minimize and restore animations for the window.

@@ -115,7 +115,10 @@ function stopHelper(folder: string): void {
 }
 const deltaOf = (version: string) => `App-${version}-${host}-from-`;
 
-describe("updates end to end", () => {
+// Delta updates and rollback are for Windows and Linux (README): `tarve release` refuses a delta
+// for darwin-*, and the rollback watchdog needs flock and setsid (util-linux), which macOS lacks.
+const darwin = process.platform === "darwin";
+describe.skipIf(darwin)(`updates end to end${darwin ? " (skipped: macOS updates replace the whole .app, with no delta or rollback)" : ""}`, () => {
   test("a bad delta falls back to the whole executable", async () => {
     publish("1.0.1", "1.0.0");
     const deltaFile = (JSON.parse(JSON.parse(readFileSync(join(out, "latest.json"), "utf8")).payload).platforms[host].deltas[0].url) as string;
