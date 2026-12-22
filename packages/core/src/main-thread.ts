@@ -117,7 +117,12 @@ export async function runOnMainThread(platform: string = process.platform): Prom
     return;
   }
   checked(symbols.tarve_main_claim(FORWARD_SIGNALS));
+  // `tarve dev`'s (supervise.ts restartOnChange): made when the app ends by an error it threw.
+  // Neither the app nor what it starts sees it.
+  const failure = process.env.TARVE_DEV_FAILURE;
+  if (failure !== undefined) delete process.env.TARVE_DEV_FAILURE;
   const worker = threads.start();
-  const code = checked(symbols.tarve_main_loop());
-  process.exit(await worker.exitCode(code));
+  const code = await worker.exitCode(checked(symbols.tarve_main_loop()));
+  if (failure && worker.threw?.()) (process.getBuiltinModule("node:fs") as typeof import("node:fs")).writeFileSync(failure, "");
+  process.exit(code);
 }

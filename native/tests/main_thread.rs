@@ -158,11 +158,29 @@ fn main() {
         "tarve_start before tarve_main_claim: {error}"
     );
     step("main: tarve_main_claim");
+    // As a JS app's main thread claims it: SIGINT and SIGTERM forwarded.
     assert_eq!(
-        unsafe { tarve_main_claim(0) },
+        unsafe { tarve_main_claim(1) },
         0,
         "tarve_main_claim: {}",
         last_error()
+    );
+    step("main: a child dies on SIGTERM");
+    // The forwarded signals' disposition is not the one a child the app starts gets across exec.
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("/bin/sleep starts");
+    // SAFETY: sends a signal to the child this test started and has not waited for.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let status = child.wait().expect("/bin/sleep ends");
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM),
+        "/bin/sleep after SIGTERM: {status}"
     );
     step("main: starting the app thread");
     let app = std::thread::spawn(|| {

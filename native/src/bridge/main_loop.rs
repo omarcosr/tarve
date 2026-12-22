@@ -257,9 +257,13 @@ mod signals {
         Err(os_error("no free socket path"))
     }
 
-    /// Has a thread wait on a kqueue for SIGINT and SIGTERM (it sees a signal the process
-    /// ignores) and for the app's thread to connect, then hand each signal to it; the signals
-    /// themselves are ignored.
+    /// What SIGINT and SIGTERM run while they are forwarded: nothing. Unlike SIG_IGN, which a child
+    /// the app starts would keep across exec, a handler goes back to the default action there.
+    extern "C" fn unhandled(_signal: libc::c_int) {}
+
+    /// Has a thread wait on a kqueue for SIGINT and SIGTERM (it sees every signal sent, whatever
+    /// handles it) and for the app's thread to connect, then hand each signal to it; the signals
+    /// themselves do nothing (`unhandled`).
     pub(super) fn forward() -> Result<(), String> {
         static FORWARDING: AtomicBool = AtomicBool::new(false);
         if FORWARDING.swap(true, Ordering::AcqRel) {
@@ -292,8 +296,18 @@ mod signals {
         };
         watch(listener.as_raw_fd() as usize, libc::EVFILT_READ)?;
         for signal in [libc::SIGINT, libc::SIGTERM] {
-            // SAFETY: sets a disposition; the kqueue still sees the signal.
-            unsafe { libc::signal(signal, libc::SIG_IGN) };
+            // SAFETY: installs a handler that touches nothing, from a zeroed local with an empty
+            // mask; SA_RESTART resumes what the signal interrupts. The kqueue still sees it.
+            let installed = unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = unhandled as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut())
+            };
+            if installed != 0 {
+                return Err(os_error(std::io::Error::last_os_error()));
+            }
             watch(signal as usize, libc::EVFILT_SIGNAL)?;
         }
         std::thread::Builder::new()

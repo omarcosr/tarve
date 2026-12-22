@@ -1,7 +1,7 @@
 import { fork, type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { context, build } from "esbuild";
 import { nativePath } from "#tarve/runtime";
@@ -192,13 +192,46 @@ export async function devRebuilds(options: BuildOptions, bundled: boolean): Prom
   };
 }
 
-/** `tarve dev` on macOS with Bun (cli.ts): the app's own modules, as esbuild resolves them for devRebuilds. */
-export async function bunDevRebuilds(entrypoint: string): Promise<DevRebuilds> {
-  return devRebuilds({
+/** What esbuild loads itself in bunDevRebuilds: its default loaders' extensions, and NODE_BUNDLE's. */
+const ESBUILD_LOADS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".json", ".css", ".txt", ...Object.keys(NODE_BUNDLE.loader)]);
+
+/**
+ * bunDevRebuilds' files Bun imports that esbuild has no loader for: one with an import attribute
+ * other than JSON's (`with { type: "toml" }`), or a file of another kind (TOML, YAML, WebAssembly;
+ * Bun's file loader takes the rest). Its bytes go into the output, so an edit of it restarts the
+ * app as an edit of a module does. A SQLite database's do not: it is the app's data, which it
+ * writes as it runs, and Bun's --hot reloads for none of those writes either.
+ */
+const bunOnlyImports: Plugin = {
+  name: "tarve-bun-only-imports",
+  setup(build) {
+    build.onResolve({ filter: /.*/ }, args => {
+      const type = args.with.type;
+      if (type === undefined || type === "json" || !(args.path.startsWith(".") || isAbsolute(args.path))) return undefined;
+      return { path: resolve(dirname(args.importer), args.path), namespace: "tarve-bun-import", pluginData: type };
+    });
+    build.onLoad({ filter: /.*/, namespace: "tarve-bun-import" }, args => args.pluginData === "sqlite"
+      ? { contents: "", loader: "empty" }
+      : { contents: readFileSync(args.path), loader: "binary", watchFiles: [args.path] });
+    build.onLoad({ filter: /.*/ }, args => ESBUILD_LOADS.has(extname(args.path).toLowerCase())
+      ? undefined
+      : { contents: readFileSync(args.path), loader: "binary", watchFiles: [args.path] });
+  },
+};
+
+/** The build bunDevRebuilds watches: the app's own modules, as esbuild resolves them. */
+export async function bunDevBuild(entrypoint: string): Promise<BuildOptions> {
+  return {
     entryPoints: [resolve(entrypoint)], outdir: join(tmpdir(), "tarve-bun-dev"), ...NODE_BUNDLE,
     packages: "external", external: ["bun", "bun:*"],
-    plugins: [fileImportAttributes, ...await frameworkPlugins(entrypoint)],
-  }, false);
+    // Last: a framework's plugin loads its own files first.
+    plugins: [...await frameworkPlugins(entrypoint), bunOnlyImports],
+  };
+}
+
+/** `tarve dev` on macOS with Bun (cli.ts): each rebuild of the app's modules that changed them restarts the app (devRebuilds). */
+export async function bunDevRebuilds(entrypoint: string): Promise<DevRebuilds> {
+  return devRebuilds(await bunDevBuild(entrypoint), false);
 }
 
 /** `tarve dev` on macOS with Node.js: each rebuild of the app's bundle that changed it restarts the app (devRebuilds). */
@@ -213,7 +246,7 @@ async function devNodeRestarting(entrypoint: string, execArgv: string[], args: r
     try {
       const env = { ...process.env, TARVE_DEV: "1", TARVE_NATIVE: nativePath(), TARVE_ENTRY: resolve(entrypoint) };
       return await runRelaunched(env => restartOnChange(
-        () => spawn(node, ["--disable-warning=ExperimentalWarning", ...execArgv, app, ...args], { stdio: "inherit", env }),
+        dev => spawn(node, ["--disable-warning=ExperimentalWarning", ...execArgv, app, ...args], { stdio: "inherit", env: { ...env, ...dev } }),
         rebuilds.changes,
       ), env);
     } finally {

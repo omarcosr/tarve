@@ -297,7 +297,7 @@ async function main(): Promise<number> {
     // it imports restarts it.
     const rebuilds = await bunDevRebuilds(app);
     try {
-      return await runRelaunched(env => restartOnChange(() => spawn(process.execPath, [...smol, ...preloads, app, ...appArgs], { stdio: "inherit", env }), rebuilds.changes), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" });
+      return await runRelaunched(env => restartOnChange(dev => spawn(process.execPath, [...smol, ...preloads, app, ...appArgs], { stdio: "inherit", env: { ...env, ...dev } }), rebuilds.changes), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" });
     } finally {
       await rebuilds.dispose();
     }

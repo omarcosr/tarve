@@ -362,3 +362,53 @@ test.skipIf(!hasNative || windows || !node)("a second SIGTERM to the Node.js CLI
   const exited = await exitCode(app, directory);
   expect({ log: readLog(directory), exited }).toEqual({ log: [...CLOSED, "exit 143"], exited: 143 });
 }, 60_000);
+
+// While native forwards SIGINT and SIGTERM to the app (macOS, native/src/bridge/main_loop.rs), a
+// child the app starts still gets their default action: /bin/sleep keeps what it was given.
+const CHILD_SIGTERM = `import { spawn } from "node:child_process";
+const child = spawn("/bin/sleep", ["30"], { stdio: "ignore" });
+const ended = new Promise(resolve => child.once("exit", (code, signal) => resolve(signal ?? code)));
+child.kill("SIGTERM");
+console.log("CHILD " + await ended);
+`;
+const BUN_CHILD_SIGTERM = `const child = Bun.spawn(["/bin/sleep", "30"], { stdio: ["ignore", "ignore", "ignore"] });
+child.kill("SIGTERM");
+await child.exited;
+console.log("CHILD " + (child.signalCode ?? child.exitCode));
+`;
+
+/** How its child ended, as the app `source` printed it, run by `command`; else what it wrote to stderr. */
+async function childEnd(source: string, command: (file: string, directory: string) => string[] | Promise<string[]>, env: Record<string, string> = {}): Promise<string> {
+  const directory = mkdtempSync(join(work, "child-signal-"));
+  directories.push(directory);
+  const file = join(directory, "app.ts");
+  writeFileSync(file, source);
+  const child = Bun.spawn(await command(file, directory), { cwd: directory, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  return stdout.split("\n").find(line => line.startsWith("CHILD ")) ?? stderr;
+}
+
+const bunApp = (file: string) => darwin ? [process.execPath, cli, "run", file] : [process.execPath, file];
+for (const [name, source, command] of [
+  ["Bun: Bun.spawn", BUN_CHILD_SIGTERM, bunApp],
+  ["Bun: node:child_process", CHILD_SIGTERM, bunApp],
+  ["Node.js: node:child_process", CHILD_SIGTERM, (file: string) => [process.execPath, cli, "run", file, "--runtime", "node"]],
+] as const) {
+  test.skipIf(!hasNative || windows || (name.startsWith("Node.js") && !hasNodeFfi))(`${name}: a child the app starts dies on SIGTERM`, async () => {
+    expect(await childEnd(source, command)).toBe("CHILD SIGTERM");
+  }, 120_000);
+}
+
+test.skipIf(!hasNative || windows || !txiki)("txiki.js: node:child_process: a child the app starts dies on SIGTERM", async () => {
+  const { buildTxiki } = await import("./txiki-build");
+  expect(await childEnd(CHILD_SIGTERM, async (file, directory) => {
+    const bundle = join(directory, "app.js");
+    process.env.TARVE_TXIKI_DEBUG = bundle;
+    try {
+      await buildTxiki({ entrypoint: file, outfile: join(directory, "child"), nativeLibrary: nativePath() });
+    } finally {
+      delete process.env.TARVE_TXIKI_DEBUG;
+    }
+    return [txiki!, "run", bundle];
+  }, { TARVE_NATIVE: nativePath() })).toBe("CHILD SIGTERM");
+}, 120_000);

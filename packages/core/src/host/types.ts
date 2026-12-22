@@ -48,6 +48,8 @@ export interface AppWorker {
    * Worker's own exit code where the runtime tells it, after an error it ended with is printed.
    */
   exitCode(loopCode: number): Promise<number>;
+  /** Once it ended: whether by an error it threw. Undefined where the runtime does not tell (txiki.js). */
+  threw?(): boolean;
 }
 
 /**

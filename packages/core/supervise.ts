@@ -53,13 +53,21 @@ export async function runRelaunched(run: (env: NodeJS.ProcessEnv) => Promise<num
 /**
  * `tarve dev` on macOS: the app runs in a Worker beside the native window (src/main-thread.ts),
  * which hot reloading cannot reach, so a change (`changes` calls what it is given) restarts it:
- * the app is asked to quit as by a stop signal (SIGTERM), then `start` runs again. Resolves with
- * the exit code of a run that ended without a change.
+ * the app is asked to quit as by a stop signal (SIGTERM), then `start` runs again. `start` gets the
+ * environment variables to add: TARVE_DEV_FAILURE names the file the app's process makes when the
+ * app ended by an error it threw (src/main-thread.ts). Such a run waits for the next change, as
+ * Bun's --hot and Node.js's reload stay up after an error, or for a stop signal, which ends it as
+ * the signal says. Resolves with the exit code of a run that ended without a change or an error.
  */
-export async function restartOnChange(start: () => ChildProcess, changes: (changed: () => void) => () => void): Promise<number> {
+export async function restartOnChange(start: (env: NodeJS.ProcessEnv) => ChildProcess, changes: (changed: () => void) => () => void, signals: Signals = process): Promise<number> {
+  const directory = mkdtempSync(join(tmpdir(), "tarve-dev-"));
+  const failure = join(directory, "failed");
   let child: ChildProcess | undefined;
   let changed = false;
+  /** While a run that failed waits: what the next change runs. */
+  let waiting: (() => void) | undefined;
   const stop = changes(() => {
+    if (waiting) return waiting();
     if (changed || !child) return;
     changed = true;
     child.kill("SIGTERM");
@@ -67,21 +75,35 @@ export async function restartOnChange(start: () => ChildProcess, changes: (chang
   try {
     for (;;) {
       changed = false;
-      const running = child = start();
+      rmSync(failure, { force: true });
+      const running = child = start({ TARVE_DEV_FAILURE: failure });
       const unsupervise = superviseStop(running);
       try {
         const code = await new Promise<number>((resolveCode, reject) => {
           running.once("error", reject);
           running.once("exit", (code, signal) => resolveCode(code ?? (signal ? 128 + constants.signals[signal] : 1)));
         });
-        if (!changed) return code;
+        if (!changed && !existsSync(failure)) return code;
       } finally {
         unsupervise();
+      }
+      if (!changed) {
+        console.log("tarve dev: the app failed; it starts again once you save a change");
+        const listeners: (readonly [string, () => void])[] = [];
+        const stoppedBy = await new Promise<string | undefined>(resolveStop => {
+          waiting = () => resolveStop(undefined);
+          for (const signal of [...SHARED, ...FORWARDED]) listeners.push([signal, () => resolveStop(signal)]);
+          for (const [signal, listener] of listeners) signals.on(signal, listener);
+        });
+        waiting = undefined;
+        for (const [signal, listener] of listeners) signals.off(signal, listener);
+        if (stoppedBy) return 128 + constants.signals[stoppedBy as keyof typeof constants.signals];
       }
       console.log("tarve dev: restarting");
     }
   } finally {
     stop();
+    rmSync(directory, { recursive: true, force: true });
   }
 }
 

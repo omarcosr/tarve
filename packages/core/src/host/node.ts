@@ -28,13 +28,17 @@ export function nodeThreads(entry: () => string, bun: boolean): HostThreads {
     get isMain() { return threads().isMainThread; },
     start() {
       const worker = new (threads().Worker)(entry(), { argv: process.argv.slice(2), ...(bun ? bunWorkerOptions(process.execArgv) : {}) });
+      let threw = false;
       const exited = new Promise<number>(resolve => {
-        worker.on("error", error => console.error(error));
+        worker.on("error", error => {
+          threw = true;
+          console.error(error);
+        });
         worker.on("exit", resolve);
       });
-      return { exitCode: () => exited };
+      return { exitCode: () => exited, threw: () => threw };
     },
-    ownStdio,
+    ownStdio: () => ownStdio(bun ? bunStdin : nodeStdin),
   };
 }
 
@@ -55,9 +59,9 @@ export function bunWorkerOptions(execArgv: readonly string[]): { preload: string
 
 /**
  * HostThreads.ownStdio: a Console over streams on descriptors 1 and 2, and `process.stdin` on
- * descriptor 0, made at its first use as a main thread's is.
+ * descriptor 0 (`stdin` makes it), made at its first use as a main thread's is.
  */
-function ownStdio(): void {
+function ownStdio(stdin: () => NodeJS.ReadStream): void {
   const fs = process.getBuiltinModule("node:fs") as typeof import("node:fs");
   const tty = process.getBuiltinModule("node:tty") as typeof import("node:tty");
   const { Writable } = process.getBuiltinModule("node:stream") as typeof import("node:stream");
@@ -70,14 +74,88 @@ function ownStdio(): void {
   }), { fd });
   const stdout = stream(1);
   const stderr = stream(2);
-  let stdin: NodeJS.ReadableStream | undefined;
+  let input: NodeJS.ReadStream | undefined;
   Object.defineProperty(process, "stdout", { value: stdout, configurable: true, enumerable: true });
   Object.defineProperty(process, "stderr", { value: stderr, configurable: true, enumerable: true });
-  Object.defineProperty(process, "stdin", {
-    get: () => stdin ??= tty.isatty(0) ? new tty.ReadStream(0) : fs.createReadStream("", { fd: 0, autoClose: false }),
-    configurable: true, enumerable: true,
-  });
+  Object.defineProperty(process, "stdin", { get: () => input ??= stdin(), configurable: true, enumerable: true });
   (globalThis as { console: unknown }).console = new Console({ stdout, stderr });
+}
+
+/** What a stream's reading state is to the runtime's own stdin (Node.js and Bun both reach into it). */
+interface StdinInternals {
+  _readableState: { reading: boolean };
+  _handle?: { reading: boolean; readStop(): number } | null;
+}
+
+/**
+ * Node.js: descriptor 0 as Node.js makes the main thread's `process.stdin`
+ * (lib/internal/bootstrap/switches/is_main_thread.js, getStdin): a terminal or a pipe through a
+ * handle that stops reading while the stream is paused, so that neither keeps the process alive
+ * then nor takes the keys typed for the shell; a file through a plain read stream.
+ */
+function nodeStdin(): NodeJS.ReadStream {
+  const fs = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+  const tty = process.getBuiltinModule("node:tty") as typeof import("node:tty");
+  const net = process.getBuiltinModule("node:net") as typeof import("node:net");
+  const stat = tty.isatty(0) ? undefined : fs.fstatSync(0);
+  const stdin = (stat === undefined
+    ? new tty.ReadStream(0)
+    : stat.isFIFO() || stat.isSocket()
+      ? new net.Socket({ fd: 0, readable: true, writable: false, manualStart: true } as ConstructorParameters<typeof net.Socket>[0])
+      : fs.createReadStream("", { fd: 0, autoClose: false })) as unknown as NodeJS.ReadStream & StdinInternals;
+  const stop = () => {
+    stdin._readableState.reading = false;
+    stdin._handle!.reading = false;
+    stdin._handle!.readStop();
+  };
+  // It starts paused: not reading.
+  if (stdin._handle) stop();
+  stdin.on("pause", () => process.nextTick(() => {
+    if (stdin._handle?.reading && !stdin.readableFlowing) stop();
+  }));
+  return stdin;
+}
+
+/**
+ * Bun: descriptor 0 read as Bun reads the main thread's `process.stdin`
+ * (src/js/builtins/ProcessObjectInternals.ts, getStdinStream), through Bun.stdin.stream(), whose
+ * reader a pause lets go of: a read left pending would keep the process alive and take the next
+ * key typed for the shell. The stream never closes the descriptor, which children share.
+ */
+function bunStdin(): NodeJS.ReadStream {
+  const fs = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+  const tty = process.getBuiltinModule("node:tty") as typeof import("node:tty");
+  const source = (globalThis as unknown as { Bun: { stdin: { stream(): ReadableStream<Uint8Array> } } }).Bun.stdin.stream();
+  const stdin = (tty.isatty(0) ? new tty.ReadStream(0) : fs.createReadStream("", { fd: 0, autoClose: false })) as unknown as NodeJS.ReadStream & StdinInternals & {
+    _read(size: number): void;
+    _destroy(error: Error | null, done: (error: Error | null) => void): void;
+  };
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  stdin._read = () => {
+    const current = reader ??= source.getReader();
+    current.read().then(({ done, value }) => {
+      // Let go of by a pause: the next read, once it flows again, reads on.
+      if (current !== reader) return;
+      if (done) {
+        reader = undefined;
+        current.releaseLock();
+        stdin.push(null);
+      } else {
+        stdin.push(value);
+      }
+    }, (error: Error) => {
+      if (current === reader) stdin.destroy(error);
+    });
+  };
+  stdin._destroy = (error, done) => done(error);
+  stdin.on("pause", () => process.nextTick(() => {
+    if (stdin.readableFlowing || !reader) return;
+    const current = reader;
+    reader = undefined;
+    stdin._readableState.reading = false;
+    current.releaseLock();
+  }));
+  return stdin;
 }
 
 /** node:ffi shipped in Node.js 26.10. */

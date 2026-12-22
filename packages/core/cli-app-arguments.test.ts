@@ -41,6 +41,50 @@ for (const [runtime, flags] of [["Bun", []], ["Node.js", ["--runtime", "node"]]]
     const result = cliRun(["run", "stdin.ts", ...flags], {}, "piped\nlines\n");
     expect({ status: result.status, stdout: result.stdout.trim(), stderr: result.status === 0 ? "" : result.stderr }).toEqual({ status: 0, stdout: `STDIN ${JSON.stringify("piped\nlines\n")}`, stderr: "" });
   }, 120_000);
+
+  // On macOS the app reads stdin in its Worker (src/host/node.ts), whose paused stdin keeps nothing
+  // alive, as the main thread's does elsewhere: neither a pipe its parent keeps open nor a terminal
+  // (`script` gives the app one) holds the app once it stopped reading.
+  test.skipIf(!darwin || needsNative || (runtime === "Node.js" && !node))(`${runtime}: an app that stops reading stdin ends while the pipe to it stays open`, async () => {
+    const run = await stdinRun(["run", "paused.ts", ...flags], false);
+    expect(run).toEqual({ ended: true, code: 0, stdout: "LINE first", stderr: "" });
+  }, 120_000);
+
+  test.skipIf(!darwin || needsNative || (runtime === "Node.js" && !node))(`${runtime}: an app that stops reading stdin on a terminal ends without waiting for a key`, async () => {
+    const run = await stdinRun(["run", "paused.ts", ...flags], true);
+    expect({ ended: run.ended, code: run.code, line: run.stdout.includes("LINE first") }).toEqual({ ended: true, code: 0, line: true });
+  }, 120_000);
+}
+
+writeFileSync(join(directory, "paused.ts"), [
+  `import { createInterface } from "node:readline";`,
+  `const lines = createInterface({ input: process.stdin });`,
+  "lines.once(\"line\", line => { console.log(`LINE ${line}`); lines.close(); });",
+].join("\n"));
+
+/**
+ * Runs the CLI with two lines piped to it, the pipe left open, `terminal`: on macOS's `script`,
+ * which hands it a terminal and the lines through it. What it printed once it ended, or 60 s
+ * passed: then its process group is killed.
+ */
+async function stdinRun(args: readonly string[], terminal: boolean) {
+  const command = [process.execPath, cli, ...args];
+  const child = Bun.spawn(terminal ? ["/usr/bin/script", "-q", "/dev/null", ...command] : command, {
+    cwd: directory, stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32",
+    env: { ...process.env, TARVE_NATIVE: darwin ? nativePath() : join(directory, "none") },
+  });
+  child.stdin.write("first\nsecond\n");
+  await child.stdin.flush();
+  let ended = true;
+  const timer = setTimeout(() => {
+    ended = false;
+    if (process.platform === "win32") child.kill("SIGKILL");
+    else process.kill(-child.pid, "SIGKILL");
+  }, 60_000);
+  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  clearTimeout(timer);
+  await child.stdin.end();
+  return { ended, code, stdout: stdout.trim(), stderr: code === 0 ? "" : stderr };
 }
 
 test("the Node.js executable is the one --node names, before node on PATH", () => {

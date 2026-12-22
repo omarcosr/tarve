@@ -327,14 +327,15 @@ jobs:
           bash scripts/macos-window-smoke.sh go-${{ matrix.arch }} 0 dist/macos/GoCounter
 
       # go/tarve/main_darwin_test.go: a request the main goroutine makes before Run fails at once
-      # (native's loop needs its thread), and one another goroutine makes then is answered by Run.
-      - name: "Go: requests before Run"
+      # (native's loop needs its thread), and one another goroutine makes then is answered by Run;
+      # a child the app starts while Run holds the main thread dies on SIGTERM.
+      - name: "Go: main-thread tests"
         if: ${{ !cancelled() && steps.dylib.outcome == 'success' }}
         timeout-minutes: 10
         working-directory: go
         env:
           TARVE_NATIVE: ${{ github.workspace }}/native/${{ matrix.target }}/libtarve_native.dylib
-        run: go test ./tarve -run '^TestRequestsBeforeRunOnMacOS$' -count=1 -v
+        run: go test ./tarve -run '^(TestRequestsBeforeRunOnMacOS|TestChildDiesOnSIGTERMOnMacOS)$' -count=1 -v
 
       # scripts/smoke.ts: real window, Vello frame, layout and synthetic input via the debug channel.
       - name: Smoke (basic example, synthetic input)

@@ -1661,7 +1661,9 @@ func goroutineID() uint64 {
 // requestAfterRender is Request after the render Update queued, as TypeScript's inspect, stats,
 // capture and advanceMotion await it. On the app goroutine (a handler or a posted func) the render
 // runs there and the answer comes in without it; from another goroutine the app goroutine renders
-// and sends. Before Run there is no render to wait for. It returns once native answers, the
+// and sends. Before Run there is no render to wait for; on macOS one from the main goroutine fails
+// at once there (requestBeforeRun), as native answers only once Run gave it that goroutine's
+// thread, and one from another goroutine is answered once Run started. It returns once native answers, the
 // timeout (0: none) passes, the app's goroutine busy included, or the app closes; at once with an
 // error when the app's goroutine waits for this one (two apps' views asking each other).
 func (a *App) requestAfterRender(command S, timeout time.Duration) (map[string]any, error) {
