@@ -2,6 +2,7 @@ import { strict as assert } from "node:assert";
 import { resolve } from "node:path";
 import { Button, Column, Row, Scroll, Text, Window, createApp } from "@tarve/core-internal";
 import { smokeRendererModes } from "./smoke-renderer-modes";
+import { mainThreadPreloads } from "../packages/core/framework-plugins";
 
 /**
  * An idle window must not draw or keep the event loop spinning: no frames and
@@ -19,7 +20,8 @@ if (!requestedRenderer) {
     const env: NodeJS.ProcessEnv = { ...process.env, TARVE_SMOKE_RENDERER: mode.renderer, TARVE_SMOKE_LABEL: mode.label };
     if (mode.wgpuBackend) env.WGPU_BACKEND = mode.wgpuBackend;
     else delete env.WGPU_BACKEND;
-    const child = Bun.spawn([process.execPath, script], { cwd: resolve(import.meta.dir, ".."), env, stdout: "inherit", stderr: "inherit" });
+    // macOS: the window takes the main thread and the app a Worker, as under `tarve run`.
+    const child = Bun.spawn([process.execPath, ...mainThreadPreloads(), script], { cwd: resolve(import.meta.dir, ".."), env, stdout: "inherit", stderr: "inherit" });
     assert.equal(await child.exited, 0, `Idle ${mode.label} smoke failed.`);
   }
 } else {

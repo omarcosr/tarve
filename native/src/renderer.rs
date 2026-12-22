@@ -752,9 +752,7 @@ impl CpuGraphics {
         // A finished frame asks for a redraw, which presents it.
         let wake = Arc::downgrade(&window);
         let worker = cpu_worker::CpuWorker::new((width, height), move || {
-            if let Some(window) = wake.upgrade() {
-                window.request_redraw();
-            }
+            crate::window_ext::request_redraw(&wake);
         })?;
         Ok(Self {
             #[cfg(not(target_os = "android"))]

@@ -41,20 +41,6 @@ afterEach(async () => {
 /** Studio-range colors come back within a few steps of the full-range ones. */
 const near = (actual: number[], expected: number[]) => actual.every((value, index) => Math.abs(value - expected[index]!) <= 12);
 
-/**
- * What `promise` rejects with. Not `expect(promise).rejects`: up to Bun 1.4.5 it waits in a nested
- * event loop, and on Windows one entered from a pipe read (where async symbols' results arrive)
- * never sees the next read, so the test and every later call hang.
- */
-async function rejection(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected a rejection");
-}
-
 describe.if(!library)(`@tarve/plugin-camera on ${target ?? "this platform"} (no library)`, () => {
   test("every call answers unsupported", async () => {
     await expect(cam().list()).rejects.toMatchObject({ name: "CameraError", code: "unsupported" });
@@ -202,7 +188,7 @@ describe.if(!!library)("@tarve/plugin-camera over the fake cameras", () => {
     expect([back.device, back.width, back.height, back.fps, back.facing, back.orientation]).toEqual(["fake:back", 1280, 720, 15, "back", 90]);
     const near720 = await open({ device: "fake:front", width: 1000, height: 700 });
     expect([near720.device, near720.width, near720.height, near720.fps]).toEqual(["fake:front", 1280, 720, 30]);
-    expect(await rejection(cam().open({ device: "nope" }))).toMatchObject({ name: "CameraError", code: "notFound" });
+    await expect(cam().open({ device: "nope" })).rejects.toMatchObject({ name: "CameraError", code: "notFound" });
   });
 
   test("facing is a preference: with no camera facing that way the first opens and says how it faces", async () => {
@@ -229,7 +215,7 @@ describe.if(!!library)("@tarve/plugin-camera over the fake cameras", () => {
     const session = await opening;
     await cleanedUp;
     // The library is shared with this file's app, which sees the session gone: no camera runs on.
-    expect(await rejection(cam().stats(session.session))).toMatchObject({ code: "notFound" });
+    await expect(cam().stats(session.session)).rejects.toMatchObject({ code: "notFound" });
   });
 
   test("a PNG photo stores the sensor's picture with the EXIF turn that stands it upright", async () => {
@@ -263,14 +249,14 @@ describe.if(!!library)("@tarve/plugin-camera over the fake cameras", () => {
   test("closed sessions and unsupported calls answer with their code", async () => {
     const session: CameraSession = await cam().open({});
     await cam().close(session.session);
-    expect(await rejection(cam().stats(session.session))).toMatchObject({ code: "notFound" });
-    expect(await rejection(cam().photo(session.session))).toMatchObject({ code: "notFound" });
+    await expect(cam().stats(session.session)).rejects.toMatchObject({ code: "notFound" });
+    await expect(cam().photo(session.session)).rejects.toMatchObject({ code: "notFound" });
     await cam().close(session.session);
     const live = await open({});
     const error = await cam().startRecording(live.session, `${import.meta.dirname}/never.mp4`).catch((error: unknown) => error);
     expect(error).toBeInstanceOf(CameraError);
     expect((error as CameraError).code).toBe("unsupported");
-    expect(await rejection(cam().preview(live.session, { type: "ready", width: 10, height: 10, scale: 1, handle: "1", handleType: "X11Window" }))).toMatchObject({ code: "unsupported" });
+    await expect(cam().preview(live.session, { type: "ready", width: 10, height: 10, scale: 1, handle: "1", handleType: "X11Window" })).rejects.toMatchObject({ code: "unsupported" });
   });
 
   test("permission on a desktop comes from the camera stack", async () => {

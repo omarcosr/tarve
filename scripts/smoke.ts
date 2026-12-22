@@ -54,7 +54,10 @@ async function click(id: string): Promise<Snapshot> {
 try {
   await app.ready;
   await mkdir(resolve("work"), { recursive: true });
-  const initial = await settle();
+  // `ready` also comes for a first present that finds the window occluded: macOS can report a
+  // window it has just shown as occluded until it composites it, and the frame follows then.
+  let initial = await settle();
+  for (let wait = 0; initial.frames === 0 && wait < 40; wait++) initial = await settle();
   assert(initial.frames > 0, "Vello must present a frame");
   assert(initial.shapes > 20, "Parley must shape the example text");
   assert.equal(initial.layoutNodes, initial.nodes.length, "Every node must have one retained layout node");

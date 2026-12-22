@@ -18,6 +18,8 @@ type library struct {
 	prewarm, appearance, contrast, lifecycle uintptr
 	// The direct calls of <surface> producers and canvas text measuring (0 when absent).
 	surfacePresent, surfaceTarget, glMakeCurrent, glProcAddress, glBegin, glEnd, measureText uintptr
+	// macOS: the main thread's loop the window runs on (main_darwin.go); 0 elsewhere.
+	mainClaim, mainLoop, mainQuit uintptr
 }
 
 func openLibrary(path string) (*library, error) {
@@ -49,6 +51,9 @@ func openLibrary(path string) (*library, error) {
 	l.glBegin, _ = dlsym(handle, "tarve_surface_gl_begin")
 	l.glEnd, _ = dlsym(handle, "tarve_surface_gl_end")
 	l.measureText, _ = dlsym(handle, "tarve_canvas_measure_text")
+	l.mainClaim, _ = dlsym(handle, "tarve_main_claim")
+	l.mainLoop, _ = dlsym(handle, "tarve_main_loop")
+	l.mainQuit, _ = dlsym(handle, "tarve_main_quit")
 	return l, nil
 }
 

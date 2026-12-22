@@ -8,7 +8,7 @@
 import { dlopen } from "tjs:ffi";
 import { DATE_KEYS, LOCALES, NAMES, TEMPLATES, type LocaleData } from "./intl-data";
 
-declare const TARVE_TXIKI_PLATFORM: "win32" | "linux";
+declare const TARVE_TXIKI_PLATFORM: "win32" | "linux" | "darwin";
 
 /**
  * The POSIX locale ICU takes as its default (as Node's Intl does on Linux): the first of `LC_ALL`,

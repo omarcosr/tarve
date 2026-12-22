@@ -10,7 +10,7 @@ import { bufferToPointer, dlopen, errno } from "tjs:ffi";
 import { Buffer } from "./buffer";
 import { readFileSync, rmSync } from "./fs";
 
-declare const TARVE_TXIKI_PLATFORM: "win32" | "linux";
+declare const TARVE_TXIKI_PLATFORM: "win32" | "linux" | "darwin";
 
 export interface SpawnSyncOptions {
   cwd?: string;

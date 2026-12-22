@@ -151,7 +151,7 @@ async function compileTailwind(classes: string[]): Promise<Map<string, Compiled>
   const out = new Map<string, Compiled>();
   root.walkRules(rule => {
     // `.space-x-4 { :where(& > :not(:last-child)) { … } }`: the nested rule belongs to its class.
-    let owner: postcss.Rule | undefined = rule.selector.startsWith(".") || rule.selector.startsWith(":where(.") ? rule : undefined;
+    let owner: postcss.Rule | undefined = /^(?:\.|:where\(\.|:is\(:where\(\.group\):)/.test(rule.selector) ? rule : undefined;
     if (!owner && rule.selector.includes("&")) {
       for (let node = rule.parent as postcss.Node | undefined; node; node = node.parent as postcss.Node | undefined) {
         if (node.type === "rule" && (node as postcss.Rule).selector.startsWith(".")) { owner = node as postcss.Rule; break; }
@@ -193,6 +193,9 @@ async function compileTailwind(classes: string[]): Promise<Map<string, Compiled>
 function parseSelector(raw: string): { className: string; variant: Variant } | undefined {
   // `.\32 xl\:max-w-md`: a leading digit is a hex escape (with its terminating space).
   const selector = raw.replace(/\\([0-9a-f]{1,6}) ?/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)));
+  // `:is(:where(.group):hover .group-hover\:bg-red-500)`: a group variant's class sits inside the `:is()`.
+  const group = /^:is\(:where\(\.group\):(hover|active) \.((?:\\.|[^\s:.>)])+)\)$/.exec(selector);
+  if (group) return { className: group[2]!.replace(/\\(.)/g, "$1"), variant: group[1] === "hover" ? "groupHover" : "groupActive" };
   // `.hover\:bg-red-600:hover`, `.dark\:text-white:where(.dark, .dark *)`
   const match = /^(?::where\()?\.((?:\\.|[^\s:.>)])+)(.*)$/.exec(selector);
   if (!match) return undefined;
@@ -201,9 +204,7 @@ function parseSelector(raw: string): { className: string; variant: Variant } | u
   // `:not(:last-child)` (space-*) is not a variant.
   const rest = match[2]!.replace(/:not\([^)]*\)/g, "");
   let variant: Variant = "base";
-  if (rest.includes(":is(:where(.group):hover *)")) variant = "groupHover";
-  else if (rest.includes(":is(:where(.group):active *)")) variant = "groupActive";
-  else if (rest.includes(":hover")) variant = "hover";
+  if (rest.includes(":hover")) variant = "hover";
   else if (rest.includes(":focus-visible")) variant = "focusVisible";
   else if (rest.includes(":focus-within")) variant = "focusWithin";
   else if (rest.includes(":focus")) variant = "focus";

@@ -27,7 +27,7 @@ import (
 // ProtocolVersion is @tarve/protocol PROTOCOL_VERSION; NativeABIVersion is NATIVE_ABI_VERSION.
 const (
 	ProtocolVersion  = 74
-	NativeABIVersion = 15
+	NativeABIVersion = 16
 )
 
 // AppIdentity names the app in media controls, notifications and the taskbar (Windows AppUserModelID).
@@ -198,6 +198,9 @@ type nativeBridge interface {
 type libBridge struct{ lib *library }
 
 func (b libBridge) start(doc, windowIcon []byte) error {
+	if err := b.lib.claimMainThread(); err != nil {
+		return err
+	}
 	if windowIcon == nil {
 		return b.lib.call(b.lib.start, doc)
 	}
@@ -884,11 +887,19 @@ func (a *App) renderPending() {
 // (and starts the program again after Relaunch). It returns the error that ended the app (a native
 // failure, a relaunch that could not start), nil after a normal close. Meanwhile Ctrl+C and SIGTERM
 // ask to quit as Quit does (OnQuitRequest may keep the app), and a second one exits at once. A window
-// opened with OpenWindow runs in its opener's Run.
+// opened with OpenWindow runs in its opener's Run. On macOS the window runs on the main thread: call
+// CreateApp and Run from the main goroutine (main), and handlers run on a goroutine of Run's own.
 func (a *App) Run() error {
 	if a.host != nil {
 		return errors.New("tarve: a window opened with OpenWindow runs in its opener's Run")
 	}
+	if lib := nativeLibrary(a.bridge); lib != nil {
+		return runOnMainThread(lib, a.run)
+	}
+	return a.run()
+}
+
+func (a *App) run() error {
 	a.runner.Store(goroutineID())
 	defer a.quitOnSignal()()
 	for !a.ended {
@@ -1579,6 +1590,9 @@ func (a *App) sendRequest(command S) (wait func(timeout time.Duration) (map[stri
 	if a.ended {
 		return nil, errors.New("tarve: native window is closed")
 	}
+	if err := a.requestBeforeRun(); err != nil {
+		return nil, err
+	}
 	id := requestID()
 	ch := a.req.add(id, a)
 	command = merge(command, S{"requestId": id})
@@ -1647,7 +1661,9 @@ func goroutineID() uint64 {
 // requestAfterRender is Request after the render Update queued, as TypeScript's inspect, stats,
 // capture and advanceMotion await it. On the app goroutine (a handler or a posted func) the render
 // runs there and the answer comes in without it; from another goroutine the app goroutine renders
-// and sends. Before Run there is no render to wait for. It returns once native answers, the
+// and sends. Before Run there is no render to wait for; on macOS one from the main goroutine fails
+// at once there (requestBeforeRun), as native answers only once Run gave it that goroutine's
+// thread, and one from another goroutine is answered once Run started. It returns once native answers, the
 // timeout (0: none) passes, the app's goroutine busy included, or the app closes; at once with an
 // error when the app's goroutine waits for this one (two apps' views asking each other).
 func (a *App) requestAfterRender(command S, timeout time.Duration) (map[string]any, error) {

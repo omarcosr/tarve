@@ -10,6 +10,8 @@ import { nativePath } from "./bridge/runtime";
 const root = resolve(import.meta.dirname, "../../..");
 // Unit-test jobs run before `build:native`; this test needs the built library.
 const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
+/** An app file on its own; on macOS through tarve run, which gives its window the main thread (src/main-thread.ts). */
+const appCommand = (file: string) => process.platform === "darwin" ? [process.execPath, resolve(import.meta.dirname, "../cli.ts"), "run", file] : [process.execPath, file];
 
 const entry = (core: string, missing: string) => `import { authenticate, createApp, getCurrentPosition, recognizeSpeech, share, watchPosition, Window } from "${core}/index.ts";
 import { jsx } from "${core}/jsx-runtime.ts";
@@ -67,7 +69,7 @@ test.skipIf(!hasNative)("TARVE_DEVICE=fake answers every device request determin
     const missing = join(directory, "missing.txt");
     const file = join(directory, "device-fake.ts");
     writeFileSync(file, entry(resolve(import.meta.dirname).replaceAll("\\", "/"), missing));
-    const child = Bun.spawn([process.execPath, file], {
+    const child = Bun.spawn(appCommand(file), {
       cwd: root, env: { ...process.env, TARVE_DEVICE: "fake" }, stdout: "pipe", stderr: "pipe",
     });
     const timer = setTimeout(() => child.kill(), 30_000);
@@ -163,7 +165,7 @@ test.skipIf(!hasNative).each(["fake", "system"])("TARVE_DEVICE=%s: vibrate, hapt
   try {
     const file = join(directory, "device-phone.ts");
     writeFileSync(file, phoneEntry(resolve(import.meta.dirname).replaceAll("\\", "/")));
-    const child = Bun.spawn([process.execPath, file], { cwd: root, env: { ...process.env, TARVE_DEVICE: provider }, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn(appCommand(file), { cwd: root, env: { ...process.env, TARVE_DEVICE: provider }, stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => child.kill(), 30_000);
     const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     clearTimeout(timer);
@@ -206,7 +208,7 @@ test.skipIf(!hasNative).each(["frames", "json"])("TARVE_DEVICE=fake: keepAlive h
     const env: Record<string, string | undefined> = { ...process.env, TARVE_DEVICE: "fake", APPDATA: config, XDG_CONFIG_HOME: config, HOME: config };
     if (wire === "json") env.TARVE_WIRE = "json";
     else delete env.TARVE_WIRE;
-    const child = Bun.spawn([process.execPath, file], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn(appCommand(file), { cwd: root, env, stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => child.kill(), 30_000);
     const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     clearTimeout(timer);
