@@ -249,16 +249,10 @@ jobs:
   # The debug library every smoke, parity and plugin job runs against, built once per OS: with
   # TARVE_NATIVE_PREBUILT=1 their `build:native` takes this one, refused unless it matches their
   # checkout (scripts/native.ts).
-  debug-native:
-    name: ${{ matrix.title }} debug library
+  linux-x64-debug:
+    name: Linux x64 debug library
     needs: triage
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-2025, title: "Windows x64", cache: windows-x64 }
-          - { os: ubuntu-26.04, title: "Linux x64", cache: linux-x64 }
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
 
     steps:
@@ -273,7 +267,6 @@ jobs:
           bun-version: "1.5.0"
 
       - name: Cache Bun packages
-        if: runner.os == 'Linux'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
@@ -290,12 +283,11 @@ jobs:
         with:
           workspaces: native
           prefix-key: v1-rust
-          shared-key: ${{ matrix.cache }}
+          shared-key: linux-x64
           save-if: false
 
       # Cached .deb contents (no apt-get update on a hit): the mirror alone took up to 3 min.
       - name: Install Linux native dependencies
-        if: runner.os == 'Linux'
         uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
         with:
           packages: build-essential pkg-config libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libfontconfig1-dev libasound2-dev
@@ -312,12 +304,59 @@ jobs:
         with:
           name: tarve-ci-debug-native-${{ runner.os }}
           if-no-files-found: error
-          retention-days: 7
+          # As long as the runtimes' artifacts: failed jobs re-run days later still need it.
+          retention-days: 14
+          path: native/debug-runtime/
+
+  windows-x64-debug:
+    name: Windows x64 debug library
+    needs: triage
+    runs-on: windows-2025
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          prefix-key: v1-rust
+          shared-key: windows-x64
+          save-if: false
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build the debug library
+        run: bun scripts/build.ts --stage
+
+      - name: Upload the debug library
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarve-ci-debug-native-${{ runner.os }}
+          if-no-files-found: error
+          # As long as the runtimes' artifacts: failed jobs re-run days later still need it.
+          retention-days: 14
           path: native/debug-runtime/
 
   # Everything that compiles the native crate's tests or its lint, in one build per OS: clippy, the unit
   # tests, the 3D scene tests (each makes GPU devices and Bevy apps on these runners' software GPUs,
-  # WARP and lavapipe) and, on Linux, the X11 and desktop portal tests. Saves the cache debug-native restores.
+  # WARP and lavapipe) and, on Linux, the X11 and desktop portal tests. Saves the cache the
+  # debug library's jobs restore.
   native-tests:
     name: ${{ matrix.title }} native tests
     needs: triage
@@ -383,7 +422,7 @@ jobs:
       # test executable's directory first, so a newer one goes next to each native test binary;
       # WARP 1.0.23 accepts that location only with Developer Mode on, as this image has it.
       - name: Install WARP next to the native tests
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
@@ -400,12 +439,12 @@ jobs:
           foreach ($test in $tests) { Copy-Item $warp (Split-Path $test) -Force; "WARP -> $(Split-Path $test)" }
 
       - name: Native unit tests
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: bun run test:native
 
       # The environment scripts/verify.ts gives its steps.
       - name: Native unit tests
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         env:
           TARVE_BACKGROUND: "0"
           TARVE_GPU_DAMAGE_CHECK: "1"
@@ -418,7 +457,7 @@ jobs:
       # shaders with FXC, unoptimized in a test build, about 40 s per app on WARP. DXC 1.9 or
       # newer: this WARP refuses the pipelines of DXC 1.8.2505 (E_INVALIDARG).
       - name: Install DXC next to the native tests
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
@@ -436,6 +475,7 @@ jobs:
 
       # Not auto: a DXC that fails to load leaves the tests without D3D12 rather than with FXC.
       - name: 3D scene tests
+        if: ${{ !cancelled() }}
         env:
           WGPU_DX12_COMPILER: dxc
         run: bun run test:scene3d
@@ -443,23 +483,23 @@ jobs:
       # The app's X11 clipboard with other X clients: one pasting each write, and a clipboard
       # manager the app's exit hands writes to.
       - name: X11 clipboard tests
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: xvfb-run -a cargo test --manifest-path native/Cargo.toml --lib runtime::clipboard::tests::x11 -- --ignored
 
       # Real X11 global hotkey grabs on an Xvfb server of their own, pressed through XTEST.
       - name: X11 global hotkey tests
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: bash scripts/test-linux-hotkeys.sh
 
       # The appearance settings and Wayland global hotkeys against fake XDG desktop portals, on a
       # private session bus of their own.
       - name: XDG desktop portal tests
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: bash scripts/test-linux-portal.sh
 
   linux-x64:
     name: Linux x64 gate
-    needs: [triage, debug-native]
+    needs: [triage, linux-x64-debug]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
 
@@ -548,7 +588,7 @@ jobs:
 
   windows-x64:
     name: Windows x64 release gate
-    needs: [triage, debug-native]
+    needs: [triage, windows-x64-debug]
     runs-on: windows-2025
     timeout-minutes: 60
 
@@ -623,7 +663,7 @@ jobs:
   # run one after another, so three jobs take a third of them each (RUNTIME_PARITY_SHARD).
   windows-x64-parity:
     name: Windows x64 runtime parity ${{ matrix.shard }}
-    needs: [triage, debug-native]
+    needs: [triage, windows-x64-debug]
     runs-on: windows-2025
     timeout-minutes: 45
     strategy:
@@ -780,7 +820,7 @@ jobs:
   # wasm job built (smoke:headless-runtimes and smoke:router-runtimes without their build:wasm).
   windows-x64-headless-runtimes:
     name: Windows x64 headless runtimes
-    needs: [wasm, debug-native]
+    needs: [wasm, windows-x64-debug]
     runs-on: windows-2025
     timeout-minutes: 45
 
@@ -1040,7 +1080,7 @@ jobs:
   # fake iio-sensor-proxy), GStreamer and ffmpeg (video-render's encoders).
   plugins:
     name: Headless and plugins (${{ matrix.os }})
-    needs: [wasm, debug-native]
+    needs: [wasm, linux-x64-debug, windows-x64-debug]
     strategy:
       fail-fast: false
       matrix:
@@ -1106,6 +1146,7 @@ jobs:
         run: bun run test:headless
 
       - name: Router tests
+        if: ${{ !cancelled() }}
         run: bun run test:router
 
       - name: Verify the packed package
@@ -1122,20 +1163,22 @@ jobs:
           retention-days: 14
 
       - name: Lint the video-render plugin
+        if: ${{ !cancelled() }}
         run: bun run lint:plugin:video-render
 
       - name: Install the debug library
+        if: ${{ !cancelled() }}
         env:
           TARVE_NATIVE_PREBUILT: "1"
         run: bun run build:native
 
       - name: Plugin tests
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: xvfb-run -a -s "-screen 0 1920x1080x24" bun run test:plugins
 
       # The environment the Windows gate gives scripts/verify.ts's steps.
       - name: Plugin tests
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         env:
           TARVE_BACKGROUND: "0"
           TARVE_GPU_DAMAGE_CHECK: "1"
@@ -1198,6 +1241,7 @@ jobs:
         run: bun run test:headless
 
       - name: Router tests
+        if: ${{ !cancelled() }}
         run: bun run test:router
 
       - name: Upload snapshot differences
@@ -1210,10 +1254,12 @@ jobs:
           retention-days: 14
 
       - name: Lint the video-render plugin
+        if: ${{ !cancelled() }}
         run: bun run lint:plugin:video-render
 
       # No library is built for macOS: the crate's tests, and the scenarios' unsupported answers.
       - name: Native crate tests and unsupported answers
+        if: ${{ !cancelled() }}
         run: |
           cargo test --release --manifest-path plugins/video-render/native/Cargo.toml
           bun test plugins/video-render

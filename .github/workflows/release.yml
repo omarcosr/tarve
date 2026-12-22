@@ -392,7 +392,7 @@ jobs:
     runs-on: ubuntu-26.04
     # Downloading and publishing take under 15 minutes; scripts/npm-publish.ts then waits up to 30
     # more for npm to show every version.
-    timeout-minutes: 45
+    timeout-minutes: 60
     environment: npm
     permissions:
       contents: read

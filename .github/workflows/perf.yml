@@ -9,7 +9,9 @@ name: Perf
 #   halves the native build; published libraries keep fat LTO (scripts/package.ts).
 # - Hosted runners have no GPU, so the CPU renderer is measured (RENDERERS=cpu in bench-gate.ts).
 # - A metric regresses only when the PR is worse by more than both a relative and an absolute
-#   threshold (THRESHOLDS in scripts/bench-gate.ts, with the A/A noise they were set from).
+#   threshold (THRESHOLDS in scripts/bench-gate.ts, with the A/A noise they were set from). The run
+#   that comes first in a round is slower, so each build counts the mean of its median as the first
+#   and as the second run of a round, never the median of all its rounds.
 # - Base and PR builds that are the same apart from what every build changes (link time, file
 #   name; scripts/bench-identity.ts) are not measured: no number can differ. An A/A run measures.
 # - Each scene runs on its own runner (base and PR interleaved, its own warm-up round), and a
@@ -174,7 +176,7 @@ jobs:
     needs: identity
     if: github.event_name != 'push' && needs.identity.outputs.same != 'true'
     runs-on: windows-2025
-    # 10 rounds of 2 runs take about 9 minutes.
+    # 10 rounds of 2 runs take about 9 minutes; a scene settles after 7 measured rounds on average.
     timeout-minutes: 30
     strategy:
       fail-fast: false

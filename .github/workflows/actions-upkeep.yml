@@ -1,27 +1,29 @@
 name: Actions upkeep
 
-# After each run of the workflows below (scripts/actions-upkeep.ts):
-# - one that failed only because GitHub had no machine for some jobs (its macOS on ARM machines run
-#   out for hours) runs those jobs again; one with a failure of its own does not;
-# - a push to main leaves the caches of its lockfiles beside those they replace, which together pass
-#   the repository's 10 GB: GitHub then evicts caches still in use, and their jobs build from nothing.
-# It runs main's copy of the script, never a pull request's.
+# Every half hour (scripts/actions-upkeep.ts):
+# - a run of the last day that failed only because GitHub had no machine for some jobs (its macOS on
+#   ARM machines run out for hours) runs those jobs again; one with a failure of its own does not.
+#   On a schedule, as GitHub starts no workflow for the end of a run a workflow's token re-ran;
+# - the caches main's newer lockfiles replaced go: together they pass the repository's 10 GB, and
+#   GitHub then evicts caches still in use, whose jobs build from nothing.
 on:
-  workflow_run:
-    workflows: [CI, macOS, Android, Perf]
-    types: [completed]
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
 
 permissions:
   actions: write
   checks: read
   contents: read
 
+concurrency:
+  group: tarve-actions-upkeep
+
 jobs:
   upkeep:
     name: Upkeep
-    if: github.event.workflow_run.conclusion != 'success' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -38,9 +40,8 @@ jobs:
           bun-version: "1.5.0"
 
       - name: Re-run jobs that got no machine
-        if: github.event.workflow_run.conclusion != 'success'
-        run: bun scripts/actions-upkeep.ts retry ${{ github.event.workflow_run.id }}
+        run: bun scripts/actions-upkeep.ts retry
 
       - name: Delete replaced caches
-        if: ${{ !cancelled() && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' }}
+        if: ${{ !cancelled() }}
         run: bun scripts/actions-upkeep.ts prune
