@@ -32,6 +32,7 @@ bun run canvas-live
 bun run fox
 bun run instancing
 bun run scene-ui
+bun run showcase
 bun run editor-minimal
 ```
 
