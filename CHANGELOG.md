@@ -2,13 +2,9 @@
 
 All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `@tarve/svelte`, `@tarve/mcp` and the official plugins (`@tarve/plugin-*`) are documented here. Versions follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may contain breaking changes.
 
-## Unreleased
+## 0.17.3 — 2026-12-22
 
-### Changed (breaking)
-
-- Native ABI 16: the macOS exports `tarve_main_claim`, `tarve_main_loop`, `tarve_main_quit`, `tarve_main_attach`, `tarve_main_signals` and `tarve_main_signal_default` are new (`native/include/tarve.h`), so a runtime refuses a library older than them. Go: `NativeABIVersion` 16.
-- `buildNode` (`@tarve/core/build-node`) refuses a macOS target, as `tarve build --runtime node` does: a Node.js single executable cannot open a window there yet.
-- macOS: a JS app starts with `tarve run` or `tarve dev` (or as a built app), not `bun app.tsx` or `node app.js`: started that way its window fails to open, with an error that says so.
+macOS is still not a shipped target: the npm packages carry no macOS runtime. The macOS entries below apply to a source checkout that builds one on a Mac (`bun run package:native`).
 
 ### Added
 
@@ -19,6 +15,9 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 
 ### Changed
 
+- Native ABI 16: the macOS exports `tarve_main_claim`, `tarve_main_loop`, `tarve_main_quit`, `tarve_main_attach`, `tarve_main_signals` and `tarve_main_signal_default` are new (`native/include/tarve.h`), so a runtime refuses a library older than them. Go: `NativeABIVersion` 16.
+- `buildNode` (`@tarve/core/build-node`) refuses a macOS target, as `tarve build --runtime node` does: a Node.js single executable cannot open a window there yet.
+- macOS: a JS app starts with `tarve run` or `tarve dev` (or as a built app), not `bun app.tsx` or `node app.js`: started that way its window fails to open, with an error that says so.
 - CI and releases run on Bun 1.5.0; `create-tarve` writes `@types/bun` `^1.5.0`. The minimum Bun stays 1.4.
 - `@tarve/core` bundles Node.js and txiki.js builds, `tarve pack` and Node.js dev mode with esbuild 0.28.2 (was 0.25.0), whose binary needs Linux 3.2 or macOS 12 or later; Windows resources are written with resedit 3.1.1.
 - Android: the JavaScript engine of QuickJS apps is QuickJS-ng 0.18.0 (rquickjs 0.15, was 0.16.2); a desktop build of it runs the `examples/bench/js-engine.tsx` kernels 15% faster and JSON up to 25% faster. The app's bytecode cache is rebuilt once on the first launch after the update.
@@ -27,13 +26,8 @@ All notable changes to `@tarve/core`, `@tarve/react-icons`, `@tarve/headless`, `
 
 ### Fixed
 
-- Windows: a popup menu opened right after its app activated a window (`activate()`, `show()`) no longer closes by itself. Activating a window pressed Alt behind the scenes, which the menu took as the user's; now it does so only when Windows refuses the foreground without it.
-
-## 0.17.3 — 2026-12-22
-
-### Fixed
-
 - `createApp` runs where there is no `process` again, as in a browser: since 0.17.0 it read `process.platform` while starting (for `secureStore` and the Windows launch command), which still stopped every live example on tarve.dev after 0.17.2.
+- Windows: a popup menu opened right after its app activated a window (`activate()`, `show()`) no longer closes by itself. Activating a window pressed Alt behind the scenes, which the menu took as the user's; now it does so only when Windows refuses the foreground without it.
 
 ## 0.17.2 — 2026-12-21
 

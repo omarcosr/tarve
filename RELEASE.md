@@ -20,7 +20,7 @@ There are three independent version domains:
 
 1. **Product SemVer** — one version (one release train) shared by the root npm package (`@tarve/core`), every package under `packages/` and every official plugin under `plugins/` (each a workspace), their workspace entries in `bun.lock` and their `^<version>` ranges on the Tarve packages they peer on, `@tarve/core`'s exact `<version>` dependency on `@tarve/android-runtime` (in `package.json` and in `bun.lock`), `native/Cargo.toml` and the `tarve_native` entry in `Cargo.lock`, and for each plugin its native crate (`native/Cargo.toml` and its `Cargo.lock` entry) and the version its sources hand `definePlugin`.
 2. **JSON protocol version** — a monotonically increasing integer used by serialized TS/Rust messages. It is currently **v74** and is independent from package SemVer.
-3. **Native C ABI version** — a monotonically increasing integer for exported FFI function compatibility. It is currently **v15** and is independent from both product SemVer and the JSON protocol.
+3. **Native C ABI version** — a monotonically increasing integer for exported FFI function compatibility. It is currently **v16** and is independent from both product SemVer and the JSON protocol.
 
 `bun run release:policy` prints the current protocol and ABI versions; update the two numbers above when it changes them.
 
