@@ -426,7 +426,7 @@ function heldPixel(image: unknown, x: number, y: number): number[] {
 const rgbaPixels = (data: ArrayLike<number>) => Array.from({ length: data.length / 4 }, (_, index) => Array.from({ length: 4 }, (_, channel) => data[index * 4 + channel]!));
 /** The engine OffscreenCanvases draw on here: the native library, as no @tarve/headless runtime loaded. */
 const engine = () => libraryCanvasEngine(canvasLibraryPath());
-/** Each step's least time over `turns` runs, the steps taking turns: a stall only adds time, so the least is the step's own cost. */
+/** Each step's least time over `turns` runs, the steps taking turns: stalls do not reach it, nor does a cost only some runs have. */
 function leastTimes(turns: number, ...steps: (() => void)[]): number[] {
   const times = steps.map(() => Infinity);
   for (let turn = 0; turn < turns; turn++) {
