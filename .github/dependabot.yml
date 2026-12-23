@@ -66,6 +66,20 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: x11rb
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Cargo.lock also holds a newer version of each, for other crates. Dependabot then moves ours
+      # to it past what Cargo.toml allows, lockfile-only or not.
+      - dependency-name: base64
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: jni
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: miniz_oxide
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: objc2
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: objc2-app-kit
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: windows-sys
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: bun
     directories: [/, /examples]
