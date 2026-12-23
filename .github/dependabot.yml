@@ -22,6 +22,10 @@ updates:
 
   - package-ecosystem: cargo
     directory: /native
+    # Only what native/Cargo.toml's versions allow. For any other update Dependabot changes
+    # Cargo.lock and not this Cargo.toml (as in dependabot-core #14196), which fails every --locked
+    # build. Those are made by hand.
+    versioning-strategy: lockfile-only
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
