@@ -12,17 +12,31 @@ async function run(source: string, env: Record<string, string>): Promise<string>
   return (await new Response(child.stdout).text()).trim();
 }
 
-test("with Bun's idle GC timer off, garbage is collected while updates keep coming less than a second apart", async () => {
+// Asks whether a collection was requested, not whether garbage went: about one Bun process in a
+// hundred leaves it after an asynchronous collection, its own timer's included.
+test("with Bun's idle GC timer off, collections are requested as long as updates keep coming less than a second apart", async () => {
   const printed = await run(`
+    let requests = 0;
+    Bun.gc = () => { requests++; };
     const { noteUpdate } = await import(${pacer});
-    let collected = false;
-    const registry = new FinalizationRegistry(() => { collected = true; });
-    (() => { for (let i = 0; i < 100; i++) registry.register({ i }, i); })();
     const started = performance.now();
-    while (!collected && performance.now() - started < 4000) { noteUpdate(); await Bun.sleep(200); }
-    console.log(collected);`, { BUN_GC_TIMER_DISABLE: "0" });
-  // "0" turns Bun's timer off too (only its presence counts): Tarve collects then as well.
-  expect(printed).toBe("true");
+    while (requests < 2 && performance.now() - started < 4000) { noteUpdate(); await Bun.sleep(200); }
+    console.log(requests);`, { BUN_GC_TIMER_DISABLE: "1" });
+  expect(printed).toBe("2");
+});
+
+test("only a value that turns Bun's idle GC timer off makes updates schedule collections", async () => {
+  const source = `
+    const { noteUpdate } = await import(${pacer});
+    let timers = 0;
+    globalThis.setTimeout = () => { timers++; return {}; };
+    noteUpdate();
+    console.log(timers);`;
+  const schedules = async (env: Record<string, string>) => await run(source, env) === "1";
+  const values = ["", "0", "false", "No", "OFF", "1", "true", "yes", "disabled"];
+  const scheduling = await Promise.all(values.map(value => schedules({ BUN_GC_TIMER_DISABLE: value })));
+  expect(values.filter((_, index) => scheduling[index])).toEqual(["1", "true", "yes", "disabled"]);
+  expect(await schedules({})).toBe(false);
 });
 
 test("a pending collection does not keep the process alive", async () => {
