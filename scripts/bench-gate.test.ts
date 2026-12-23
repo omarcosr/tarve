@@ -222,6 +222,18 @@ describe("confirmation", () => {
     expect((await gate(prFirstFrame(suspected, 300))).failing).toEqual(["regression: first frame"]);
   });
 
+  test("threads whose medians alone jump past the threshold pass the confirmation, and 2 more threads fail it", async () => {
+    // Runs of 17 or 19 threads, three more of 19 on the PR: 2 apart by medians, 0.7 by averages.
+    const threads = (more: number) => (side: "base" | "head", round: number, confirming: boolean): Row => {
+      if (!confirming) return { threads: side === "head" ? 20 : 17 };
+      return { threads: side === "head" ? (round > 3 ? 19 : 17) + more : round > 6 ? 19 : 17 };
+    };
+    const chance = await gate(threads(0));
+    expect(chance.failing).toEqual([]);
+    expect(chance.unconfirmed.map(problem => problem.metric)).toEqual(["threads"]);
+    expect((await gate(threads(2))).failing).toEqual(["regression: threads"]);
+  });
+
   test("a confirmation that loses a run, misses the number on one or both sides, or cannot run fails", async () => {
     const regression = prFirstFrame(300, 300);
     const lost = await gate((side, round, confirming) => confirming && side === "head" ? null : regression(side, round, confirming));
