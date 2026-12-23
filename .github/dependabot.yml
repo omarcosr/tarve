@@ -50,6 +50,7 @@ updates:
       - dependency-name: vello
       - dependency-name: vello_encoding
       - dependency-name: vello_shaders
+      - dependency-name: vello_cpu
       # Must match the wasm-bindgen-cli version the workflows install: upgraded by hand with them,
       # together with js-sys and web-sys, which are released in lockstep with wasm-bindgen.
       - dependency-name: wasm-bindgen

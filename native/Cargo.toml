@@ -350,6 +350,11 @@ vello_encoding = { path = "vendor/vello_encoding" }
 # (vendor/vello_shaders/shader/coarse.wgsl, "Tarve patch"): overlapping shapes cost fine
 # rasterization only from the topmost covering one.
 vello_shaders = { path = "vendor/vello_shaders" }
+# vello_cpu 0.4.0 whose multi-threaded flush and fine rasterization work on the calling thread,
+# helper threads joining once the OS runs them (vendor/vello_cpu/src/dispatch/multi_threaded,
+# "Tarve patch"): a canvas draw no longer waits for helpers to be scheduled, a time slice or more
+# per draw with every core busy.
+vello_cpu = { path = "vendor/vello_cpu" }
 # softbuffer 0.4.8 whose Windows DC thread ends once the last surface and buffer are dropped
 # (vendor/softbuffer/src/backends/win32.rs, "Tarve patch"): a window handed from the CPU renderer
 # of its first frames to the GPU no longer keeps that thread.
