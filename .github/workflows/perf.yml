@@ -12,6 +12,9 @@ name: Perf
 #   threshold (THRESHOLDS in scripts/bench-gate.ts, with the A/A noise they were set from). The run
 #   that comes first in a round is slower, so each build counts the mean of its median as the first
 #   and as the second run of a round, never the median of all its rounds.
+# - The first measurement only raises a suspicion, at 0.6 of both thresholds; a scene with one is
+#   measured again right after on the same runner and fails on the metrics that second measurement
+#   finds over the full thresholds (scripts/bench-gate.ts, runGate).
 # - Base and PR builds that are the same apart from what every build changes (link time, file
 #   name; scripts/bench-identity.ts) are not measured: no number can differ. An A/A run measures.
 # - Each scene runs on its own runner (base and PR interleaved, its own warm-up round), and a
@@ -170,6 +173,7 @@ jobs:
     if: github.event_name != 'push' && needs.identity.outputs.same != 'true'
     runs-on: windows-2025
     # 10 rounds of 2 runs take about 9 minutes; a scene settles after 7 measured rounds on average.
+    # A suspicion (about one job in three) adds up to 9 more rounds; a timeout fails the job.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -199,10 +203,11 @@ jobs:
           name: bench-head
           path: work
 
-      # Any metric over its thresholds, a lost run or a missing number fails the job; the thresholds
-      # sit above measured A/A noise (scripts/bench-gate.ts). Run this workflow by hand with `aa`
-      # to measure this runner's noise. Escape hatch: the repository variable PERF_GATE=warn (or the
-      # manual `gate` input) turns failures into warnings.
+      # A metric suspected in the first measurement and over its thresholds in the second, a lost run
+      # or a missing number fails the job; the thresholds sit above measured A/A noise
+      # (scripts/bench-gate.ts). Run this workflow by hand with `aa` to measure this runner's noise.
+      # Escape hatch: the repository variable PERF_GATE=warn (or the manual `gate` input) turns
+      # failures into warnings.
       - name: Compare (interleaved)
         env:
           GATE: ${{ inputs.gate != 'default' && inputs.gate || vars.PERF_GATE || 'fail' }}

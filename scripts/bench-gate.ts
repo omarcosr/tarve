@@ -20,9 +20,26 @@
  * (FIRST_FRAME=1, a few seconds; a build that ignores it runs in full), so a crash at launch, at
  * the first frame or at exit is still a lost run; a crash only in the busy or minimized phase of a
  * skipped round is not seen.
+ *
+ * A regression fails only when a second measurement confirms it (runGate). The first measurement
+ * holds every metric to SUSPICION times both its thresholds, early stop included; the cells with a
+ * metric over that are measured again at once on this runner, up to ROUNDS rounds without a
+ * warm-up and stopping once those metrics' verdicts are fixed, and the job fails on the ones the
+ * second measurement finds over the full thresholds. A regression one measurement catches with
+ * chance p then fails with about p times the chance it is suspected first, which is near 1 just
+ * above the thresholds; holding both measurements to the full thresholds would give about p². On
+ * the saved CI rounds about a third of the jobs of unchanged pull requests are suspected and measure
+ * again. In 24 A/A-like CI scene jobs (8 runs), the base–PR difference of first frame, memory,
+ * threads and handles showed no share that stays with the job (estimate 0, p ≥ 0.5), so a second
+ * measurement on this runner is as independent as one on another; for minimized working set,
+ * threads and CPU the estimates were 28–34% (p 0.2–0.25): not detected, not ruled out. A lost run
+ * or a missing number in either measurement fails (the first one's skips the confirmation), and a
+ * confirmation that cannot run throws, which fails the job.
+ *
  * The comparison goes to GITHUB_STEP_SUMMARY (stdout without it) and the rounds to OUT (default
- * work/bench-gate). SCENES (default empty,fixed,components) and RENDERERS (default cpu: no GPU on
- * CI) make the cells; MINIMIZED passes through to bench-compare.
+ * work/bench-gate; the confirmation's as confirm-round-N.json). SCENES (default
+ * empty,fixed,components) and RENDERERS (default cpu: no GPU on CI) make the cells; MINIMIZED
+ * passes through to bench-compare.
  *
  * Two executables that are the same build apart from what every build changes
  * (scripts/bench-identity.ts) cannot differ, so they are not measured; SKIP_IDENTICAL=0 measures
@@ -95,6 +112,9 @@ export const THRESHOLDS = [
   { key: "paintMs", label: "paint p50", unit: "ms", percent: 20, least: 0.25 },
   { key: "frameMs", label: "frame p50", unit: "ms", percent: 20, least: 0.25 },
 ] as const;
+
+/** The share of both thresholds over which the first measurement suspects a regression (runGate). */
+export const SUSPICION = 0.6;
 
 /**
  * Thresholds of the scenes whose A/A noise (the CI runs and the second run above) is above the
@@ -198,8 +218,9 @@ export function settledVerdict(base: Positions, head: Positions, rounds: number,
 }
 
 export interface Verdict { cell: string; metric: string; regressed: boolean }
-/** A problem that fails the gate; `text` is the summary line, the other fields identify it. */
-export interface Problem { kind: "lost" | "missing" | "regression"; cell: string; round?: number; side?: Side; metric?: string; text: string }
+/** A problem that fails the gate; `text` is the summary line, the other fields identify it (`key`: the metric's). */
+export interface Problem { kind: "lost" | "missing" | "regression"; cell: string; round?: number; side?: Side; metric?: string; key?: string; text: string }
+export interface Report { lines: string[]; problems: Problem[]; verdicts: Verdict[] }
 
 /** The rounds of one gate: what each cell measured, which cells are settled, the lost runs. */
 export class Gate {
@@ -210,13 +231,32 @@ export class Gate {
   readonly settled = new Set<string>();
   readonly lost: Problem[] = [];
   readonly lostCells = new Set<string>();
+  readonly metrics?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly scale: number;
 
-  constructor(readonly cells: Cell[], readonly names: Record<Side, string>, readonly rounds: number, readonly earlyStop = true) {
+  /**
+   * `metrics`: the metric keys each cell measures (a confirmation's, by cell label), every metric
+   * when absent; `scale`: the share of both thresholds every verdict holds the numbers to.
+   */
+  constructor(readonly cells: Cell[], readonly names: Record<Side, string>, readonly rounds: number, readonly earlyStop = true, { metrics, scale = 1 }: { metrics?: ReadonlyMap<string, ReadonlySet<string>>; scale?: number } = {}) {
     if (!Number.isInteger(rounds) || rounds < 2) throw new Error(`ROUNDS must be an integer of at least 2 (each build runs first in a round and second in another), not ${rounds}.`);
+    this.metrics = metrics;
+    this.scale = scale;
     for (const cell of cells) {
       this.samples.set(cellLabel(cell), { base: new Map(), head: new Map() });
       this.used.set(cellLabel(cell), 0);
     }
+  }
+
+  /** The thresholds of the metrics `cell` measures, with its scene's own. */
+  private thresholds(cell: Cell): Threshold[] {
+    const keys = this.metrics?.get(cellLabel(cell));
+    return THRESHOLDS.filter(threshold => !keys || keys.has(threshold.key)).map(threshold => thresholdFor(cell.scene, threshold));
+  }
+
+  /** What this gate holds a metric's numbers to: `scale` of both its thresholds. */
+  private held(threshold: Threshold): Threshold {
+    return { ...threshold, percent: threshold.percent * this.scale, least: threshold.least * this.scale };
   }
 
   /** The cells round `index` runs: all of them in the warm-up, then the ones a round could still change. */
@@ -280,37 +320,45 @@ export class Gate {
    */
   private fixed(cell: Cell): boolean {
     const label = cellLabel(cell), used = this.used.get(label)!, sides = this.samples.get(label)!;
-    return THRESHOLDS.every(threshold => {
+    return this.thresholds(cell).every(threshold => {
       const base = sides.base.get(threshold.key), head = sides.head.get(threshold.key);
-      return base && head && count(base) === used && count(head) === used && settledVerdict(base, head, this.rounds, thresholdFor(cell.scene, threshold)) !== undefined;
+      return base && head && count(base) === used && count(head) === used && settledVerdict(base, head, this.rounds, this.held(threshold)) !== undefined;
     });
   }
 
-  /** The summary's cell sections, the problems (lost runs first) and every metric's verdict. */
-  report(): { lines: string[]; problems: Problem[]; verdicts: Verdict[] } {
+  /**
+   * The summary's cell sections (headed `heading` and the cell), the problems (lost runs first; their
+   * text starts with `heading` too) and every metric's verdict.
+   */
+  report(heading = ""): Report {
     const format = (value: number) => Number.isInteger(value) ? String(value) : value.toFixed(2);
     const range = (values: number[]) => `${format(Math.min(...values))}–${format(Math.max(...values))}`;
-    const lines: string[] = [], problems: Problem[] = [...this.lost], verdicts: Verdict[] = [];
+    // A threshold times the scale is shown as the decimal it stands for.
+    const limitOf = (threshold: Threshold) => `+${Number(threshold.percent.toPrecision(12))}% and +${Number(threshold.least.toPrecision(12))} ${threshold.unit}`.trimEnd();
+    const kind = this.scale === 1 ? "threshold" : "suspicion threshold";
+    const lines: string[] = [], problems: Problem[] = this.lost.map(problem => ({ ...problem, text: heading + problem.text })), verdicts: Verdict[] = [];
     for (const cell of this.cells) {
       const label = cellLabel(cell), used = this.used.get(label)!, sides = this.samples.get(label)!;
       lines.push(
-        `### ${label}`, "",
+        `### ${heading}${label}`, "",
         this.settled.has(label)
           ? `${used} of ${this.rounds} rounds: the remaining rounds could not change any verdict below.`
           : `${used} of ${this.rounds} rounds.`,
-        "", "| metric | base | PR | change | base range | PR range | threshold |", "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        "", `| metric | base | PR | change | base range | PR range | ${kind} |`, "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
       );
-      for (const threshold of THRESHOLDS.map(threshold => thresholdFor(cell.scene, threshold))) {
+      for (const threshold of this.thresholds(cell)) {
+        const held = this.held(threshold);
         const none = { first: [], second: [] };
         const base: Positions = sides.base.get(threshold.key) ?? none, head: Positions = sides.head.get(threshold.key) ?? none;
         const all = (values: Positions) => [...values.first, ...values.second];
-        const limit = `+${threshold.percent}% and +${threshold.least} ${threshold.unit}`.trimEnd();
-        // Neither side reports it (MINIMIZED=0, an app without app.stats()): nothing to compare.
-        if (!count(base) && !count(head)) continue;
+        const limit = this.scale === 1 ? limitOf(threshold) : `${limitOf(held)} (${this.scale} × ${limitOf(threshold)})`;
+        // Neither side reports it (MINIMIZED=0, an app without app.stats()): nothing to compare. A
+        // metric named in `metrics` was measured before, so there it is missing.
+        if (!count(base) && !count(head) && !this.metrics) continue;
         const show = (values: Positions) => count(values) ? format(median(all(values))) : "not measured";
         const shown = (values: Positions) => count(values) ? range(all(values)) : "";
         if (count(base) < used || count(head) < used) {
-          problems.push({ kind: "missing", cell: label, metric: threshold.label, text: `${label}: ${threshold.label} measured in ${count(base)}/${used} base and ${count(head)}/${used} PR rounds` });
+          problems.push({ kind: "missing", cell: label, metric: threshold.label, key: threshold.key, text: `${heading}${label}: ${threshold.label} measured in ${count(base)}/${used} base and ${count(head)}/${used} PR rounds` });
           lines.push(`| ${threshold.label} | ${show(base)} | ${show(head)} | ${count(base)}/${used} vs ${count(head)}/${used} rounds :x: | ${shown(base)} | ${shown(head)} | ${limit} |`);
           verdicts.push({ cell: label, metric: threshold.label, regressed: true });
           continue;
@@ -318,16 +366,62 @@ export class Gate {
         const b = balancedMedian(base), h = balancedMedian(head), delta = h - b;
         const percent = b === 0 ? (delta === 0 ? 0 : Infinity) : delta / b * 100;
         // A settled cell's verdict is the one every completion of its rounds gives.
-        const worse = settledVerdict(base, head, this.rounds, threshold) ?? regressed(b, h, threshold);
+        const worse = settledVerdict(base, head, this.rounds, held) ?? regressed(b, h, held);
         verdicts.push({ cell: label, metric: threshold.label, regressed: worse });
         const change = `${delta >= 0 ? "+" : ""}${format(delta)} (${Number.isFinite(percent) ? `${percent >= 0 ? "+" : ""}${percent.toFixed(1)}%` : "new"})`;
         lines.push(`| ${threshold.label} | ${format(b)} | ${format(h)} | ${change}${worse ? " :x:" : ""} | ${range(all(base))} | ${range(all(head))} | ${limit} |`);
-        if (worse) problems.push({ kind: "regression", cell: label, metric: threshold.label, text: `${label}: ${threshold.label} ${format(b)} → ${`${format(h)} ${threshold.unit}`.trimEnd()} (${change})` });
+        if (worse) problems.push({ kind: "regression", cell: label, metric: threshold.label, key: threshold.key, text: `${heading}${label}: ${threshold.label} ${format(b)} → ${`${format(h)} ${threshold.unit}`.trimEnd()} (${change}), over the ${kind} ${limit}` });
       }
       lines.push("");
     }
     return { lines, problems, verdicts };
   }
+}
+
+/**
+ * One bench-compare call: one run of each build in `order` for each of `cells`, its rows saved as
+ * `name`.json; `firstFrame` ends each run at its first frame. It throws when bench-compare fails.
+ */
+export type RunRound = (round: { name: string; order: Side[]; cells: Cell[]; firstFrame: boolean }) => Promise<Row[]>;
+
+/** Runs `gate`'s rounds from round `start` (0: the warm-up first), its files named after `prefix`; `probe`: settled cells' PR build still runs to its first frame. */
+async function measure(gate: Gate, start: number, prefix: string, probe: boolean, run: RunRound): Promise<void> {
+  for (let index = start; index <= gate.rounds; index++) {
+    const cells = gate.active(index), probed = probe ? gate.probed(index) : [];
+    const order: Side[] = firstSide(index) === "head" ? ["head", "base"] : ["base", "head"];
+    if (cells.length) {
+      console.log(`\n== ${prefix}round ${index}${index === 0 ? " (warm-up, discarded)" : ""}: ${order.map(side => gate.names[side]).join(", ")}; ${cells.map(cellLabel).join(", ")}`);
+      gate.add(index, cells, await run({ name: `${prefix}round-${index}`, order, cells, firstFrame: false }));
+    }
+    if (probed.length) {
+      console.log(`\n== ${prefix}round ${index}, settled cells: ${gate.names.head} up to its first frame; ${probed.map(cellLabel).join(", ")}`);
+      gate.addProbes(index, probed, await run({ name: `${prefix}round-${index}-first-frame`, order: ["head"], cells: probed, firstFrame: true }));
+    }
+  }
+}
+
+/**
+ * Both measurements; `problems` fail the gate. `unconfirmed`: the first measurement's suspicions
+ * that do not fail it, those the confirmation did not find over the thresholds, or all of them when
+ * a lost run or a missing number fails the gate and the confirmation does not run.
+ */
+export interface Outcome { first: Gate; confirmation?: Gate; problems: Problem[]; unconfirmed: Problem[] }
+
+/** Measures `cells` up to `rounds` rounds and confirms their suspected regressions with a second measurement (see the header). */
+export async function runGate(cells: Cell[], names: Record<Side, string>, rounds: number, run: RunRound): Promise<Outcome> {
+  const first = new Gate(cells, names, rounds, true, { scale: SUSPICION });
+  await measure(first, 0, "", true, run);
+  const { problems } = first.report();
+  const suspects = problems.filter(problem => problem.kind === "regression");
+  if (suspects.length < problems.length) return { first, problems: problems.filter(problem => problem.kind !== "regression"), unconfirmed: suspects };
+  if (!suspects.length) return { first, problems, unconfirmed: [] };
+  const metrics = new Map<string, Set<string>>();
+  for (const { cell, key } of suspects) metrics.set(cell, (metrics.get(cell) ?? new Set()).add(key!));
+  const confirmation = new Gate(cells.filter(cell => metrics.has(cellLabel(cell))), names, rounds, true, { metrics });
+  await measure(confirmation, 1, "confirm-", false, run);
+  const confirmed = confirmation.report("confirmation: ").problems;
+  const unconfirmed = suspects.filter(suspect => !confirmed.some(problem => problem.cell === suspect.cell && problem.key === suspect.key));
+  return { first, confirmation, problems: confirmed, unconfirmed };
 }
 
 if (import.meta.main) {
@@ -339,7 +433,7 @@ if (import.meta.main) {
   const rounds = Number(process.env.ROUNDS ?? 9);
   const scenes = (process.env.SCENES ?? "empty,fixed,components").split(",");
   const renderers = (process.env.RENDERERS ?? "cpu").split(",");
-  const gate = new Gate(scenes.flatMap(scene => renderers.map(renderer => ({ scene, renderer }))), names, rounds);
+  const cells = scenes.flatMap(scene => renderers.map(renderer => ({ scene, renderer })));
   const mode = process.env.GATE || "fail";
   if (mode !== "fail" && mode !== "warn") throw new Error(`GATE must be fail or warn, not ${mode}.`);
   const out = resolve(process.env.OUT ?? "work/bench-gate");
@@ -360,40 +454,36 @@ if (import.meta.main) {
   }
 
   const compare = resolve(import.meta.dir, "bench-compare.ts");
-  const run = async (index: number, exes: string[], cells: Cell[], json: string, extra: Record<string, string>): Promise<Row[]> => {
-    const env = { ...process.env, RUNS: "1", HISTORY: "0", CELLS: cells.map(cell => `${cell.scene}:${cell.renderer}`).join(","), JSON: json, ...extra };
-    const child = Bun.spawn([process.execPath, compare, ...exes], { env, stdout: "inherit", stderr: "inherit" });
-    if (await child.exited !== 0) throw new Error(`bench-compare failed in round ${index}.`);
+  const exePaths = { base: baseExe, head: headExe };
+  const { first, confirmation, problems, unconfirmed } = await runGate(cells, names, rounds, async ({ name, order, cells, firstFrame }) => {
+    const json = join(out, `${name}.json`);
+    const env = { ...process.env, RUNS: "1", HISTORY: "0", CELLS: cells.map(cell => `${cell.scene}:${cell.renderer}`).join(","), JSON: json, ...firstFrame ? { FIRST_FRAME: "1" } : {} };
+    const child = Bun.spawn([process.execPath, compare, ...order.map(side => exePaths[side])], { env, stdout: "inherit", stderr: "inherit" });
+    if (await child.exited !== 0) throw new Error(`bench-compare failed in ${name}.`);
     return await Bun.file(json).json();
-  };
-  for (let index = 0; index <= rounds; index++) {
-    const cells = gate.active(index), probed = gate.probed(index);
-    const order = firstSide(index) === "head" ? [headExe, baseExe] : [baseExe, headExe];
-    if (cells.length) {
-      console.log(`\n== round ${index}${index === 0 ? " (warm-up, discarded)" : ""}: ${order.map(exe => basename(exe)).join(", ")}; ${cells.map(cellLabel).join(", ")}`);
-      gate.add(index, cells, await run(index, order, cells, join(out, `round-${index}.json`), {}));
-    }
-    if (probed.length) {
-      console.log(`\n== round ${index}, settled cells: ${names.head} up to its first frame; ${probed.map(cellLabel).join(", ")}`);
-      gate.addProbes(index, probed, await run(index, [headExe], probed, join(out, `round-${index}-first-frame.json`), { FIRST_FRAME: "1" }));
-    }
-  }
+  });
 
-  const { lines, problems } = gate.report();
   const markdown = [
     "## Performance",
     "",
     `Up to ${rounds} interleaved rounds per build on this runner (renderer ${renderers.join(", ")}), after one warm-up round; ` +
     "base and PR are each build's mean of its median as the first and as the second run of a round (the first run of a round is slower), " +
     "and the ranges span all its rounds; a cell stops early once no remaining round could change any of its verdicts. " +
-    "A metric regresses when the PR is worse than base by more than both thresholds. " +
-    (mode === "fail" ? "**A regression, a lost run or a missing number fails this job.**" : "Warnings only (GATE=warn)."),
+    `This first measurement suspects a metric when the PR is worse than base by more than ${SUSPICION} of both its thresholds; ` +
+    "a cell with a suspect metric is measured again right after (confirmation), and fails on the metrics that second measurement finds worse by more than both full thresholds. " +
+    (mode === "fail" ? "**A confirmed regression, a lost run or a missing number fails this job.**" : "Warnings only (GATE=warn)."),
     "",
-    ...lines,
-    ...problems.length ? [`**${problems.length} problem(s).**`, "", ...problems.map(problem => `- :x: ${problem.text}`), ""] : ["No regression above the thresholds, no lost runs.", ""],
+    ...first.report().lines,
+    ...confirmation ? confirmation.report("confirmation: ").lines : [],
+    ...unconfirmed.length ? [
+      confirmation ? "Suspected, but not over the threshold in the confirmation, so not failing:" : "Suspected, not measured again (the problems below fail this job):",
+      "", ...unconfirmed.map(problem => `- ${problem.text}`), "",
+    ] : [],
+    ...problems.length ? [`**${problems.length} problem(s).**`, "", ...problems.map(problem => `- :x: ${problem.text}`), ""] : ["No confirmed regression above the thresholds, no lost runs.", ""],
   ].join("\n");
   await publish(markdown);
-  console.log(`rounds used: ${gate.cells.map(cell => `${cellLabel(cell)} ${gate.used.get(cellLabel(cell))}/${rounds}`).join(", ")}`);
+  const used = (measured: Gate) => measured.cells.map(cell => `${cellLabel(cell)} ${measured.used.get(cellLabel(cell))}/${rounds}`).join(", ");
+  console.log(`rounds used: ${used(first)}${confirmation ? `; confirmation: ${used(confirmation)}` : ""}`);
   for (const problem of problems) console.log(`::${mode === "fail" ? "error" : "warning"} title=Performance::${problem.text}`);
   if (mode === "fail" && problems.length) process.exit(1);
 }
