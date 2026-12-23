@@ -73,7 +73,7 @@ jobs:
           cargo fmt --manifest-path plugins/lottie/native/Cargo.toml -- --check
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-deny
 
@@ -1074,7 +1074,7 @@ jobs:
 
       # Must match the wasm-bindgen crate version in native/Cargo.lock.
       - name: Install wasm-bindgen
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: wasm-bindgen@0.2.129
 
@@ -1317,7 +1317,7 @@ jobs:
           toolchain: "1.100.1"
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-audit
 
