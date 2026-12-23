@@ -94,3 +94,8 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # Only the examples use these icons, and each version has more of them: 3.59 and 1.92 took
+      # about 3 MB more memory in the benchmark app.
+      - dependency-name: "@tabler/icons-react"
+      - dependency-name: lucide-react
