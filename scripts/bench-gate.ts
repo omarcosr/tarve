@@ -28,10 +28,12 @@
  * second measurement finds over the full thresholds. A regression one measurement catches with
  * chance p then fails with about p times the chance it is suspected first, which is near 1 just
  * above the thresholds; holding both measurements to the full thresholds would give about p².
- * Threads are the exception: a run counts 16 to 20 at random, whatever the build, and medians of so
- * few whole numbers jump, so the confirmation compares their averages (`confirmByAverage`), which
- * needs all its rounds. Drawn from the 196 single runs of 9 components jobs, an unchanged build then
- * fails 0.3% of the time instead of 1.2%, and one with 2 threads more 65% instead of 55%. On
+ * Threads are the exception: a run counts 15 to 20 at random, whatever the build, and medians of so
+ * few whole numbers jump, so the confirmation compares their averages (`confirmByAverage`). That
+ * takes all its rounds, about 1.6 minutes more. Simulated from the single runs of 33 components
+ * jobs, drawn by position in the round, an unchanged build then fails 0.1% of the time instead of
+ * 0.5%, and one with 2 threads more 69% instead of 56% (fixed: 72% instead of 60%; empty, whose
+ * counts vary less: 85% instead of 88%). On
  * the saved CI rounds about a third of the jobs of unchanged pull requests are suspected and measure
  * again. In 24 A/A-like CI scene jobs (8 runs), the base–PR difference of first frame, memory,
  * threads and handles showed no share that stays with the job (estimate 0, p ≥ 0.5), so a second
