@@ -1,0 +1,62 @@
+name: WebAssembly
+
+# The WebAssembly runtime @tarve/headless ships (packages/headless/wasm, both builds), on the host the
+# release builds it on (scripts/release.ts). ci.yml and macos.yml each call it, as a job cannot wait
+# for one of another workflow: their headless jobs test this build.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: windows-2025
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          prefix-key: v1-rust
+          shared-key: wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      # Must match the wasm-bindgen crate version in native/Cargo.lock.
+      - name: Install wasm-bindgen
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: wasm-bindgen@0.2.129
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build the WebAssembly runtime
+        run: bun run build:wasm
+
+      - name: Upload the WebAssembly runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarve-headless-wasm
+          if-no-files-found: error
+          retention-days: 14
+          path: packages/headless/wasm/
