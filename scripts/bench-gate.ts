@@ -27,7 +27,13 @@
  * warm-up and stopping once those metrics' verdicts are fixed, and the job fails on the ones the
  * second measurement finds over the full thresholds. A regression one measurement catches with
  * chance p then fails with about p times the chance it is suspected first, which is near 1 just
- * above the thresholds; holding both measurements to the full thresholds would give about p². On
+ * above the thresholds; holding both measurements to the full thresholds would give about p².
+ * Threads are the exception: a run counts 15 to 20 at random, whatever the build, and medians of so
+ * few whole numbers jump, so the confirmation compares their averages (`confirmByAverage`). That
+ * takes all its rounds, about 1.6 minutes more. Simulated from the single runs of 33 components
+ * jobs, drawn by position in the round, an unchanged build then fails 0.1% of the time instead of
+ * 0.5%, and one with 2 threads more 69% instead of 56% (fixed: 72% instead of 60%; empty, whose
+ * counts vary less: 85% instead of 88%). On
  * the saved CI rounds about a third of the jobs of unchanged pull requests are suspected and measure
  * again. In 24 A/A-like CI scene jobs (8 runs), the base–PR difference of first frame, memory,
  * threads and handles showed no share that stays with the job (estimate 0, p ≥ 0.5), so a second
@@ -79,7 +85,7 @@ import { sameBuild } from "./bench-identity";
  *   frames and GPU memory (CPU renderer) never moved.
  * Each threshold leaves every one of these below at least one of its two limits: idle working set,
  * minimized private memory (and its empty-scene limit), threads, handles and minimized CPU were
- * raised for it. A balanced median moves in steps of 0.25, so threads fail from +1.75 on. The plain
+ * raised for it. The plain
  * median of all rounds, which this gate used before, differed by up to 74 ms or 31% in first frame
  * from the run order alone, and failed 74 of the 151 scene jobs of those runs; the balanced median
  * with these thresholds fails none.
@@ -91,7 +97,7 @@ import { sameBuild } from "./bench-identity";
  * (GPU renderer; 0 on the CPU one). The scenes it measured noisier than these thresholds get their
  * own (SCENE_THRESHOLDS).
  */
-export const THRESHOLDS = [
+export const THRESHOLDS: readonly Threshold[] = [
   { key: "firstFrameMs", label: "first frame", unit: "ms", percent: 10, least: 15 },
   { key: "privateMb", label: "private memory (idle)", unit: "MB", percent: 5, least: 10 },
   { key: "wsMb", label: "working set (idle)", unit: "MB", percent: 4, least: 5 },
@@ -99,7 +105,7 @@ export const THRESHOLDS = [
   { key: "minPrivateMb", label: "private memory (minimized)", unit: "MB", percent: 4, least: 6 },
   { key: "minWsMb", label: "working set (minimized)", unit: "MB", percent: 4, least: 6 },
   { key: "gpuMb", label: "GPU memory", unit: "MB", percent: 15, least: 8 },
-  { key: "threads", label: "threads", unit: "", percent: 0, least: 1.5 },
+  { key: "threads", label: "threads", unit: "", percent: 0, least: 1.5, confirmByAverage: true },
   { key: "minThreads", label: "threads (minimized)", unit: "", percent: 0, least: 1 },
   { key: "handles", label: "handles", unit: "", percent: 0, least: 4 },
   { key: "idleCpuPct", label: "idle CPU", unit: "% core", percent: 50, least: 1 },
@@ -111,7 +117,7 @@ export const THRESHOLDS = [
   { key: "layoutMs", label: "layout p50", unit: "ms", percent: 20, least: 0.25 },
   { key: "paintMs", label: "paint p50", unit: "ms", percent: 20, least: 0.25 },
   { key: "frameMs", label: "frame p50", unit: "ms", percent: 20, least: 0.25 },
-] as const;
+];
 
 /** The share of both thresholds over which the first measurement suspects a regression (runGate). */
 export const SUSPICION = 0.6;
@@ -135,7 +141,11 @@ export const SCENE_THRESHOLDS: Record<string, Record<string, { percent: number; 
 };
 
 export type Row = Record<string, unknown>;
-export type Threshold = { key: string; label: string; unit: string; percent: number; least: number };
+export type Threshold = {
+  key: string; label: string; unit: string; percent: number; least: number;
+  /** A confirmation compares each build's averages in place of its medians. */
+  confirmByAverage?: boolean;
+};
 
 /** The threshold of `threshold`'s metric in `scene`. */
 export function thresholdFor(scene: string, threshold: Threshold): Threshold {
@@ -191,15 +201,25 @@ export function medianRange(seen: number[], rounds: number): [number, number] {
   return [(lowA + lowB) / 2, (highA + highB) / 2];
 }
 
-/** The mean of the median of the rounds a build ran first in and of those it ran second in. */
-export function balancedMedian(values: Positions): number {
-  return (median(values.first) + median(values.second)) / 2;
+const average = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
+
+/** As medianRange, for the average: one unknown value leaves it without an upper bound. */
+function averageRange(seen: number[], rounds: number): [number, number] {
+  const low = seen.reduce((sum, value) => sum + value, 0) / rounds;
+  return [low, seen.length < rounds ? Infinity : low];
+}
+
+/** The mean of the median (or average) of the rounds a build ran first in and of those it ran second in. */
+export function balancedMedian(values: Positions, byAverage = false): number {
+  const centre = byAverage ? average : median;
+  return (centre(values.first) + centre(values.second)) / 2;
 }
 
 /** The lowest and highest balancedMedian `side` can have after all `rounds` rounds, from the values seen so far. */
-function balancedRange(values: Positions, side: Side, rounds: number): [number, number] {
+function balancedRange(values: Positions, side: Side, rounds: number, byAverage: boolean): [number, number] {
+  const range = byAverage ? averageRange : medianRange;
   const first = Array.from({ length: rounds }, (_, index) => firstSide(index + 1)).filter(runsFirst => runsFirst === side).length;
-  const [firstLow, firstHigh] = medianRange(values.first, first), [secondLow, secondHigh] = medianRange(values.second, rounds - first);
+  const [firstLow, firstHigh] = range(values.first, first), [secondLow, secondHigh] = range(values.second, rounds - first);
   return [(firstLow + secondLow) / 2, (firstHigh + secondHigh) / 2];
 }
 
@@ -209,9 +229,9 @@ function balancedRange(values: Positions, side: Side, rounds: number): [number, 
  * regressed() grows with the PR's balanced median and shrinks with base's, and a balanced median
  * grows with every value, so the extremes decide.
  */
-export function settledVerdict(base: Positions, head: Positions, rounds: number, threshold: Threshold): boolean | undefined {
+export function settledVerdict(base: Positions, head: Positions, rounds: number, threshold: Threshold, byAverage = false): boolean | undefined {
   if ([base, head].some(values => [...values.first, ...values.second].some(value => value < 0))) return undefined;
-  const [baseLow, baseHigh] = balancedRange(base, "base", rounds), [headLow, headHigh] = balancedRange(head, "head", rounds);
+  const [baseLow, baseHigh] = balancedRange(base, "base", rounds, byAverage), [headLow, headHigh] = balancedRange(head, "head", rounds, byAverage);
   if (regressed(baseHigh, headLow, threshold)) return true;
   if (!regressed(baseLow, headHigh, threshold)) return false;
   return undefined;
@@ -257,6 +277,11 @@ export class Gate {
   /** What this gate holds a metric's numbers to: `scale` of both its thresholds. */
   private held(threshold: Threshold): Threshold {
     return { ...threshold, percent: threshold.percent * this.scale, least: threshold.least * this.scale };
+  }
+
+  /** Whether this gate, a confirmation, compares the metric's averages. */
+  private byAverage(threshold: Threshold): boolean {
+    return this.metrics !== undefined && threshold.confirmByAverage === true;
   }
 
   /** The cells round `index` runs: all of them in the warm-up, then the ones a round could still change. */
@@ -322,7 +347,7 @@ export class Gate {
     const label = cellLabel(cell), used = this.used.get(label)!, sides = this.samples.get(label)!;
     return this.thresholds(cell).every(threshold => {
       const base = sides.base.get(threshold.key), head = sides.head.get(threshold.key);
-      return base && head && count(base) === used && count(head) === used && settledVerdict(base, head, this.rounds, this.held(threshold)) !== undefined;
+      return base && head && count(base) === used && count(head) === used && settledVerdict(base, head, this.rounds, this.held(threshold), this.byAverage(threshold)) !== undefined;
     });
   }
 
@@ -363,10 +388,11 @@ export class Gate {
           verdicts.push({ cell: label, metric: threshold.label, regressed: true });
           continue;
         }
-        const b = balancedMedian(base), h = balancedMedian(head), delta = h - b;
+        const byAverage = this.byAverage(threshold);
+        const b = balancedMedian(base, byAverage), h = balancedMedian(head, byAverage), delta = h - b;
         const percent = b === 0 ? (delta === 0 ? 0 : Infinity) : delta / b * 100;
         // A settled cell's verdict is the one every completion of its rounds gives.
-        const worse = settledVerdict(base, head, this.rounds, held) ?? regressed(b, h, held);
+        const worse = settledVerdict(base, head, this.rounds, held, byAverage) ?? regressed(b, h, held);
         verdicts.push({ cell: label, metric: threshold.label, regressed: worse });
         const change = `${delta >= 0 ? "+" : ""}${format(delta)} (${Number.isFinite(percent) ? `${percent >= 0 ? "+" : ""}${percent.toFixed(1)}%` : "new"})`;
         lines.push(`| ${threshold.label} | ${format(b)} | ${format(h)} | ${change}${worse ? " :x:" : ""} | ${range(all(base))} | ${range(all(head))} | ${limit} |`);
@@ -470,7 +496,7 @@ if (import.meta.main) {
     "base and PR are each build's mean of its median as the first and as the second run of a round (the first run of a round is slower), " +
     "and the ranges span all its rounds; a cell stops early once no remaining round could change any of its verdicts. " +
     `This first measurement suspects a metric when the PR is worse than base by more than ${SUSPICION} of both its thresholds; ` +
-    "a cell with a suspect metric is measured again right after (confirmation), and fails on the metrics that second measurement finds worse by more than both full thresholds. " +
+    "a cell with a suspect metric is measured again right after (confirmation), and fails on the metrics that second measurement finds worse by more than both full thresholds (threads: by their averages, not medians). " +
     (mode === "fail" ? "**A confirmed regression, a lost run or a missing number fails this job.**" : "Warnings only (GATE=warn)."),
     "",
     ...first.report().lines,
