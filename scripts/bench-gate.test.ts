@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { Gate, THRESHOLDS, balancedMedian, firstSide, medianRange, regressed, settledVerdict, type Cell, type Positions, type Problem, type Row } from "./bench-gate";
+import { Gate, SUSPICION, THRESHOLDS, balancedMedian, firstSide, medianRange, regressed, runGate, settledVerdict, type Cell, type Positions, type Problem, type Row } from "./bench-gate";
 
 describe("medianRange", () => {
   test("bounds the median of the remaining rounds by the seen order statistics", () => {
@@ -75,9 +75,9 @@ const inCells = (cells: Cell[]) => (row: Row) => cells.some(cell => cell.scene =
  * never reach the gate; its PR build's first-frame run stands in for the recorded PR run (a run
  * that failed in the recording fails there too).
  */
-function replay(cells: Cell[], rows: Row[][]) {
+function replay(cells: Cell[], rows: Row[][], scale = 1) {
   const rounds = rows.length - 1;
-  const full = new Gate(cells, names, rounds, false), early = new Gate(cells, names, rounds);
+  const full = new Gate(cells, names, rounds, false, { scale }), early = new Gate(cells, names, rounds, true, { scale });
   let runs = 0;
   for (let index = 0; index <= rounds; index++) {
     full.add(index, cells, rows[index]!);
@@ -110,6 +110,12 @@ describe("early stop on recorded gates", async () => {
       expect(identity(early.report().problems)).toEqual(identity(full.report().problems));
       expect(runs).toBeLessThan(2 * rounds * cells.length);
       console.log(`${name}: ${runs}/${2 * rounds * cells.length} runs; rounds used ${cells.map(cell => early.used.get(`${cell.scene} · ${cell.renderer}`)).join(" ")}`);
+    });
+
+    test(`${name}: at the suspicion threshold too`, () => {
+      const { full, early } = replay(cells, rows, SUSPICION);
+      expect(early.report().verdicts).toEqual(full.report().verdicts);
+      expect(identity(early.report().problems)).toEqual(identity(full.report().problems));
     });
   }
 
@@ -163,6 +169,76 @@ describe("Gate", () => {
 
   test("a PR slower in both positions still fails", () => {
     expect(firstFrameProblems((side, first) => (first ? 390 : 300) * (side === "head" ? 1.2 : 1))).toEqual([expect.stringContaining("first frame")]);
+  });
+});
+
+describe("confirmation", () => {
+  const cells = [{ scene: "fixed", renderer: "cpu" }];
+  const ones = Object.fromEntries(THRESHOLDS.map(({ key }) => [key, 1]));
+
+  /**
+   * runGate over one cell whose runs report 1 for every metric and a 200 ms first frame, changed by
+   * `change(side, round, confirming)`: null loses the run, an undefined value leaves a metric out;
+   * `fail` makes the confirmation's bench-compare fail. Also returns the names of the bench-compare calls.
+   */
+  async function gate(change: (side: "base" | "head", round: number, confirming: boolean) => Row | null, fail = false) {
+    const calls: string[] = [];
+    const outcome = await runGate(cells, names, 9, async ({ name, order, cells }) => {
+      const confirming = name.startsWith("confirm-"), round = Number(/round-(\d+)/.exec(name)![1]);
+      if (fail && confirming) throw new Error(`bench-compare failed in ${name}.`);
+      calls.push(name);
+      return order.flatMap(side => {
+        const changed = change(side, round, confirming);
+        return changed === null ? [] : cells.map(cell => ({ exe: names[side], ...cell, ...ones, firstFrameMs: 200, ...changed }));
+      });
+    });
+    return { ...outcome, calls, failing: outcome.problems.map(({ kind, metric }) => `${kind}${metric ? `: ${metric}` : ""}`) };
+  }
+  /** The PR's first frame: `first` ms in the first measurement, `second` in the confirmation (base: 200). */
+  const prFirstFrame = (first: number, second: number) => (side: "base" | "head", _round: number, confirming: boolean): Row => side === "head" ? { firstFrameMs: confirming ? second : first } : {};
+  // First frame's thresholds are +10% and +15 ms; 214 ms is over 0.6 of both, not over both.
+  const suspected = 214;
+
+  test("a gate without a suspicion measures nothing more", async () => {
+    const { failing, calls } = await gate(() => ({}));
+    expect(failing).toEqual([]);
+    expect(calls.filter(name => name.startsWith("confirm-"))).toEqual([]);
+  });
+
+  test("a regression the confirmation does not find over the threshold passes, named as a suspicion", async () => {
+    const { failing, unconfirmed, calls } = await gate(prFirstFrame(300, suspected));
+    expect(failing).toEqual([]);
+    expect(unconfirmed.map(problem => problem.text)).toEqual([expect.stringContaining("first frame 200 → 300 ms (+100 (+50.0%)), over the suspicion threshold +6% and +9 ms (0.6 × +10% and +15 ms)")]);
+    expect(calls).toContain("confirm-round-1");
+  });
+
+  test("a regression the confirmation repeats fails, named with its threshold", async () => {
+    const { failing, problems } = await gate(prFirstFrame(300, 300));
+    expect(failing).toEqual(["regression: first frame"]);
+    expect(problems[0]!.text).toEndWith("first frame 200 → 300 ms (+100 (+50.0%)), over the threshold +10% and +15 ms");
+  });
+
+  test("a first measurement under the threshold but over the suspicion threshold is confirmed", async () => {
+    expect((await gate(prFirstFrame(suspected, 300))).failing).toEqual(["regression: first frame"]);
+  });
+
+  test("a confirmation that loses a run, misses the number on one or both sides, or cannot run fails", async () => {
+    const regression = prFirstFrame(300, 300);
+    const lost = await gate((side, round, confirming) => confirming && side === "head" ? null : regression(side, round, confirming));
+    expect(lost.failing).toContain("lost");
+    const missing = await gate((side, round, confirming) => confirming && side === "head" ? { firstFrameMs: undefined } : regression(side, round, confirming));
+    expect(missing.failing).toEqual(["missing: first frame"]);
+    const neither = await gate((side, round, confirming) => confirming ? { firstFrameMs: undefined } : regression(side, round, confirming));
+    expect(neither.failing).toEqual(["missing: first frame"]);
+    await expect(gate(regression, true)).rejects.toThrow("bench-compare failed in confirm-round-1.");
+  });
+
+  test("a first measurement with a regression and a lost run or a missing number fails whatever the confirmation would find", async () => {
+    const clean = prFirstFrame(300, 200);
+    const lost = await gate((side, round, confirming) => side === "head" && round === 0 && !confirming ? null : clean(side, round, confirming));
+    expect(lost.failing).toEqual(["lost"]);
+    const missing = await gate((side, round, confirming) => side === "head" && round === 1 && !confirming ? { ...clean(side, round, confirming), threads: undefined } : clean(side, round, confirming));
+    expect(missing.failing).toEqual(["missing: threads"]);
   });
 });
 

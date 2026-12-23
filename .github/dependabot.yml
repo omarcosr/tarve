@@ -38,6 +38,8 @@ updates:
       # together with their vendored sources.
       - dependency-name: accesskit_windows
       - dependency-name: accesskit_android
+      # Its newer versions ask for newer accesskit_windows and accesskit_atspi_common than the copies.
+      - dependency-name: accesskit_winit
       - dependency-name: android-activity
       - dependency-name: rquickjs-sys
       - dependency-name: taffy
