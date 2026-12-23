@@ -1037,63 +1037,14 @@ jobs:
           TARVE_NATIVE_PROFILE: release-dev
         run: bun run smoke:node-cli-package
 
-  # The WebAssembly runtime @tarve/headless ships (packages/headless/wasm, both builds), built once
-  # on the host the release builds it on (scripts/release.ts): the headless jobs on every OS and the
-  # Windows headless runtimes run this same build.
+  # Built once: the headless jobs on every OS and the Windows headless runtimes run this same build.
   wasm:
-    name: WebAssembly build
+    name: WebAssembly
     needs: triage
-    runs-on: windows-2025
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.5.0"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: "1.100.1"
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: native
-          prefix-key: v1-rust
-          shared-key: wasm
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      # Must match the wasm-bindgen crate version in native/Cargo.lock.
-      - name: Install wasm-bindgen
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
-        with:
-          tool: wasm-bindgen@0.2.129
-
-      - name: Install JS dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Build the WebAssembly runtime
-        run: bun run build:wasm
-
-      - name: Upload the WebAssembly runtime
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tarve-headless-wasm
-          if-no-files-found: error
-          retention-days: 14
-          path: packages/headless/wasm/
+    uses: ./.github/workflows/wasm.yml
 
   # @tarve/headless renders with the WebAssembly build: no window, GPU or native library. Running it on
-  # every OS (macOS on ARM in macos-headless) checks that the stored image snapshots are byte-identical
+  # every OS (macOS on ARM in macos.yml) checks that the stored image snapshots are byte-identical
   # everywhere, which is the package's promise.
   # Then the official plugins (plugins/*): bun run test:plugins builds each one's library for this OS and
   # runs its native and Bun tests, against Tarve's native library and the WebAssembly runtime the wasm
@@ -1207,84 +1158,6 @@ jobs:
           TARVE_REDUCED_MOTION: "0"
           TARVE_SMOKE_FORCED_WGPU: "0"
         run: bun run test:plugins
-
-  # The headless snapshots on macOS on ARM, and @tarve/plugin-video-render's lint, tests and scenarios
-  # there: macOS renders no video, so they check that every way in answers unsupported. One job, as
-  # GitHub often has no such machine to give; actions-upkeep.yml runs it again when it got none.
-  macos-headless:
-    name: Headless and video-render plugin (macos-26)
-    needs: wasm
-    runs-on: macos-26
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.5.0"
-
-      - name: Cache Bun packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: "1.100.1"
-          components: clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: plugins/video-render/native
-          prefix-key: v1-rust
-          shared-key: video-render-${{ runner.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      - name: Install JS dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Download the WebAssembly runtime
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: tarve-headless-wasm
-          path: packages/headless/wasm
-
-      - name: Headless tests and image snapshots
-        run: bun run test:headless
-
-      - name: Router tests
-        if: ${{ !cancelled() }}
-        run: bun run test:router
-
-      - name: Upload snapshot differences
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: tarve-headless-snapshots-macos-26-${{ github.run_id }}
-          if-no-files-found: ignore
-          path: packages/headless/__snapshots__/*.actual.png
-          retention-days: 14
-
-      - name: Lint the video-render plugin
-        if: ${{ !cancelled() }}
-        run: bun run lint:plugin:video-render
-
-      # No library is built for macOS: the crate's tests, and the scenarios' unsupported answers.
-      - name: Native crate tests and unsupported answers
-        if: ${{ !cancelled() }}
-        run: |
-          cargo test --release --manifest-path plugins/video-render/native/Cargo.toml
-          bun test plugins/video-render
 
   # Known vulnerabilities in the locked dependency graphs. Unmaintained/yanked
   # advisories only warn; cargo audit fails on a vulnerability.
