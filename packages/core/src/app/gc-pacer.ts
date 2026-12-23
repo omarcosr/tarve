@@ -35,12 +35,13 @@ export function noteFlushedValues(values: number): void {
 
 /**
  * The user started the app with Bun's idle GC timer off (`BUN_GC_TIMER_DISABLE`, read by Bun at
- * startup; only its presence counts, any value, as for Bun). That timer was what gave back the
- * garbage of a burst of updates once allocation stopped; here a collection follows updates
- * instead (`noteUpdate`). Tarve does not set it itself: Bun.spawn and Workers take Bun's startup
- * environment whatever the app deletes, so the app's own child processes would run without it.
+ * startup). That timer was what gave back the garbage of a burst of updates once allocation
+ * stopped; here a collection follows updates instead (`noteUpdate`). Tarve does not set it itself:
+ * Bun.spawn and Workers take Bun's startup environment whatever the app deletes, so the app's own
+ * child processes would run without it.
+ * The values that leave the timer on are Bun's (measured on 1.4.0 and 1.5.0); any other turns it off.
  */
-const idleTimerOff = gc !== undefined && typeof process !== "undefined" && process.env?.BUN_GC_TIMER_DISABLE !== undefined;
+const idleTimerOff = gc !== undefined && typeof process !== "undefined" && !/^(0|false|no|off)?$/i.test(process.env?.BUN_GC_TIMER_DISABLE ?? "");
 /** At most this long after an update, a collection: Bun's own timer's period while busy. */
 const ACTIVE_COLLECT_MS = 1000;
 let activeTimer: ReturnType<typeof setTimeout> | undefined;
