@@ -2,13 +2,15 @@ name: macOS
 
 # macOS port gate (reports/gap/apple.md, reports/gap/macos-ts.md, reports/gap/macos-ci.md):
 # native lint/tests on darwin, the release .dylib, the darwin TS tests, an example .app and its
-# app-zip. Signing/notarization runs only when the Apple secrets exist.
+# app-zip, the headless snapshots and the video-render plugin. Signing/notarization runs only when
+# the Apple secrets exist.
 #
 # Runs only for changes to what it builds and tests: the native crate and what it compiles in or
 # reads (headless fonts, tests/fixtures), @tarve/core and the packages it or the example apps
-# load (protocol, react-icons, svelte's build plugin), the Go host (its window smoke), the
-# scripts, the examples and the root build files. The release does not use this workflow
-# (release.yml waits on ci.yml).
+# load (protocol, react-icons, svelte's build plugin), the packages `bun run test:headless` and
+# `test:router` test, the video-render plugin, the Go host (its window smoke), the scripts, the
+# examples and the root build files. The release does not use this workflow (release.yml waits on
+# ci.yml): GitHub can have no macOS machine for hours.
 on:
   push:
     branches: ["main", "master"]
@@ -20,7 +22,13 @@ on:
       - "packages/protocol/**"
       - "packages/react-icons/**"
       - "packages/svelte/**"
-      - "packages/headless/fonts/**"
+      - "packages/headless/**"
+      - "packages/test/**"
+      - "packages/ui-extra/**"
+      - "packages/transitions/**"
+      - "packages/update-ui/**"
+      - "packages/router/**"
+      - "plugins/video-render/**"
       - "tests/**"
       - "scripts/**"
       - "examples/**"
@@ -29,6 +37,7 @@ on:
       - "bunfig.toml"
       - "tsconfig*.json"
       - ".github/workflows/macos.yml"
+      - ".github/workflows/wasm.yml"
   pull_request:
     paths: *macos-paths
   workflow_dispatch:
@@ -389,6 +398,88 @@ jobs:
           path: |
             work/*.png
             work/*.log
+
+  wasm:
+    name: WebAssembly
+    uses: ./.github/workflows/wasm.yml
+
+  # The headless snapshots on macOS on ARM, and @tarve/plugin-video-render's lint, tests and scenarios
+  # there: macOS renders no video, so they check that every way in answers unsupported. One job, as
+  # GitHub often has no such machine to give; actions-upkeep.yml runs it again when it got none.
+  macos-headless:
+    name: Headless and video-render plugin (macos-26)
+    needs: wasm
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+
+      - name: Cache Bun packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'examples/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: plugins/video-render/native
+          prefix-key: v1-rust
+          shared-key: video-render-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Download the WebAssembly runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarve-headless-wasm
+          path: packages/headless/wasm
+
+      - name: Headless tests and image snapshots
+        run: bun run test:headless
+
+      - name: Router tests
+        if: ${{ !cancelled() }}
+        run: bun run test:router
+
+      - name: Upload snapshot differences
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarve-headless-snapshots-macos-26-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: packages/headless/__snapshots__/*.actual.png
+          retention-days: 14
+
+      - name: Lint the video-render plugin
+        if: ${{ !cancelled() }}
+        run: bun run lint:plugin:video-render
+
+      # No library is built for macOS: the crate's tests, and the scenarios' unsupported answers.
+      - name: Native crate tests and unsupported answers
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --release --manifest-path plugins/video-render/native/Cargo.toml
+          bun test plugins/video-render
 
   # Developer ID signing + notarization of the arm64 .app. Runs only when the secrets exist
   # (never on pull requests from forks, which do not receive secrets).
