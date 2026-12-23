@@ -1,8 +1,8 @@
 name: WebAssembly
 
 # The WebAssembly runtime @tarve/headless ships (packages/headless/wasm, both builds), on the host the
-# release builds it on (scripts/release.ts). ci.yml and macos.yml each call it, as a workflow takes
-# artifacts of its own run: their headless jobs test this build.
+# release builds it on (scripts/release.ts). ci.yml and macos.yml each call it, as a job cannot wait
+# for one of another workflow: their headless jobs test this build.
 on:
   workflow_call:
 

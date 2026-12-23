@@ -1037,7 +1037,7 @@ jobs:
           TARVE_NATIVE_PROFILE: release-dev
         run: bun run smoke:node-cli-package
 
-  # Built once: the headless jobs on every OS and the Windows headless runtimes run this same build.
+  # Built once: the headless jobs here and the Windows headless runtimes run this same build.
   wasm:
     name: WebAssembly
     needs: triage
