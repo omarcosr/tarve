@@ -1,12 +1,17 @@
 name: Actions upkeep
 
-# Every half hour (scripts/actions-upkeep.ts):
+# At the end of every run, and every half hour (scripts/actions-upkeep.ts):
 # - a run of the last day that failed only because GitHub had no machine for some jobs (its macOS on
 #   ARM machines run out for hours) runs those jobs again; one with a failure of its own does not.
-#   On a schedule, as GitHub starts no workflow for the end of a run a workflow's token re-ran;
+#   The schedule is for the runs this re-ran, whose end starts no workflow (they use its token);
+#   GitHub delays and drops scheduled runs, so it is not the only trigger;
 # - the caches main's newer lockfiles replaced go: together they pass the repository's 10 GB, and
 #   GitHub then evicts caches still in use, whose jobs build from nothing.
 on:
+  # Runs main's copy of this file and of the script, never a pull request's.
+  workflow_run:
+    workflows: [CI, macOS, Android, Perf]
+    types: [completed]
   schedule:
     - cron: "17,47 * * * *"
   workflow_dispatch:
