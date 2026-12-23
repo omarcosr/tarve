@@ -74,7 +74,11 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: miniz_oxide
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: objc2
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: objc2-app-kit
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: windows-sys
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: bun
