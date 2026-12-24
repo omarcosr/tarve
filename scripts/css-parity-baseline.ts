@@ -18,8 +18,16 @@ function chromePath(): string {
   throw new Error("Chrome not found (set CHROME)");
 }
 
+// A dumped page has no pointer and no window focus: each state becomes a class of the same
+// specificity, on the element and, as the state goes, on what holds it.
+const STATE_CLASS: Record<string, string> = { ":hover": ".is-hovered", ":focus-within": ".has-focus", ":focus": ".is-focused" };
+const asClasses = (css: string) => css.replace(/:(?:hover|focus-within|focus)(?![\w-])/g, state => STATE_CLASS[state]!);
 const MEASURE = `<script>
 addEventListener("load", () => {
+  const { hover, focus } = __STATE__;
+  for (let element = hover && document.getElementById(hover); element; element = element.parentElement) element.classList.add("is-hovered");
+  for (let element = focus && document.getElementById(focus); element; element = element.parentElement) element.classList.add("has-focus");
+  if (focus) document.getElementById(focus).classList.add("is-focused");
   const root = document.getElementById("case").getBoundingClientRect();
   const boxes = {};
   for (const element of document.querySelectorAll("#case [id]")) {
@@ -44,7 +52,7 @@ const baseline: Record<string, Record<string, number[]>> = only ? JSON.parse(rea
 try {
   for (const item of CASES.filter(item => picked(item.name))) {
     const file = join(dir, "case.html");
-    writeFileSync(file, `<!doctype html><html><head><meta charset="utf-8"><style>${BASE_CSS}\n${item.css}</style></head><body><div id="case">${item.html}</div>${MEASURE}</body></html>`);
+    writeFileSync(file, `<!doctype html><html><head><meta charset="utf-8"><style>${BASE_CSS}\n${asClasses(item.css)}</style></head><body><div id="case">${item.html}</div>${MEASURE.replace("__STATE__", JSON.stringify(item.state ?? {}))}</body></html>`);
     const { width, height } = VIEWPORT;
     const run = spawnSync(chrome, ["--headless=new", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1", `--window-size=${width},${height}`,
       `--user-data-dir=${join(dir, "profile")}`, "--dump-dom", `file:///${file.replace(/\\/g, "/")}`], { encoding: "utf8", timeout: 60_000 });
