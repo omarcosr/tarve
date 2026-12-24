@@ -17,7 +17,7 @@ import { expandAudio, expandVideo, mediaRequest, type MediaElementProps, type Me
 import { expandHtml, expandInput, formValues, HTML_ELEMENTS, HTML_INPUT_TYPES, labelControl, storedValue, valueKeeper, type FormContext, type Labelable } from "../html-elements";
 import { currentRenderEpoch, currentRenderScope, onRenderScopeEnd, scopedState } from "../render-scope";
 import type { NativeNode } from "../protocol";
-import { accessibleProps } from "./aria";
+import { accessibleProps, ARIA_PROPS } from "./aria";
 
 /**
  * HTML intrinsic elements (`<h1>`, `<form>`, `<select>`, `<div style={{ overflow }}>`…)
@@ -163,6 +163,61 @@ function fieldText(kind: FieldKind, id: string, defaultValue: string): { value: 
 let expandedTypes: ReadonlySet<string> | undefined;
 const scrolls = (value: unknown) => value === "auto" || value === "scroll";
 
+/** Block elements that compile to no `div`, whose `overflow`, `overflowX` and `overflowY` a `div` around them takes. */
+const SCROLLING_BLOCKS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "ul", "ol", "li", "dl", "dt", "dd", "blockquote", "details", "table"]);
+/** What a scroll container's style gives the content it lays out; the rest is its box's, which stays put while that scrolls. */
+const SCROLL_CONTENT = new Set(["display", "direction", "flexDirection", "wrap", "flexWrap", "gap", "rowGap", "columnGap", "align", "alignItems", "alignContent", "justify", "justifyContent", "justifyItems",
+  "columns", "rows", "autoRows", "autoColumns", "autoFlow", "gridAutoFlow", "foreground", "color", "fontSize", "fontWeight", "fontFamily", "fontStyle", "fontVariantNumeric", "fontFeatureSettings",
+  "letterSpacing", "wordSpacing", "tabSize", "lineHeight", "lineClamp", "whiteSpace", "wordBreak", "overflowWrap", "textAlign", "textIndent", "textTransform", "textOverflow", "textShadow", "textDirection",
+  "textDecoration", "textDecorationStyle", "textDecorationColor", "textDecorationThickness", "textUnderlineOffset", "strokeWidth"]);
+/** States the box is in: the text its content inherits takes their colour too. */
+const STATE_STYLES = new Set(["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "groupActive", "focusWithin", "inactive"]);
+/** Styles for a state, theme or window size, whose keys divide as the element's own. */
+const NESTED_STYLES = new Set([...STATE_STYLES, "dark", "contrastMore", "forcedColors", "notForcedColors", "rtl", "ltr",
+  "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe"]);
+/** `style` divided between a scroll container's box and its content. */
+function divideStyle(style: Record<string, unknown>): [box: Record<string, unknown>, content: Record<string, unknown>] {
+  const box: Record<string, unknown> = {}, content: Record<string, unknown> = {};
+  for (const key in style) {
+    const value = style[key];
+    if (NESTED_STYLES.has(key) && value && typeof value === "object") {
+      const [outer, inner] = divideStyle(value as Record<string, unknown>);
+      if (STATE_STYLES.has(key)) box[key] = value;
+      else if (Object.keys(outer).length) box[key] = outer;
+      if (Object.keys(inner).length) content[key] = inner;
+    } else if (key === "transition") box[key] = content[key] = value;
+    else if (SCROLL_CONTENT.has(key) && !(key === "display" && value === "none")) content[key] = value;
+    else {
+      box[key] = value;
+      // The box has the padding, in place of the element's user-agent one.
+      if (key.startsWith("padding") && value !== undefined) content[key] = value && typeof value === "object" ? Object.fromEntries(Object.keys(value).map(side => [side, 0])) : 0;
+    }
+  }
+  return [box, content];
+}
+/** Props of the element as a node, besides its `on*` handlers: a scroll container takes them, being the element. */
+const NODE_PROPS = new Set(["id", "ref", ...ARIA_PROPS, "focusable", "autoFocus", "keepFocus", "draggable", "dropTarget", "fileDropTarget", "motionFrom", "motionWait", "followTail"]);
+
+/**
+ * `child` as the scroll container its overflow makes it: a `div` of its box, margins (its user-agent
+ * ones too), id, ref, handlers and semantics, around the element laying out what it holds.
+ */
+function scrollBox(child: VNode, style: Record<string, unknown>, path: string, context: IntrinsicContext): VNode {
+  const [box, content] = divideStyle(style);
+  const outer: Record<string, unknown> = {}, own: Record<string, unknown> = {};
+  // A `<details>`' onToggle is its own.
+  for (const key in child.props) (NODE_PROPS.has(key) || (key.startsWith("on") && key !== "onToggle") ? outer : own)[key] = child.props[key];
+  if (outer.id !== undefined) own.id = `${String(outer.id)}-content`;
+  let inner = jsx(child.type, { ...own, style: content });
+  for (let expanded: IntrinsicExpansion | undefined; typeof inner.type === "string" && (expanded = expandIntrinsic(inner, path, context)); ) inner = expanded.element;
+  const { uaMargin, style: innerStyle } = inner.props as { uaMargin?: object; style?: Record<string, unknown> };
+  if (innerStyle?.margin !== undefined && box.margin === undefined) box.margin = innerStyle.margin;
+  // The em of a user-agent margin is the element's font size, which its content holds.
+  if (uaMargin && typeof innerStyle?.fontSize === "number") box.fontSize = innerStyle.fontSize;
+  inner = { ...inner, props: { ...inner.props, uaMargin: undefined, style: { ...innerStyle, margin: 0 } } };
+  return jsx("div", { ...outer, ...(uaMargin ? { uaMargin } : {}), style: box, children: inner }, child.key);
+}
+
 /** The component element an intrinsic `child` compiles as; undefined when `child` is a native kind. */
 export function expandIntrinsic(child: VNode, path: string, context: IntrinsicContext): IntrinsicExpansion | undefined {
   if (typeof child.type !== "string") return undefined;
@@ -176,6 +231,15 @@ export function expandIntrinsic(child: VNode, path: string, context: IntrinsicCo
     "textarea", "button", "a", "svg", "label", "select", "option", "progress", "hr", "div",
   ]);
   if (!expandedTypes.has(child.type) && !(child.type in headingPreset)) return undefined;
+  if (SCROLLING_BLOCKS.has(child.type)) {
+    const style = (child.props as { style?: Record<string, unknown> }).style;
+    if (style && (scrolls(style.overflow) || scrolls(style.overflowX) || scrolls(style.overflowY))) return { element: scrollBox(child, style, path, context) };
+    // Clipping takes no scroll container: overflowX/overflowY collapse into the element's own overflow, as a div's do.
+    if (style && (style.overflowX !== undefined || style.overflowY !== undefined)) {
+      const { overflow, overflowX = overflow, overflowY = overflow, ...rest } = style;
+      return expandIntrinsic({ ...child, props: { ...child.props, style: { ...rest, overflow: (overflowX ?? "visible") === "visible" && (overflowY ?? "visible") === "visible" ? "visible" : "hidden" } } }, path, context);
+    }
+  }
   if (child.type in headingPreset) {
     const { userAgentStyles: _ua, ...props } = child.props as Parameters<typeof Text>[0] & { userAgentStyles?: boolean };
     const preset = headingPreset[child.type as keyof typeof headingPreset];

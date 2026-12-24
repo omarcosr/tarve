@@ -1,5 +1,8 @@
-import type { BackdropFilterFunction, BoxShadow, FilterFunction, FilterObject, Gradient, StateStyle, Style, StyleAnimation, SyntaxTheme, SystemColors } from "./protocol";
+import type { BackdropFilterFunction, BoxShadow, FilterFunction, FilterObject, Gradient, StateStyle, Style, StyleAnimation, SyntaxTheme, SystemColors, TextShadow } from "./protocol";
 import { cssColor, GRADIENT, normalizeGradient, parseBoxShadow, parseGradient, parseTextShadow, parseTransform, SYSTEM_COLOR_NAMES } from "./css-shadow";
+import { splitTopLevel, type ColorTheme } from "./css-color";
+import { STYLE_KEYS } from "./bridge/wire-keys";
+import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
 import { appearanceEpoch, currentContrast, readSystemColors, systemAppearance, type ColorScheme } from "./viewport";
 
 export interface ThemeColors {
@@ -289,7 +292,13 @@ function systemColored(selected: ThemeDefinition): ThemeDefinition {
 export function luminance(color: string): number | null {
   const hex = color.trim().replace(/^#/, "");
   const full = hex.length === 3 || hex.length === 4 ? [...hex.slice(0, 3)].map(c => c + c).join("") : hex.slice(0, 6);
-  if (!/^[0-9a-f]{6}$/i.test(full)) return null;
+  if (!/^[0-9a-f]{6}$/i.test(full)) {
+    if (color.startsWith("#")) return null;
+    let converted: string;
+    try { converted = cssColor(color); } catch { return null; }
+    // A system colour or a token comes back as it is.
+    return converted.startsWith("#") ? luminance(converted) : null;
+  }
   const [r, g, b] = [0, 2, 4].map(i => parseInt(full.slice(i, i + 2), 16) / 255);
   return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
 }
@@ -363,12 +372,29 @@ export function resolveThemeColor(value: string, selected: ThemeDefinition): str
   return resolveThemeToken(value, selected) ?? systemColor(value, selected);
 }
 
+/** What colour functions read from the theme that painted last: made once, as nearly every colour is of one theme. */
+let colorTheme: ColorTheme & { of?: ThemeDefinition } = { resolve: value => value, dark: () => false };
+
+function colorsOf(selected: ThemeDefinition): ColorTheme {
+  if (colorTheme.of !== selected) {
+    colorTheme = { of: selected, resolve: part => resolveThemeColor(part, selected), dark: () => themeColorScheme(selected) === "dark" };
+  }
+  return colorTheme;
+}
+
+/** A CSS colour or theme token as `selected` paints it. */
+function cssColorIn(value: string, selected: ThemeDefinition): string {
+  if (value.charCodeAt(0) === 35 && PLAIN_HEX.test(value)) return value;
+  const color = cssColor(value, colorsOf(selected));
+  return color.charCodeAt(0) === 35 ? color : resolveThemeColor(color, selected);
+}
+
 /** `selected`'s colour `key`. A theme without `selectionInactive` (one written before it) takes its selection's grey. */
 function themeColor(selected: ThemeDefinition, key: keyof ThemeColors): string {
   const color = selected.colors[key];
   if (color !== undefined || key !== "selectionInactive") return color!;
   // A token resolves to its colour as the theme writes it: `rgb()`, a name, upper case hex.
-  return luminanceGrey(cssColor(resolveThemeColor(cssColor(selected.colors.selection), selected)));
+  return luminanceGrey(cssColor(cssColorIn(selected.colors.selection, selected)));
 }
 
 /** The grey of `color`'s relative luminance, its alpha kept: text keeps its contrast on it. `color` itself when it is no hex colour. */
@@ -387,12 +413,16 @@ function luminanceGrey(color: string): string {
 /** A theme token (`var(--primary)`, `var(--primary)/50`) as the theme's colour; undefined for any other value. */
 function resolveThemeToken(value: string, selected: ThemeDefinition): string | undefined {
   const key = keyByRef.get(value);
-  if (key) return systemColor(themeColor(selected, key), selected);
+  if (key) {
+    const color = systemColor(themeColor(selected, key), selected);
+    // Native paints hex: a theme may write its colours as any other CSS one.
+    return color.charCodeAt(0) === 35 ? color : cssColor(color, colorsOf(selected));
+  }
   const alpha = TOKEN_ALPHA.exec(value);
   if (!alpha) return undefined;
-  const base = keyByRef.get(alpha[1]!);
-  if (!base) return value;
-  const color = cssColor(systemColor(themeColor(selected, base), selected));
+  const base = resolveThemeToken(alpha[1]!, selected);
+  if (base === undefined || base === alpha[1]) return value;
+  const color = cssColor(base);
   const percent = Math.max(0, Math.min(100, Number(alpha[2])));
   const channel = Math.round((percent / 100) * 255).toString(16).padStart(2, "0");
   return /^#[0-9a-f]{6}$/i.test(color) ? `${color}${channel}` : /^#[0-9a-f]{8}$/i.test(color) ? `${color.slice(0, 7)}${channel}` : color;
@@ -410,7 +440,7 @@ function resolveShadowColors(style: StateStyle, selected: ThemeDefinition): void
   if (style.transform === undefined && style.textShadow === undefined && style.boxShadow === undefined
     && style.thumbShadow === undefined && PAINT_KEYS.every(key => plainPaint(style[key]))) return;
   if (typeof style.transform === "string") style.transform = parseTransform(style.transform);
-  const colour = (value: string) => resolveThemeColor(cssColor(value), selected);
+  const colour = (value: string) => cssColorIn(value, selected);
   if (typeof style.textShadow === "string") {
     const parsed = parseTextShadow(style.textShadow);
     if (parsed) style.textShadow = parsed;
@@ -425,7 +455,7 @@ function resolveShadowColors(style: StateStyle, selected: ThemeDefinition): void
     if (gradient && typeof gradient === "object") style[key] = normalizeGradient(gradient, colour);
   }
   for (const key of SHADOW_KEYS) {
-    const box = typeof style[key] === "string" ? parseBoxShadow(style[key]) : style[key];
+    const box = typeof style[key] === "string" ? checkedShadows.get(style[key]) ?? parseBoxShadow(style[key]) : style[key];
     if (box !== undefined) {
       style[key] = Array.isArray(box)
         ? box.map(shadow => ({ ...shadow, color: colour(shadow.color) }))
@@ -472,7 +502,7 @@ export function resolveStyleString(key: string, value: string, selected: ThemeDe
       : key === "foreground" && /^\s*currentcolor\s*$/i.test(value)
         ? "currentColor"
         : COLOR_KEY.test(key)
-          ? resolveThemeColor(cssColor(value), selected)
+          ? cssColorIn(value, selected)
           // Not a colour key: Canvas may name a font, only a token is a colour here.
           : resolveThemeToken(value, selected) ?? value;
     values.set(value, resolved);
@@ -582,7 +612,7 @@ function parseCssFilter(value: string, what: string): FilterFunction[] {
   for (const [name, args] of cssCalls(value, what)) {
     if (name === "blur") out.push({ blur: args === "" ? 0 : cssPx(args, `${what} blur()`) });
     else if (name === "drop-shadow") {
-      const tokens = splitLayers(args.replace(/\s+(?![^(]*\))/g, ","));
+      const tokens = splitTopLevel(args, /[\s,]/);
       const lengths: number[] = [];
       // Without a colour, CSS casts the shadow in currentcolor.
       let color = "currentColor";
@@ -668,13 +698,13 @@ function resolveCssLayers(style: StateStyle, selected: ThemeDefinition, state: b
   if (style.filter !== undefined) {
     const value = style.filter;
     // An object with colour functions runs its keys in the order they are written.
-    const filter = typeof value === "string" ? nativeFilter(parseCssFilter(value, "filter"))
+    const filter = typeof value === "string" ? nativeFilter(checkedFilters.get(value) ?? parseCssFilter(value, "filter"))
       : Array.isArray(value) ? nativeFilter(value)
       : value && typeof value === "object" && Object.keys(value).some(key => COLOR_FILTER_KEYS.has(key))
         ? nativeFilter(Object.entries(value).map(([key, amount]) => ({ [key]: amount }) as FilterFunction))
         : value;
     const resolve = (step: FilterObject): FilterObject => typeof step.dropShadow?.color === "string"
-      ? { ...step, dropShadow: { ...step.dropShadow, color: /^\s*currentcolor\s*$/i.test(step.dropShadow.color) ? "currentColor" : resolveThemeColor(cssColor(step.dropShadow.color), selected) } }
+      ? { ...step, dropShadow: { ...step.dropShadow, color: /^\s*currentcolor\s*$/i.test(step.dropShadow.color) ? "currentColor" : cssColorIn(step.dropShadow.color, selected) } }
       : step;
     // No function left is `none`: a state keeps it, as it clears the base filter; a base style
     // drops it, as a filter there costs culling.
@@ -686,12 +716,12 @@ function resolveCssLayers(style: StateStyle, selected: ThemeDefinition, state: b
   // Per-side border colours (CSS border-top-color and kin), each a theme token or CSS colour.
   if (style.borderColors && typeof style.borderColors === "object") {
     style.borderColors = Object.fromEntries(Object.entries(style.borderColors).filter(([, value]) => typeof value === "string")
-      .map(([side, value]) => [side, resolveThemeColor(cssColor(value as string), selected)]));
+      .map(([side, value]) => [side, cssColorIn(value as string, selected)]));
   }
   if (style.maskImage !== undefined) {
     const value = style.maskImage;
     const gradient = typeof value === "string" && GRADIENT.test(value) ? parseGradient(value) : value;
-    if (gradient && typeof gradient === "object") style.maskImage = normalizeGradient(gradient, value => resolveThemeColor(cssColor(value), selected));
+    if (gradient && typeof gradient === "object") style.maskImage = normalizeGradient(gradient, value => cssColorIn(value, selected));
     else delete style.maskImage;
   }
   let layers: (string | Gradient)[] | undefined = style.backgroundLayers ? [...style.backgroundLayers] : undefined;
@@ -701,11 +731,63 @@ function resolveCssLayers(style: StateStyle, selected: ThemeDefinition, state: b
     layers = [...(layers ?? []), ...parts.slice(0, -1)];
   }
   if (!layers) return;
-  const colour = (value: string) => resolveThemeColor(cssColor(value), selected);
+  const colour = (value: string) => cssColorIn(value, selected);
   style.backgroundLayers = layers.map(layer => {
     const gradient = typeof layer === "string" && GRADIENT.test(layer) ? parseGradient(layer) : layer;
     return gradient && typeof gradient === "object" ? normalizeGradient(gradient, colour) : colour(gradient as string);
   });
+}
+
+/** `textShadow`'s largest blur and `boxShadow`'s most layers, as native validates them (protocol/style_validation.rs). */
+const MAX_TEXT_SHADOW_BLUR = 200, MAX_BOX_SHADOWS = 8;
+
+/**
+ * Whether a style can hold the CSS text `value` for `key` (an enum key, a colour, a paint, a shadow or
+ * a filter). One it cannot hold throws when the style compiles or natively; a style sheet drops the
+ * declaration instead, as CSS does.
+ */
+export function acceptsStyleValue(key: string, value: string): boolean {
+  try {
+    if (key === "boxShadow") {
+      const layers = parseBoxShadow(value);
+      for (const { color } of layers) cssColorIn(color, lightTheme);
+      remember(checkedShadows, value, layers);
+      return layers.length <= MAX_BOX_SHADOWS;
+    }
+    if (key === "filter") {
+      const steps = parseCssFilter(value, "filter");
+      for (const step of steps) if ("dropShadow" in step && step.dropShadow.color !== "currentColor") cssColorIn(step.dropShadow.color!, lightTheme);
+      remember(checkedFilters, value, steps);
+      return true;
+    }
+    if (key === "color") {
+      cssColorIn(value, lightTheme);
+      return true;
+    }
+    const values = STYLE_KEYS.find(([name]) => name === key)?.[1];
+    if (values) return values.includes(value);
+    const { textShadow } = resolveThemeStyleUncached({ [key]: value }, lightTheme);
+    return ((textShadow as TextShadow | undefined)?.blur ?? 0) <= MAX_TEXT_SHADOW_BLUR;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether Tarve has a form for every property of `style` (CSS `@supports`), written as `style` props are. */
+export function acceptsStyle(style: Record<string, unknown>): boolean {
+  const entries = Object.entries(canonicalizeIntrinsicStyle(style as never)).filter(([, value]) => value !== undefined);
+  return entries.length > 0 && entries.every(([key, value]) => {
+    const known = STYLE_KEYS.find(([name]) => name === key);
+    return known !== undefined && (!known[1] || known[1].includes(value as string));
+  });
+}
+
+/** What `acceptsStyleValue` parsed lately: the style compiles right after, and reads it instead of parsing the text again. */
+const checkedShadows = new Map<string, BoxShadow[]>();
+const checkedFilters = new Map<string, FilterFunction[]>();
+function remember<T>(checked: Map<string, T>, value: string, parsed: T): void {
+  if (checked.size >= 256) checked.clear();
+  checked.set(value, parsed);
 }
 
 function resolveThemeStyleUncached(style: Style, selected: ThemeDefinition): Style {

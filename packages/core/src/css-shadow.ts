@@ -1,4 +1,5 @@
 import type { BoxShadow, ConicGradient, ConicGradientStop, Gradient, GradientCentre, GradientLength, GradientSide, GradientStop, RadialExtent, SystemColors, TextShadow, Transform } from "./protocol";
+import { gradientMixer, hslToRgb, interpolation, modernColor, rgbaHex, splitTopLevel, stopColor, type Color, type ColorTheme, type Interpolation, type Rgba } from "./css-color";
 
 /** Every CSS named colour, packed as "name hex …" and expanded once. */
 const NAMED: Record<string, string> = Object.fromEntries(
@@ -27,19 +28,12 @@ function alpha(token: string | undefined): number {
   return Math.min(1, Math.max(0, channel(token, 1)));
 }
 
-function hslToRgb(h: number, s: number, l: number): [number, number, number] {
-  const hue = ((h % 360) + 360) % 360;
-  const k = (n: number) => (n + hue / 30) % 12;
-  const a = s * Math.min(l, 1 - l);
-  const f = (n: number) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
-  return [f(0) * 255, f(8) * 255, f(4) * 255];
-}
-
 /**
- * CSS colour → "#rrggbbaa". Hex, rgb()/rgba(), hsl()/hsla() and a few names are
- * converted; theme tokens (`var(--…)`) and system colours (`AccentColor`) pass through for theme resolution.
+ * CSS colour → "#rrggbbaa". Hex, rgb()/rgba(), hsl()/hsla(), names, lab(), lch(), oklab(), oklch(), hwb(),
+ * color(), relative colours, color-mix() and light-dark() are converted; theme tokens (`var(--…)`) and system colours (`AccentColor`) pass through
+ * for theme resolution. `theme` resolves the ones inside a function and picks the side of light-dark().
  */
-export function cssColor(value: string): string {
+export function cssColor(value: string, theme?: ColorTheme): string {
   const input = value.trim().toLowerCase();
   if (input.startsWith("var(")) return value.trim();
   if (Object.hasOwn(NAMED, input)) return NAMED[input]!;
@@ -49,33 +43,21 @@ export function cssColor(value: string): string {
     return digits.length <= 4 ? `#${[...digits].map(d => d + d).join("")}` : input;
   }
   const fn = input.match(/^(rgba?|hsla?)\((.*)\)$/);
-  if (!fn) throw new TypeError(`Unsupported colour: ${value}`);
-  const [body, slash] = fn[2]!.split("/").map(part => part.trim());
-  const parts = body!.split(/[\s,]+/).filter(Boolean);
+  const [body, slash] = fn ? fn[2]!.split("/").map(part => part.trim()) : [];
+  const parts = body?.split(/[\s,]+/).filter(Boolean);
+  if (!fn || !parts || parts[0] === "from") {
+    const modern = modernColor(input, cssColor, theme);
+    if (modern === undefined) throw new TypeError(`Unsupported colour: ${value}`);
+    return modern;
+  }
   const a = alpha(slash ?? parts[3]);
   if (parts.length < 3) throw new TypeError(`Unsupported colour: ${value}`);
-  const [r, g, b] = fn[1]!.startsWith("rgb")
-    ? [channel(parts[0]!, 255), channel(parts[1]!, 255), channel(parts[2]!, 255)]
-    : hslToRgb(angle(parts[0]!) ?? channel(parts[0]!, 1), channel(parts[1]!, 1), channel(parts[2]!, 1));
-  return `#${hex2(r)}${hex2(g)}${hex2(b)}${hex2(a * 255)}`;
-}
-
-function splitTopLevel(value: string, separator: RegExp): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let current = "";
-  for (const character of value) {
-    if (character === "(") depth++;
-    if (character === ")") depth--;
-    if (depth === 0 && separator.test(character)) {
-      if (current.trim()) parts.push(current.trim());
-      current = "";
-    } else {
-      current += character;
-    }
+  if (fn[1]!.startsWith("hsl")) {
+    const [r, g, b] = hslToRgb(angle(parts[0]!) ?? channel(parts[0]!, 1), channel(parts[1]!, 1), channel(parts[2]!, 1));
+    return `#${hex2(r * 255)}${hex2(g * 255)}${hex2(b * 255)}${hex2(a * 255)}`;
   }
-  if (current.trim()) parts.push(current.trim());
-  return parts;
+  const r = channel(parts[0]!, 255), g = channel(parts[1]!, 255), b = channel(parts[2]!, 255);
+  return `#${hex2(r)}${hex2(g)}${hex2(b)}${hex2(a * 255)}`;
 }
 
 /**
@@ -99,7 +81,8 @@ function parseLayer(layer: string, allowInset: boolean): { lengths: number[]; co
     const value = length(token);
     if (value !== undefined) { lengths.push(value); continue; }
     if (color !== undefined) throw new TypeError(`Unexpected token in shadow: ${token}`);
-    color = cssColor(token);
+    // These read the theme, which the style compiler knows.
+    color = /^(color-mix|light-dark)\(|^[a-z-]+\(\s*from\s/i.test(token) ? token : cssColor(token);
   }
   if (lengths.length < 2) throw new TypeError(`A shadow needs x and y offsets: ${layer}`);
   return { lengths, color: color ?? "#000000", inset };
@@ -200,6 +183,207 @@ function parseStop(token: string): GradientStop[] {
   return positions.length === 0 ? [{ color }] : positions.map(value => ({ color, offset: position(value) }));
 }
 
+type Offset = NonNullable<GradientStop["offset"]>;
+
+/** What a gradient string says past what native takes: how its colours interpolate, and its transition hints by the index of the stop after each. */
+interface GradientExtras { interpolation?: Interpolation; hints?: Record<number, Offset> }
+
+/** `parseGradient`'s result, which `normalizeGradient` makes native's. */
+export type ParsedGradient = Gradient & GradientExtras;
+
+/** The colour stops of `args`; a transition hint among them (a lone position: no colour starts with a digit, a dot or a sign) goes to `extras`. */
+function stopsOf<T>(args: string[], read: (token: string) => T[], at: (token: string) => Offset, extras: GradientExtras): T[] {
+  const stops: T[] = [];
+  for (const arg of args) {
+    const code = arg.charCodeAt(0);
+    if (!((code >= 48 && code <= 57) || code === 46 || code === 45 || code === 43)) {
+      for (const stop of read(arg)) stops.push(stop);
+      continue;
+    }
+    const hints = extras.hints ??= {};
+    if (stops.length === 0 || hints[stops.length] !== undefined) throw new TypeError(`A colour hint goes between two colour stops: ${arg}`);
+    hints[stops.length] = at(arg);
+  }
+  if (extras.hints?.[stops.length] !== undefined) throw new TypeError(`A colour hint goes between two colour stops: ${extras.hints[stops.length]}`);
+  return stops;
+}
+
+/** No channel of an inserted span strays further than one 8-bit level from the exact colour (premultiplied, at its quarter points). */
+const TOLERANCE = 1 / 255;
+/** The GPU ramp holds 512 samples for a whole gradient: a span is never split below this share of its segment. */
+const SHORTEST = 1 / 512;
+
+interface Stop { color: string; offset?: Offset }
+
+/** Whether `exact` strays from what native paints at `share` from `a` to `b`: premultiplied, as CSS. */
+function strays(exact: Rgba, a: Rgba, b: Rgba, share: number): boolean {
+  if (Math.abs(a[3] * (1 - share) + b[3] * share - exact[3]) > TOLERANCE) return true;
+  for (let index = 0; index < 3; index++) {
+    if (Math.abs(a[index]! * a[3] * (1 - share) + b[index]! * b[3] * share - exact[index]! * exact[3]) > TOLERANCE) return true;
+  }
+  return false;
+}
+
+/**
+ * Adds to `out` the shares within (`t0`, `t1`) where `curve` needs a stop, in order, `middle` being the colour
+ * half-way; no span gets shorter than `shortest`.
+ */
+function split(curve: (share: number) => Rgba, t0: number, c0: Rgba, t1: number, c1: Rgba, middle: Rgba, shortest: number, out: [number, Rgba][]): void {
+  const width = t1 - t0;
+  if (width / 2 < shortest) return;
+  const quarter = curve(t0 + width / 4), threeQuarters = curve(t0 + width * 3 / 4);
+  if (!strays(middle, c0, c1, 0.5) && !strays(quarter, c0, c1, 0.25) && !strays(threeQuarters, c0, c1, 0.75)) return;
+  split(curve, t0, c0, t0 + width / 2, middle, quarter, shortest, out);
+  out.push([t0 + width / 2, middle]);
+  split(curve, t0 + width / 2, middle, t1, c1, threeQuarters, shortest, out);
+}
+
+/** What each segment of the latest gradients came to: a script or animation that turns one keeps its colours. */
+const segments = new Map<string, Segment>();
+interface Segment { first: Rgba; last: Rgba; points: readonly [number, Rgba][] }
+const evenSegments = new Map<string, Rgba[]>();
+const colorKey = ({ space, at, alpha }: Color) => `${space} ${at.join()} ${alpha}`;
+const segmentKey = (a: Color, b: Color, method: Interpolation | undefined) => `${colorKey(a)}|${colorKey(b)}|${method?.space} ${method?.hue}`;
+/** The stops between `a` and `b`, the colour half-way at `share`; no span shorter than `shortest`. */
+function segmentStops(a: Color, b: Color, method: Interpolation | undefined, share: number, shortest: number): Segment {
+  const key = `${segmentKey(a, b, method)}|${share}|${shortest}`;
+  let segment = segments.get(key);
+  if (!segment) {
+    const mix = gradientMixer(a, b, method), exponent = Math.log(0.5) / Math.log(share);
+    const curve = (t: number) => mix(t ** exponent);
+    const points: [number, Rgba][] = [];
+    segment = { first: mix(0), last: mix(1), points };
+    if (share > 0 && share < 1) split(curve, 0, segment.first, 1, segment.last, curve(0.5), shortest, points);
+    if (segments.size >= 256) segments.clear();
+    segments.set(key, segment);
+  }
+  return segment;
+}
+
+/**
+ * The shortest span, in px, of a repeating gradient placed in px. Native draws every period over the box and
+ * paints a flat colour past 20,000 stops, eight for each span whose alpha changes, or 4,096 for a radial one:
+ * these keep within it across a 4K box.
+ */
+const finestRepeat = (radial: boolean, fades: boolean) => radial || fades ? 2 : 1;
+/** The most spans of a segment whose length only the box tells. */
+const MOST_SPANS = 32;
+
+/** The colours at the ends of the fewest equal spans, doubling, that keep `curve` within the tolerance. */
+function evenSpans(curve: (share: number) => Rgba): Rgba[] {
+  // Each span's quarter points: doubling the spans keeps every colour already taken.
+  let points = [0, 0.25, 0.5, 0.75, 1].map(curve);
+  for (let spans = 1; ; spans *= 2) {
+    let fits = true;
+    for (let span = 0; fits && span < spans; span++) {
+      const [c0, c1] = [points[4 * span]!, points[4 * span + 4]!];
+      fits = !strays(points[4 * span + 1]!, c0, c1, 0.25) && !strays(points[4 * span + 2]!, c0, c1, 0.5) && !strays(points[4 * span + 3]!, c0, c1, 0.75);
+    }
+    if (fits) return points.filter((_, index) => index % 4 === 0);
+    if (spans * 2 >= MOST_SPANS) return points.filter((_, index) => index % 2 === 0);
+    const previous = points;
+    points = Array.from({ length: 8 * spans + 1 }, (_, index) => index % 2 === 0 ? previous[index / 2]! : curve(index / (8 * spans)));
+  }
+}
+
+/**
+ * The stops' and hints' positions after CSS's fix-up (ends at 0 and 100%, none going back, the rest
+ * spread evenly), in one unit: fractions, or px when every position is (the last one given).
+ * Undefined when the units mix, which only the box resolves.
+ */
+function fixedPositions(stops: Stop[], hints: Record<number, Offset>): { at: number[]; hintAt: (number | undefined)[]; px: boolean } | undefined {
+  const given = [...stops.map(stop => stop.offset), ...Object.values(hints)];
+  const px = given.some(offset => typeof offset === "string");
+  if (px && (stops.at(-1)!.offset === undefined || given.some(offset => typeof offset === "number" && offset !== 0))) return undefined;
+  const value = (offset: Offset | undefined) => offset === undefined || typeof offset === "number" ? offset : Number.parseFloat(offset);
+  const at = stops.map(stop => value(stop.offset));
+  const hintAt = stops.map((_, index) => value(hints[index]));
+  at[0] ??= 0;
+  at[at.length - 1] ??= 1;
+  let largest = -Infinity;
+  for (let index = 0; index < at.length; index++) {
+    if (hintAt[index] !== undefined) hintAt[index] = largest = Math.max(largest, hintAt[index]!);
+    if (at[index] !== undefined) at[index] = largest = Math.max(largest, at[index]!);
+  }
+  for (let index = 1; index < at.length; index++) {
+    if (at[index] !== undefined) continue;
+    let end = index;
+    while (at[end] === undefined) end++;
+    const start = at[index - 1]!, step = (at[end]! - start) / (end - index + 1);
+    for (let fill = index; fill < end; fill++) at[fill] = start + step * (fill - index + 1);
+    index = end;
+  }
+  return { at: at as number[], hintAt, px };
+}
+
+/** `rgba` as hex: `hex` itself when that is the same colour. */
+function hexOf(rgba: Rgba, hex: string): string {
+  const exact = rgbaHex(rgba);
+  return exact === (hex.length === 7 ? hex + "ff" : hex) ? hex : exact;
+}
+
+/**
+ * Stops (hex colours) that native, interpolating premultiplied sRGB, paints as CSS paints `colors` by
+ * `method` and the transition hints: each segment gets the stops its curve needs to stay within the tolerance.
+ */
+function interpolatedStops(stops: Stop[], colors: Color[], hints: Record<number, Offset>, method: Interpolation | undefined, repeats: "linear" | "radial" | undefined): Stop[] {
+  const fixed = fixedPositions(stops, hints);
+  if (!fixed) {
+    if (Object.keys(hints).length > 0) throw new TypeError("Colour hints need the gradient's positions in one unit, px or %");
+    const curves = stops.slice(1).map((_, index) => gradientMixer(colors[index]!, colors[index + 1]!, method));
+    const ends = curves.map((curve, index) => {
+      const key = segmentKey(colors[index]!, colors[index + 1]!, method);
+      let spans = evenSegments.get(key);
+      if (!spans) {
+        if (evenSegments.size >= 256) evenSegments.clear();
+        evenSegments.set(key, spans = evenSpans(curve));
+      }
+      return spans;
+    });
+    // Stops without a position spread evenly between those with one: the segments of each such run take as many, which keeps the given ones in place.
+    for (let start = 0, end = 1; end < stops.length; end++) {
+      if (stops[end]!.offset === undefined && end < stops.length - 1) continue;
+      const spans = Math.max(...ends.slice(start, end).map(colours => colours.length - 1));
+      for (let index = start; index < end; index++) {
+        if (ends[index]!.length - 1 < spans) ends[index] = Array.from({ length: spans + 1 }, (_, step) => curves[index]!(step / spans));
+      }
+      start = end;
+    }
+    return stops.flatMap((stop, index) => {
+      const before = ends[index - 1], after = ends[index];
+      const inner = before?.slice(1, -1).map(rgba => ({ color: rgbaHex(rgba) })) ?? [];
+      // A component one stop lacks is its neighbour's, so its colour can differ on either side of it.
+      const sides = [before?.at(-1), after?.[0]].filter(rgba => rgba !== undefined).map(rgba => hexOf(rgba, stop.color));
+      return [...inner, ...(sides[0] === sides[1] || stop.offset === undefined ? sides.slice(0, 1) : sides).map(color => ({ ...stop, color }))];
+    });
+  }
+  const { at, hintAt, px } = fixed;
+  const offset = (value: number): Offset => px ? `${value}px` : value;
+  const finest = repeats ? finestRepeat(repeats === "radial", colors.some(color => color.alpha !== colors[0]!.alpha)) : 1;
+  const out: Stop[] = [{ color: stops[0]!.color, offset: offset(at[0]!) }];
+  for (let index = 1; index < stops.length; index++) {
+    const start = at[index - 1]!, end = at[index]!, hint = hintAt[index];
+    let { color } = stops[index]!;
+    if (end > start && (hint !== undefined || method !== undefined)) {
+      const share = hint === undefined ? 0.5 : (hint - start) / (end - start);
+      // Pixels show no curve finer than a stop per px.
+      const segment = segmentStops(colors[index - 1]!, colors[index]!, method, share, px ? Math.max(SHORTEST, finest / (end - start)) : SHORTEST);
+      // A component one stop lacks is the other's, so its colour can differ on either side of it.
+      const previous = out.at(-1)!, first = hexOf(segment.first, previous.color);
+      color = hexOf(segment.last, color);
+      if (index === 1) previous.color = first;
+      else if (first !== previous.color) out.push({ color: first, offset: offset(start) });
+      if (share <= 0) out.push({ color, offset: offset(start) });
+      else if (share >= 1) out.push({ color: first, offset: offset(end) });
+      else {
+        for (const [t, rgba] of segment.points) out.push({ color: rgbaHex(rgba), offset: offset(start + t * (end - start)) });
+      }
+    }
+    out.push({ color, offset: offset(end) });
+  }
+  return out;
+}
+
 type Coordinate = number | `${number}px`;
 
 /** CSS <position> for radial centres: 1–2 values (keywords, %, px) or 3–4 with edge offsets. */
@@ -290,30 +474,46 @@ function conicHeader(words: string[]): Pick<ConicGradient, "from" | "at"> | unde
 }
 
 /** CSS `linear-gradient(…)` / `radial-gradient(…)` and their `repeating-` forms → gradient object. */
-export function parseGradient(value: string): Gradient {
+export function parseGradient(value: string): ParsedGradient {
+  const extras: GradientExtras = {};
+  const gradient = gradientOf(value, extras);
+  return extras.interpolation || extras.hints ? { ...gradient, ...extras } : gradient;
+}
+
+function gradientOf(value: string, extras: GradientExtras): Gradient {
   const match = value.trim().match(/^(repeating-)?(linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
   if (!match) throw new TypeError(`Unsupported gradient: ${value}`);
   const repeating = match[1] ? { repeating: true } : {};
-  const args = splitTopLevel(match[3]!, /,/);
-  const first = (args[0] ?? "").toLowerCase().trim().split(/\s+/);
+  let args = splitTopLevel(match[3]!, /,/);
+  let first = splitTopLevel((args[0] ?? "").toLowerCase(), /\s/);
+  const method = first.indexOf("in");
+  if (method >= 0) {
+    // `in <space> [<how> hue]` starts or ends the first argument.
+    const end = first[method + 3] === "hue" ? method + 4 : method + 2;
+    const read = end <= first.length && (method === 0 || end === first.length) ? interpolation(first.slice(method, end).join(" ")) : undefined;
+    if (!read) throw new TypeError(`Invalid colour interpolation: ${args[0]}`);
+    extras.interpolation = read;
+    first = [...first.slice(0, method), ...first.slice(end)];
+    if (first.length === 0) args = args.slice(1);
+  }
   if (match[2]!.toLowerCase() === "conic") {
     const header = conicHeader(first);
-    return { type: "conic", ...header, ...repeating, stops: (header ? args.slice(1) : args).flatMap(parseConicStop) };
+    return { type: "conic", ...header, ...repeating, stops: stopsOf(header ? args.slice(1) : args, parseConicStop, turn, extras) };
   }
   if (match[2]!.toLowerCase() === "linear") {
     const degrees = first.length === 1 ? angle(first[0]!) : undefined;
-    if (degrees !== undefined) return { type: "linear", angle: degrees, ...repeating, stops: args.slice(1).flatMap(parseStop) };
+    if (degrees !== undefined) return { type: "linear", angle: degrees, ...repeating, stops: stopsOf(args.slice(1), parseStop, position, extras) };
     if (first[0] === "to") {
       const sides = first.slice(1).sort((a, b) => Number(a === "left" || a === "right") - Number(b === "left" || b === "right"));
       const valid = sides.length >= 1 && sides.length <= 2 && sides.every(side => /^(top|bottom|left|right)$/.test(side))
         && new Set(sides.map(side => side === "top" || side === "bottom")).size === sides.length;
       if (!valid) throw new TypeError(`Invalid gradient direction: ${args[0]}`);
-      return { type: "linear", to: sides.join(" ") as GradientSide, ...repeating, stops: args.slice(1).flatMap(parseStop) };
+      return { type: "linear", to: sides.join(" ") as GradientSide, ...repeating, stops: stopsOf(args.slice(1), parseStop, position, extras) };
     }
-    return { type: "linear", ...repeating, stops: args.flatMap(parseStop) };
+    return { type: "linear", ...repeating, stops: stopsOf(args, parseStop, position, extras) };
   }
   const header = first.some(word => /^(circle|ellipse|at)$/.test(word) || EXTENT.test(word) || LENGTH_PERCENT.test(word));
-  if (!header) return { type: "radial", ...repeating, stops: args.flatMap(parseStop) };
+  if (!header) return { type: "radial", ...repeating, stops: stopsOf(args, parseStop, position, extras) };
   const at = first.indexOf("at");
   let shape: "circle" | "ellipse" | undefined;
   let extent: RadialExtent | undefined;
@@ -338,12 +538,15 @@ export function parseGradient(value: string): Gradient {
     ...(size ? { size } : {}),
     ...(at >= 0 ? { at: centre(first.slice(at + 1)) } : {}),
     ...repeating,
-    stops: args.slice(1).flatMap(parseStop),
+    stops: stopsOf(args.slice(1), parseStop, position, extras),
   };
 }
 
-/** Resolves stop colours and converts `N%` offsets to fractions; px and omitted offsets resolve natively. */
-export function normalizeGradient(gradient: Gradient, colour: (value: string) => string): Gradient {
+/**
+ * Resolves stop colours and converts `N%` offsets to fractions; px and omitted offsets resolve natively.
+ * An interpolation method or transition hints become the sRGB stops that paint them.
+ */
+export function normalizeGradient(gradient: ParsedGradient, colour: (value: string) => string): Gradient {
   if (gradient.stops.length === 0) throw new TypeError("A gradient needs at least one colour stop");
   const conic = gradient.type === "conic";
   const stops = gradient.stops.map(stop => {
@@ -356,5 +559,14 @@ export function normalizeGradient(gradient: Gradient, colour: (value: string) =>
     }
     return resolved === undefined ? { color: colour(color) } : { color: colour(color), offset: resolved };
   });
-  return { ...gradient, stops: stops.length === 1 ? [stops[0]!, { color: stops[0]!.color }] : stops } as Gradient;
+  if (gradient.interpolation === undefined && gradient.hints === undefined) {
+    return { ...gradient, stops: stops.length === 1 ? [stops[0]!, { color: stops[0]!.color }] : stops } as Gradient;
+  }
+  const { interpolation: method, hints, ...plain } = gradient;
+  const colors = gradient.stops.map(stop => stopColor(typeof stop === "string" ? stop : stop.color, colour));
+  if (stops.length === 1) {
+    stops.push({ color: stops[0]!.color });
+    colors.push(colors[0]!);
+  }
+  return { ...plain, stops: interpolatedStops(stops, colors, hints ?? {}, method, plain.repeating && plain.type !== "conic" ? plain.type : undefined) } as Gradient;
 }

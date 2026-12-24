@@ -110,4 +110,5 @@ export { messageWindow, MessageWindowUnsupportedError, type MessageWindow, type 
 export { peekWindow, setWindowPeek, windowThumbnail, WindowDwmUnsupportedError, type WindowHandle, type WindowPeekOptions, type WindowRect, type WindowThumbnail, type WindowThumbnailProperties } from "./window-dwm";
 export { extendTailwind, tw } from "./tailwind";
 export { LogicalCascade } from "./reconciler/variants";
+export { acceptsStyle, acceptsStyleValue } from "./theme";
 

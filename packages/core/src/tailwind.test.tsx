@@ -10,7 +10,9 @@ describe("tailwind classes", () => {
     expect(tw("bg-brandx").background).toBeUndefined();
     extendTailwind({ colors: { brandx: "#ff0000", "brandx-soft": "#00ff00" } });
     expect(tw("bg-brandx text-brandx-soft border-brandx/50")).toMatchObject({ background: "#ff0000", foreground: "#00ff00", borderColor: "#ff000080" });
-    expect(() => extendTailwind({ colors: { "bad name": "#fff" } })).toThrow(TypeError);
+    // A colour that is not hex takes its opacity by mixing, as Tailwind v4 writes it.
+    extendTailwind({ colors: { brandx: "oklch(51.975% 0.17686 142.495)" } });
+    expect(tw("bg-brandx/50")).toEqual({ background: "color-mix(in oklab, oklch(51.975% 0.17686 142.495) 50%, transparent)" });    expect(() => extendTailwind({ colors: { "bad name": "#fff" } })).toThrow(TypeError);
   });
   test("layout, spacing and sizing", () => {
     expect(tw("flex flex-col items-center justify-between gap-2 p-4 px-6 mt-1 w-full h-10 min-w-0 max-w-md")).toEqual({
@@ -270,7 +272,10 @@ describe("tailwind classes", () => {
   test("className on intrinsics compiles into style at the JSX call site; inline style wins", () => {
     const node = jsx("div", { className: "p-4 bg-red-500 hover:bg-red-600", style: { background: "blue", hover: { opacity: 0.5 } } });
     expect(node.props.className).toBeUndefined();
-    expect(node.props.style).toEqual({ padding: 16, background: "blue", hover: { background: "#e7000b", opacity: 0.5 } });
+    expect(node.props.style).toEqual({ padding: 16, background: "blue", hover: { opacity: 0.5 } });
+    // As in CSS, over the class's responsive and state variants too; the style's own states win over it.
+    const variants = jsx("div", { className: "p-4 md:p-8 md:hover:p-2 md:hover:opacity-50 hover:text-white dark:bg-black", style: { padding: 4, color: "red", hover: { color: "blue" } } });
+    expect(variants.props.style).toEqual({ padding: 4, color: "red", md: { hover: { opacity: 0.5 } }, dark: { background: "#000000" }, hover: { color: "blue" } });
     const aliased = jsx("div", { className: "bg-red-500 flex-col", style: { backgroundColor: "blue" } });
     expect(aliased.props.style).toEqual({ direction: "column", backgroundColor: "blue" });
     const plain = jsx("div", { class: "p-2 bg-white", className: "p-4" });

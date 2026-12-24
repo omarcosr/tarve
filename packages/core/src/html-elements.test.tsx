@@ -193,6 +193,35 @@ test("a div with overflow auto scrolls, and CSS style names map to native ones",
   expect(JSON.stringify(tree.nodes.get("photo"))).toContain('"cover"');
 });
 
+test("a block element that scrolls is the scroll container: its id, ref, handlers, semantics, place and margins", () => {
+  const ref = () => {};
+  const onScroll = () => {};
+  const tree = compileTree(<Window>
+    <ul id="list" ref={ref} {...{ onScroll } as object} role="listbox" aria-label="Fruit" style={{ overflowY: "auto", height: 50, position: "absolute", zIndex: 2, margin: 4 }}><li>a</li></ul>
+    <pre id="code" style={{ overflowX: "auto", fontSize: 20 }}>wide</pre>
+    <p id="plain" style={{ overflowY: "visible" }}>text</p>
+  </Window>);
+  expect(tree.nodes.get("list")).toMatchObject({ kind: "scroll", scrollOrientation: "vertical", aria: { role: "listbox", label: "Fruit" },
+    style: { height: 50, position: "absolute", zIndex: 2, margin: 4 } });
+  expect(tree.handlers.get("list")).toMatchObject({ onScroll, ref });
+  expect(tree.handlers.has("list-content")).toBe(false);
+  // A `pre` keeps its user-agent margins, 1em of its font size above and below, outside what scrolls.
+  expect(tree.nodes.get("code")).toMatchObject({ kind: "scroll", scrollOrientation: "horizontal", style: { margin: { top: 20, bottom: 20 } } });
+  // `visible` neither scrolls nor clips: the paragraph stays one text.
+  expect(tree.nodes.get("plain")!.kind).toBe("text");
+  expect(tree.nodes.has("plain-content")).toBe(false);
+});
+
+test("a scrolling block's paint, states, motion, padding and border are its box's, its text and layout its content's", () => {
+  const tree = compileTree(<Window>
+    <ul id="menu" style={{ overflowY: "auto", width: 200, height: 50, padding: 10, boxSizing: "content-box", opacity: 0, transition: { opacity: { duration: 200 } }, color: "red", hover: { background: "#eee", color: "blue" } } as object}><li>a</li></ul>
+  </Window>);
+  const [menu, content] = [tree.nodes.get("menu")!.style, tree.nodes.get("menu-content")!.style];
+  expect(menu).toMatchObject({ width: 200, height: 50, padding: 10, boxSizing: "content-box", opacity: 0, transition: { opacity: { duration: 200 } }, hover: { background: "#eeeeee", foreground: "#0000ff" } });
+  expect(content.hover).toEqual({ foreground: "#0000ff" });
+  expect([content.padding, content.foreground, content.opacity]).toEqual([0, "#ff0000", undefined]);
+});
+
 test("a div's CSS filter and backdrop-filter compile their colour functions in written order", () => {
   const tree = compileTree(<Window>
     <div id="photo" style={{ filter: "contrast(1.5) grayscale(100%) blur(2px)" }} />

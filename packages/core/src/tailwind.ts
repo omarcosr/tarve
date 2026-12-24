@@ -128,6 +128,11 @@ export function extendTailwind(theme: { colors?: Record<string, string> }): void
   cache.clear();
 }
 
+/** `value` at `opacity` percent, as Tailwind v4 writes one that is not hex. */
+function translucent(value: string, opacity: number): string {
+  return value.startsWith("#") ? alpha(value, opacity / 100) : `color-mix(in oklab, ${value} ${Math.max(0, Math.min(100, opacity))}%, transparent)`;
+}
+
 /** Palette (`red-500`, `white`, `red-500/50`), theme token (`primary`, `muted-foreground`) or arbitrary colour. */
 function color(value: string): string | undefined {
   const raw = arbitrary(value);
@@ -138,7 +143,7 @@ function color(value: string): string | undefined {
     const inner = arbitrary(value.slice(0, slash));
     const opacity = number(value.slice(slash + 1));
     if (inner === undefined || opacity === undefined) return undefined;
-    return inner.startsWith("#") ? alpha(inner, opacity / 100) : inner;
+    return translucent(inner, opacity);
   }
   const opacity = slash > 0 ? number(value.slice(slash + 1)) : undefined;
   const name = slash > 0 && opacity !== undefined ? value.slice(0, slash) : value;
@@ -153,7 +158,7 @@ function color(value: string): string | undefined {
   if (resolved === undefined || opacity === undefined) return resolved;
   // Theme tokens resolve per theme later; the reconciler applies the opacity then.
   if (resolved.startsWith("var(")) return `${resolved}/${Math.max(0, Math.min(100, opacity))}`;
-  return resolved.startsWith("#") ? alpha(resolved, opacity / 100) : resolved;
+  return translucent(resolved, opacity);
 }
 
 function setInsets(out: Out, key: "padding" | "margin" | "borderWidth", sides: readonly Side[] | "all", value: number | "auto"): void {
@@ -640,6 +645,9 @@ function compile(classes: string): Out {
 }
 
 const cache = new Map<string, Out>();
+/** The variants (`hover`, `md`) each cached class list has, most often none. */
+const variantCache = new Map<string, readonly string[]>();
+const VARIANTS = ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "groupActive", "focusWithin", "inactive", "dark", "rtl", "ltr", "first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "contrastMore", "forcedColors", "notForcedColors"] as const;
 
 /**
  * Tailwind utility classes as a Tarve style. Falsy arguments are skipped, so it
@@ -649,14 +657,31 @@ export function tw(...classes: readonly (string | false | null | undefined)[]): 
   const joined = classes.filter((value): value is string => typeof value === "string" && value.length > 0).join(" ");
   let compiled = cache.get(joined);
   if (!compiled) {
-    if (cache.size > 4096) cache.clear();
+    if (cache.size > 4096) { cache.clear(); variantCache.clear(); }
     compiled = compile(joined);
     for (const key of Object.keys(compiled)) if (compiled[key] === undefined) delete compiled[key];
     // `grid` without `grid-cols-*` is one implicit column in CSS; Tarve's own default is two.
     if (compiled.display === "grid" && compiled.columns === undefined) compiled.columns = "none";
     cache.set(joined, compiled);
+    variantCache.set(joined, VARIANTS.filter(name => compiled![name] !== undefined));
   }
   return { ...compiled } as Style;
+}
+
+const VARIANT_NAMES: ReadonlySet<string> = new Set(VARIANTS);
+/** Keys a renderer may fill in beside the author's: a class's variant still sets them. */
+const FILLED = new Set(["display", "shrink", "boxSizing"]);
+/** A class variant under an explicit `style`, whose keys win in it too, as inline declarations win over `:hover` and `@media` rules. */
+function variantUnder(variant: Out, style: Record<string, unknown>): Out | undefined {
+  let out: Out | undefined;
+  for (const key in variant) {
+    const value = variant[key], alias = STYLE_ALIASES[key];
+    if (typeof value === "object" && VARIANT_NAMES.has(key)) {
+      const kept = variantUnder(value as Out, style);
+      if (kept) (out ??= {})[key] = kept;
+    } else if ((style[key] === undefined && (alias === undefined || style[alias] === undefined)) || FILLED.has(key)) (out ??= {})[key] = value;
+  }
+  return out;
 }
 
 const ALIASES: Record<string, keyof Style> = {
@@ -664,14 +689,20 @@ const ALIASES: Record<string, keyof Style> = {
   alignItems: "align", justifyContent: "justify",
 };
 
+/** `ALIASES` the other way: the CSS name a style may set a key by. */
+const STYLE_ALIASES: Record<string, string> = Object.fromEntries(Object.entries(ALIASES).map(([alias, key]) => [key, alias]));
+
 /** `className` compiled under an explicit `style`: inline wins, as it does in CSS. */
 export function styleWithClassName(className: string, style: Record<string, unknown> | undefined): Record<string, unknown> {
   const compiled = tw(className) as Out;
   if (!style) return compiled;
   for (const alias of Object.keys(ALIASES)) if (style[alias] !== undefined) delete compiled[ALIASES[alias]];
   const merged: Out = { ...compiled, ...style };
-  for (const state of ["hover", "focus", "focusVisible", "active", "disabled", "groupHover", "groupActive", "focusWithin", "inactive", "dark", "rtl", "ltr", "first", "last", "odd", "even", "sm", "md", "lg", "xl", "2xl", "portrait", "landscape", "pointerCoarse", "pointerFine", "motionReduce", "motionSafe", "contrastMore", "forcedColors", "notForcedColors"] as const) {
-    if (compiled[state] && style[state]) merged[state] = { ...(compiled[state] as Out), ...(style[state] as Out) };
+  for (const name of variantCache.get(className) ?? []) {
+    const kept = variantUnder(compiled[name] as Out, style), own = style[name] as Out | undefined;
+    if (own) merged[name] = { ...kept, ...own };
+    else if (kept) merged[name] = kept;
+    else delete merged[name];
   }
   return merged;
 }
