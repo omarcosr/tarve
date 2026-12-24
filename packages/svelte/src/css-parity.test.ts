@@ -24,8 +24,8 @@ const nativeBuilt = (() => { try { return existsSync(nativePath()); } catch { re
 /** Case name → the boxes Tarve still lays out differently from Chrome, and why. */
 const DIVERGENCES: Record<string, { boxes: string[]; reason: string }> = {
   "calc, min, max and clamp": {
-    boxes: ["a", "b"],
-    reason: "math mixing a percentage with lengths (calc(100% - 2rem), max(50px, 20%)) needs the box's size; the native layout takes plain lengths and percentages only",
+    boxes: ["a"],
+    reason: "a size mixing a percentage with a length (calc(100% - 2rem)) needs the box's size; the native layout takes plain lengths and percentages only",
   },
   "percentage padding and margin": {
     boxes: ["a", "case"],

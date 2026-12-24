@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { resolveImport, resolveSvelte, resolveTarveSvelte, SVELTE_SPECIFIER, TARVE_SVELTE_SPECIFIER } from "./resolve";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { resolveImport, resolveStyle, resolveSvelte, resolveTarveSvelte, SVELTE_SPECIFIER, TARVE_SVELTE_SPECIFIER } from "./resolve";
 
 type LoadResult = { contents: string; loader: "js" | "ts"; resolveDir?: string };
 /** The subset of the esbuild / Bun plugin API this plugin uses (both accept it). */
@@ -75,11 +75,32 @@ export function sveltePlugin(options: SveltePluginOptions = {}) {
       });
       build.onLoad({ filter: /.*/, namespace: CSS_NAMESPACE }, async args => {
         const { parseCss, cssImports } = await import("./css");
+        let sheets = 0;
+        const missing = new Set<string>();
+        const importsOfSheet = (path: string, source: string) => cssImports(source).flatMap(item => {
+          const file = resolveStyle(item.url, dirname(path));
+          if (!file && !missing.has(item.url)) { missing.add(item.url); warn(`${path}: @import "${item.url}" was not found`); }
+          return file ? [{ ...item, file }] : [];
+        });
+        // A sheet imported under a layer or a condition is read here, with the sheets it imports.
+        const read = (path: string, wrap: (css: string) => string, open: readonly string[]): ReturnType<typeof parseCss> => {
+          if (open.includes(path)) return [];
+          const source = readFileSync(path, "utf8");
+          return [
+            ...importsOfSheet(path, source).flatMap(item => read(item.file, css => wrap(item.wrap(css)), [...open, path])),
+            ...parseCss(wrap(source), message => warn(`${path}: ${message}`), `${sheets++}-`),
+          ];
+        };
         const source = readFileSync(args.path, "utf8");
-        const rules = parseCss(source, message => warn(`${args.path}: ${message}`));
+        const found = importsOfSheet(args.path, source);
+        const conditional = found.some(item => item.conditional);
+        const rules = conditional ? read(args.path, css => css, []) : parseCss(source, message => warn(`${args.path}: ${message}`));
         // `@import "./other.css"` registers the other sheet first, as the cascade orders them.
         // Kept relative: Bun's runtime hands absolute paths to its own loader, not to onResolve.
-        const imports = cssImports(source).map(url => `import ${JSON.stringify(/^\.{1,2}\//.test(url) ? url : "./" + url)};`);
+        const imports = conditional ? [] : found.map(({ file }) => {
+          const path = relative(dirname(args.path), file).replace(/\\/g, "/");
+          return `import ${JSON.stringify(path.startsWith("../") ? path : "./" + path)};`;
+        });
         return {
           contents: `${imports.join("\n")}\nimport { registerCss } from ${JSON.stringify(resolveImport("@tarve/svelte/css"))};\nregisterCss(${JSON.stringify(rules)});\n`,
           loader: "js", resolveDir: dirname(args.path),

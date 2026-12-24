@@ -7,6 +7,8 @@ registerSvelte({ onWarning: () => {} });
 const { mount, TEvent } = await import("./index");
 const { documentInstance, windowInstance } = await import("./dom");
 const { default: Counter } = await import("./fixtures/Counter.svelte");
+const { default: Colors } = await import("./fixtures/Colors.svelte");
+const { default: Cascade } = await import("./fixtures/Cascade.svelte");
 const { default: Todos } = await import("./fixtures/Todos.svelte");
 const { default: TodoApp } = await import("../../../examples/svelte/App.svelte");
 const { default: Bench } = await import("../bench/Bench.svelte");
@@ -120,6 +122,47 @@ describe("@tarve/svelte", () => {
     await mounted.app.ready;
     const button = find(bridge.document!.root, node => node.id.endsWith("increment"))!;
     expect(button.style.hover?.background).toBe("#eeeeee");
+  });
+
+  test("currentColor is the element's text colour in every paint, and invalid declarations are dropped", async () => {
+    const { bridge, mounted } = start<{ heat(): void; paint(color: string): void }>(Colors);
+    await mounted.app.ready;
+    const byId = (id: string) => find(bridge.document!.root, node => node.id === id)!;
+    expect(byId("line").style.borderColor).toBe("#ff0000");
+    expect(byId("line").style.boxShadow).toEqual([{ x: 0, y: 1, blur: 2, spread: 0, color: "#ff000080" }]);
+    const mark = find(bridge.document!.root, node => node.style.background === "#123456" || !!node.runs?.some(run => (run.style as { background?: string }).background === "#123456"));
+    expect(mark).toBeDefined();
+    const { background, textAlign, filter, borderWidth } = byId("broken").style;
+    expect({ background, textAlign, filter, borderWidth }).toEqual({ background: "#101010", textAlign: undefined, filter: undefined, borderWidth: undefined });
+    // Native takes one decoration line on a box.
+    expect(byId("item").style.textDecoration).toBe("underline");
+    expect(find(byId("ruled"), node => !!node.style.textDecoration)?.style.textDecoration).toBe("underline");
+    expect(byId("link").style.hover?.borderColor).toBe("#ff0000");
+    // The colour an ancestor changes, by class or inline, reaches the paints that follow it.
+    const borderAfter = async (id: string, change: () => void) => {
+      bridge.commands.length = 0;
+      change();
+      await settle();
+      return bridge.commands.flatMap(command => command.type === "patch" ? command.nodes : []).find(node => node.id === id)?.style.borderColor;
+    };
+    expect(await borderAfter("line", () => mounted.component.heat())).toBe("#0000ff");
+    expect(await borderAfter("inline", () => mounted.component.paint("#00ff00"))).toBe("#00ff00");
+  });
+
+  test("em lengths follow a font size an ancestor changes; nested rules and !important reach the native tree", async () => {
+    const { bridge, mounted } = start<{ grow(): void; set(size: string): void; pad(size: string): void }>(Cascade);
+    await mounted.app.ready;
+    const style = (id: string) => find(bridge.document!.root, node => node.id === id)!.style;
+    expect([style("deep").padding, style("inline").padding, style("card").padding, style("title").opacity, style("title").gap]).toEqual([20, 10, 9, 0.5, 3]);
+    const patched = async (id: string, change: () => void) => {
+      bridge.commands.length = 0;
+      change();
+      await settle();
+      return bridge.commands.flatMap(command => command.type === "patch" ? command.nodes : []).find(node => node.id === id)?.style.padding;
+    };
+    expect(await patched("deep", () => mounted.component.grow())).toBe(32);
+    expect(await patched("inline", () => mounted.component.set("12px"))).toBe(12);
+    expect(await patched("card", () => mounted.component.pad("30px"))).toBeUndefined();
   });
 
   test("bind:value and keyed each", async () => {

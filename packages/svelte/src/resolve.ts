@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +31,38 @@ export function resolveTarveSvelte(specifier: string): string {
 
 export const SVELTE_SPECIFIER = /^svelte(\/.*)?$/;
 export const TARVE_SVELTE_SPECIFIER = /^@tarve\/svelte(\/.*)?$/;
+
+/** The `style` entry of a package's `exports` value (nested conditions included). */
+function styleEntry(entry: unknown): string | undefined {
+  if (typeof entry === "string") return entry.endsWith(".css") ? entry : undefined;
+  if (!entry || typeof entry !== "object") return undefined;
+  const conditions = entry as Record<string, unknown>;
+  return styleEntry(conditions.style) ?? styleEntry(conditions.import) ?? styleEntry(conditions.default);
+}
+
+/** The file an `@import` in a sheet of `directory` names: beside it, else in a package (its `style` entry), as bundlers resolve it. */
+export function resolveStyle(url: string, directory: string): string | undefined {
+  const beside = join(directory, url);
+  if (statSync(beside, { throwIfNoEntry: false })?.isFile()) return beside;
+  const [, name, path] = /^(@[^/]+\/[^/]+|[^./][^/]*)(\/.+)?$/.exec(url) ?? [];
+  if (!name) return undefined;
+  for (let from = directory; ; from = dirname(from)) {
+    const root = join(from, "node_modules", name);
+    const manifest = join(root, "package.json");
+    if (existsSync(manifest)) {
+      const { exports, style } = JSON.parse(readFileSync(manifest, "utf8")) as { exports?: Record<string, unknown>; style?: string };
+      const subpath = path ? "." + path : ".";
+      const keys = exports && typeof exports === "object" ? Object.keys(exports) : [];
+      const pattern = keys.find(key => key.includes("*") && subpath.startsWith(key.split("*")[0]!) && subpath.endsWith(key.split("*")[1]!));
+      const [head = "", tail = ""] = pattern?.split("*") ?? [];
+      const entry = styleEntry(exports?.[subpath] ?? (!path && !keys.some(key => key.startsWith(".")) ? exports : undefined))
+        ?? (pattern ? styleEntry(exports![pattern])?.replaceAll("*", subpath.slice(head.length, subpath.length - tail.length)) : undefined);
+      const file = [entry, path ? path.slice(1) : style ?? "index.css", path && path.slice(1) + ".css"].filter(item => item !== undefined).map(item => join(root, item)).find(item => statSync(item, { throwIfNoEntry: false })?.isFile());
+      if (file) return file;
+    }
+    if (dirname(from) === from) return undefined;
+  }
+}
 
 /** Absolute path of a `svelte` or `@tarve/svelte` specifier, with forward slashes (valid for Bun and esbuild). */
 export function resolveImport(specifier: string): string {

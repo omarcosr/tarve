@@ -1,7 +1,7 @@
-import { Code, Column, Markdown, memo, Row, Scroll, Text, TitleBar, tw, View } from "@tarve/core";
+import { Code, Column, Markdown, memo, Row, Scroll, Text, theme, TitleBar, tw, View } from "@tarve/core";
 import { jsx, type Child, type VNode } from "@tarve/core/jsx-runtime";
-import { elementStyle, isComponentClass, usesPreflight } from "./css";
-import { camelCase, COMMENT_NODE, documentInstance, ELEMENT_NODE, elementToClient, layout, scheduleIntersections, TDataTransfer, TEvent, TEXT_NODE, windowInstance, type TCharacterData, type TElement, type THTMLMediaElement, type TNode } from "./dom";
+import { backgroundLayers, decoration, elementStyle, isComponentClass, mixesCurrentColor, usesPreflight } from "./css";
+import { camelCase, COMMENT_NODE, documentInstance, ELEMENT_NODE, elementToClient, followColor, layout, resizeFont, scheduleIntersections, TDataTransfer, TEvent, TEXT_NODE, styleDependencies, userInteracted, userValidate, windowInstance, type TCharacterData, type TElement, type THTMLMediaElement, type TNode } from "./dom";
 import { generatedContent, type GeneratedContent } from "./css";
 import { applyValue, editableModel, fireInput } from "./editable";
 
@@ -120,6 +120,7 @@ function props(element: TElement, tag: string): Record<string, any> {
   // CSS: `display: flex` lays out in a row unless flex-direction says otherwise, whatever the element.
   if (style) out.style = inheritValues(element, style);
   if (out.style && "inline" in out.style) out.style = inlineLevel(element, out.style);
+  if (out.style && (fitsContent(out.style.width) || fitsContent(out.style.height))) out.style = intrinsicSize(element, out.style);
   // Classes the component's own CSS selects are not Tailwind utilities (`.filter`, `.container`).
   const plain = classes.filter(name => !SCOPE_CLASS.test(name) && !isComponentClass(name));
   if (plain.length) out.class = plain.join(" ");
@@ -249,19 +250,23 @@ function addEvents(element: TElement, tag: string, out: Record<string, any>): vo
     // As in a browser, a cancelled `contextmenu` keeps the built-in edit menu shut.
     if (fire(element, "contextmenu", { clientX: point.x, clientY: point.y, pageX: point.x, pageY: point.y, button: 2 }).defaultPrevented) point.preventDefault();
   };
-  if (tag === "form") out.onSubmit = () => fire(element, "submit");
+  if (tag === "form") out.onSubmit = () => { if (styleDependencies.forms) userValidate(element); fire(element, "submit"); };
   if (tag === "input" || tag === "textarea") {
     const type = element.type;
     if (type === "checkbox") {
-      out.onCheckedChange = (checked: boolean) => { element.checked = checked; fireAll(element, ["click", "input", "change"], wanted); };
+      out.onCheckedChange = (checked: boolean) => { if (styleDependencies.forms) element._userValidity = true; element.checked = checked; fireAll(element, ["click", "input", "change"], wanted); };
     } else if (type === "radio") {
-      out.onChange = () => { element.checked = true; fireAll(element, ["click", "input", "change"], wanted); };
+      out.onChange = () => { if (styleDependencies.forms) userInteracted(element); element.checked = true; fireAll(element, ["click", "input", "change"], wanted); };
     } else {
-      out.onChange = (value: string) => { element.value = String(value); fireAll(element, ["input", "change"], wanted); };
+      out.onChange = (value: string) => {
+        element._setValue(String(value), true);
+        fireAll(element, ["input", "change"], wanted);
+      };
     }
   }
   if (tag === "select") {
     out.onValueChange = (value: string) => {
+      if (styleDependencies.forms) userInteracted(element);
       element.selectedIndex = Number(value);
       fireAll(element, ["input", "change"], wanted);
     };
@@ -272,7 +277,7 @@ function addEvents(element: TElement, tag: string, out: Record<string, any>): vo
 function plain(node: TNode): Child {
   if (node.nodeType === TEXT_NODE) return (node as TCharacterData).data;
   if (node.nodeType !== ELEMENT_NODE) return null;
-  return build(node as TElement);
+  return build(node as TElement, true);
 }
 
 /** Elements whose content is drawn by the element itself: never worth a memo entry. */
@@ -353,7 +358,7 @@ function mixedFlow(element: TElement, tag: string, out: Record<string, any>, blo
     if (child.nodeType === TEXT_NODE) { if (!isBlank(child)) run.push((child as TCharacterData).data); continue; }
     if (child.nodeType !== ELEMENT_NODE) continue;
     const item = child as TElement;
-    if (!blockify && isInlineContent(item)) { run.push(build(item)); continue; }
+    if (!blockify && isInlineContent(item)) { run.push(build(item, true)); continue; }
     flush();
     items.push(elementChild(item));
   }
@@ -388,10 +393,18 @@ function labelTarget(label: TElement): TElement | null {
   return label.querySelector("input, select, textarea, button");
 }
 
+/** `element`'s generated content, its `inherit` and `currentColor` taken from the element's `style`. */
+function generatedOf(element: TElement, style: Record<string, unknown> = {}): { before?: GeneratedContent; after?: GeneratedContent } | undefined {
+  const generated = generatedContent(element);
+  for (const part of [generated?.before, generated?.after]) if (part) part.style = inheritValues(element, part.style, style);
+  return generated;
+}
+
 /** `::before` / `::after` content around an element's children. */
 function withGenerated(content: Child, generated: { before?: GeneratedContent; after?: GeneratedContent }, inline: boolean): Child {
   const box = (part: GeneratedContent) => {
-    const { inline: _inline, ...style } = part.style;
+    const { inline: _inline, ...own } = part.style;
+    const style = decoration.lines && !inline ? oneLine(own) : own;
     return part.text || inline ? jsx("span", { style, children: part.text }) : jsx("div", { style });
   };
   const items: Child[] = [];
@@ -455,17 +468,20 @@ function editable(element: TElement, out: Record<string, any>): VNode {
 }
 
 /** One element as a VNode, its child elements as memoized references. */
-export function build(element: TElement): VNode {
+/** An element's VNode; `run`: it is part of a line of text, not a box of its own. */
+export function build(element: TElement, run = false): VNode {
   element._pending = false;
   const tag = element.localName;
   // Attributes, style and listeners change far less often than content: reuse their props.
   let cache = element._renderCache;
   if (!cache || cache.version !== element._attrVersion) {
     const base = props(element, tag);
+    if (cache && (cache.props.style?.fontSize !== base.style?.fontSize || (cache.props.class !== base.class && usesPreflight()))) resizeFont(element);
     addEvents(element, tag, base);
     element._renderCache = cache = { version: element._attrVersion, props: base };
   }
   const out: Record<string, any> = { ...cache.props };
+  if (decoration.lines && !run && out.style) out.style = oneLine(out.style);
   boxDefaults(element, tag, out);
   if (element.isContentEditable) return editable(element, out);
   if (tag === "audio") {
@@ -538,7 +554,7 @@ export function build(element: TElement): VNode {
     // An icon beside the label (`<button><svg/> Play</button>`) keeps its elements; plain text stays one label.
     if (element.querySelector("*")) {
       out.children = children(element, tag);
-      const generated = generatedContent(element);
+      const generated = generatedOf(element, out.style);
       if (generated) out.children = withGenerated(out.children, generated, false);
       return jsx("button", out);
     }
@@ -588,7 +604,7 @@ export function build(element: TElement): VNode {
     return jsx("span", { ...out, style: { ...out.style, display: undefined }, children: textOf(element) });
   }
   out.children = children(element, tag, displayOf(out));
-  const generated = generatedContent(element);
+  const generated = generatedOf(element, out.style);
   if (generated) out.children = withGenerated(out.children, generated, TEXT_CONTAINERS.has(tag));
   backgroundImage(out);
   const native = NATIVE[tag];
@@ -691,7 +707,7 @@ function backgroundImage(out: Record<string, any>): void {
   const { backgroundImage: image, backgroundSize: size, backgroundPosition: _position, backgroundRepeat: _repeat, ...rest } = style;
   out.style = rest;
   if (typeof image !== "string" || image.trim() === "none") return;
-  const layers = image.split(/,(?![^(]*\))/).map(layer => layer.trim());
+  const layers = backgroundLayers(image);
   const url = layers.map(layer => /^url\(\s*(['"]?)(.*?)\1\s*\)$/.exec(layer)?.[2]).find(Boolean);
   const gradient = layers.find(layer => /gradient\(/.test(layer));
   if (gradient && rest.background === undefined) rest.background = gradient;
@@ -791,7 +807,8 @@ function inheritedValue(element: TElement, key: string): unknown {
     try { utilities = classes && usesPreflight() ? tw(classes) as Record<string, unknown> : undefined; } catch { utilities = undefined; }
     const style = { ...utilities, ...own };
     const value = key === "foreground" ? style.foreground ?? style.color : style[key];
-    if (value !== undefined) return value;
+    // `color: inherit` and `color: currentColor` are the parent's.
+    if (value !== undefined && value !== "inherit" && !(key === "foreground" && CURRENT_COLOR_ONLY.test(String(value)))) return value;
   }
   // The page's own values, once per render (every element without an ancestor value asks).
   if (canvasCache?.epoch !== renderKey()) canvasCache = { epoch: renderKey(), text: canvasText() };
@@ -799,16 +816,108 @@ function inheritedValue(element: TElement, key: string): unknown {
 }
 let canvasCache: { epoch: string; text: Record<string, unknown> } | undefined;
 
-/** CSS `inherit`: the parent's value of the same property (`border-radius: inherit`). */
-function inheritValues(element: TElement, style: Record<string, unknown>): Record<string, unknown> {
+/**
+ * CSS `inherit` (the parent's value of the same property, `border-radius: inherit`) and `currentColor`
+ * in `style`: `element`'s own, or its generated content's, whose element has the style `box`.
+ */
+function inheritValues(element: TElement, style: Record<string, unknown>, box?: Record<string, unknown>): Record<string, unknown> {
   let out = style;
   for (const [key, value] of Object.entries(style)) {
     if (value !== "inherit") continue;
     if (out === style) out = { ...style };
     const parent = element.parentElement;
-    const parentStyle = parent ? styleOf(parent) : undefined;
+    const parentStyle = box ?? (parent ? styleOf(parent) : undefined);
     const inherited = parentStyle?.[key];
     if (inherited === undefined || inherited === "inherit") delete out[key]; else out[key] = inherited;
+  }
+  for (const name of STATES) {
+    const state = style[name] as Record<string, unknown> | undefined;
+    if (state === undefined || !Object.values(state).includes("inherit")) continue;
+    if (out === style) out = { ...style };
+    const parent = box ? undefined : element.parentElement;
+    const next = out[name] = { ...state };
+    for (const key in state) {
+      if (state[key] !== "inherit") continue;
+      const inherited = key === "color" || key === "foreground" ? box ? textColor(element, box) : inheritedColor(element)
+        : box?.[key] ?? (INHERITED.has(key) ? inheritedValue(element, key) : parent && styleOf(parent)?.[key]);
+      if (inherited === undefined || inherited === "inherit") delete next[key]; else next[key] = inherited;
+    }
+  }
+  if (!styleDependencies.currentColor) return out;
+  const own = () => textColor(element, box);
+  return currentColors(out, own, box ? own : () => inheritedColor(element));
+}
+
+function inheritedColor(element: TElement): string {
+  followColor(element);
+  return String(inheritedValue(element, "foreground") ?? theme.colors.foreground);
+}
+
+/** The colour `element` writes text in: `style`'s, its utility classes', else the inherited one. */
+function textColor(element: TElement, style: Record<string, unknown> | undefined): string {
+  const set = style?.foreground ?? style?.color;
+  if (typeof set === "string" && !CURRENT_COLOR_ONLY.test(set)) return set;
+  const classes = element.getAttribute("class") ?? "";
+  let utility: unknown;
+  try { if (classes && usesPreflight()) utility = (tw(classes) as Record<string, unknown>).foreground; } catch { utility = undefined; }
+  return utility === undefined ? inheritedColor(element) : String(utility);
+}
+
+/** Text properties CSS inherits, besides the colour. */
+const INHERITED = new Set(["fontSize", "fontWeight", "fontStyle", "fontFamily", "letterSpacing", "lineHeight", "textAlign", "textTransform", "whiteSpace", "visibility"]);
+const CURRENT_COLOR = /\bcurrentcolor\b/gi;
+const CURRENT_COLOR_ONLY = /^\s*currentcolor\s*$/i;
+const STATES = ["hover", "focus", "focusVisible", "active", "focusWithin", "groupHover", "groupActive"] as const;
+/** A state's own form of a base key, which the base's must not cover. */
+const STATE_FORMS: Record<string, string> = { background: "backgroundColor", borderColors: "borderColor" };
+
+/** `style` with the first of several `text-decoration` lines, in its states too: a box draws one. */
+function oneLine(style: Record<string, unknown>): Record<string, unknown> {
+  let out = style;
+  const { textDecoration } = style;
+  if (typeof textDecoration === "string" && textDecoration.includes(" ")) out = { ...style, textDecoration: textDecoration.slice(0, textDecoration.indexOf(" ")) };
+  for (const key of STATES) {
+    const state = out[key] as Record<string, unknown> | undefined;
+    const next = state && oneLine(state);
+    if (next !== state) out = { ...out, [key]: next };
+  }
+  return out;
+}
+
+/**
+ * `style` with `currentColor` as the text colour: the one it sets, else `own()`. In `color` itself it is
+ * the `inherited()` one; alone there, it stays for the runtime, which inherits it. A state that sets the
+ * text colour repaints what follows it.
+ */
+function currentColors(style: Record<string, unknown>, own: () => string, inherited: () => string): Record<string, unknown> {
+  let out = style, text: string | undefined;
+  const current = () => {
+    if (text === undefined) {
+      const set = style.foreground ?? style.color;
+      text = typeof set !== "string" || CURRENT_COLOR_ONLY.test(set) ? own() : set.replace(CURRENT_COLOR, inherited);
+    }
+    return text;
+  };
+  const following: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(style)) {
+    if ((STATES as readonly string[]).includes(key)) continue;
+    let next = value;
+    if (typeof value === "string") {
+      const isText = key === "color" || key === "foreground";
+      if (isText ? !CURRENT_COLOR_ONLY.test(value) : key !== "filter" || mixesCurrentColor(value)) next = value.replace(CURRENT_COLOR, isText ? inherited : current);
+    } else if (value && typeof value === "object" && !Array.isArray(value)) next = currentColors(value as Record<string, unknown>, current, inherited);
+    if (next === value) continue;
+    if (key !== "color" && key !== "foreground") following[key] = value;
+    if (out === style) out = { ...style };
+    out[key] = next;
+  }
+  for (const key of STATES) {
+    const state = style[key] as Record<string, unknown> | undefined;
+    if (!state) continue;
+    const paints = state.color === undefined && state.foreground === undefined ? {}
+      : Object.fromEntries(Object.entries(following).filter(([paint]) => state[STATE_FORMS[paint] ?? paint] === undefined));
+    if (out === style) out = { ...style };
+    out[key] = currentColors({ ...paints, ...state }, current, inherited);
   }
   return out;
 }
@@ -822,6 +931,35 @@ function inheritedFontSize(element: TElement): number {
   return 16;
 }
 
+/** An element's rendered props, or its style and classes before it renders. */
+const propsOf = (element: TElement): { style?: Record<string, any>; class?: string } =>
+  element._renderCache?.props ?? { style: elementStyle(element, (element.getAttribute("class") ?? "").split(/\s+/).filter(Boolean)), class: element.getAttribute("class") ?? "" };
+
+const fitsContent = (size: unknown) => size === "fit-content" || size === "max-content" || size === "min-content";
+
+/**
+ * `width: fit-content` (and `max-content`, `min-content`, and `height`), which native takes as
+ * `auto`: a flex item's auto size across its row is its content's, so the box shrinks as an item
+ * not stretched across its parent's other axis, where `margin: auto` still centres it. Along a row
+ * (or down a column) an auto size already is the content's. A block parent's layout has no such
+ * width: there the box keeps its full width, as making the parent a flex column would change how
+ * its other children's margins collapse.
+ */
+function intrinsicSize(element: TElement, style: Record<string, unknown>): Record<string, unknown> {
+  if (style.position === "absolute") return style;
+  const parentProps = element.parentElement ? propsOf(element.parentElement) : {};
+  const display = displayOf(parentProps);
+  const out = { ...style };
+  if (display === "grid") {
+    if (fitsContent(style.width)) out.justifySelf ??= "start";
+    if (fitsContent(style.height)) out.alignSelf ??= "start";
+    return out;
+  }
+  const row = display === "flex" && !String(parentProps.style?.direction ?? (/(^|\s)flex-col/.test(parentProps.class ?? "") ? "column" : "row")).startsWith("column");
+  if (fitsContent(row ? style.height : style.width)) out.alignSelf ??= "start";
+  return out;
+}
+
 /**
  * An inline-level box (`inline-block`, `inline-flex`) in a block shrinks to its content and sits
  * where the line puts it (`text-align`); a flex or grid parent makes it an item like any other.
@@ -832,7 +970,7 @@ function inlineLevel(element: TElement, style: Record<string, unknown>): Record<
   const parent = element.parentElement;
   // A line of text and phrasing elements already sizes each to its content.
   if (!parent || TEXT_CONTAINERS.has(parent.localName)) return rest;
-  const parentProps = parent._renderCache?.props ?? { style: elementStyle(parent, (parent.getAttribute("class") ?? "").split(/\s+/).filter(Boolean)), class: parent.getAttribute("class") ?? "" };
+  const parentProps = propsOf(parent);
   const parentStyle = parentProps.style as Record<string, unknown> | undefined;
   const parentDisplay = displayOf(parentProps);
   if (parentDisplay === "flex" || parentDisplay === "grid") return rest;

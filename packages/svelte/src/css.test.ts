@@ -37,7 +37,7 @@ describe("Svelte CSS", () => {
     expect(cssStyle("padding: 0 clamp(0.75rem, 2vw, 1.75rem) calc(env(safe-area-inset-bottom) + 0.9rem); grid-template-columns: auto minmax(0, 1fr) auto; height: calc(100vh - 2 * 1rem)", { width: 1000, height: 400, fontSize: 16 })).toEqual({
       padding: { top: 0, right: 20, bottom: 14.4, left: 20 }, columns: "auto minmax(0, 1fr) auto", height: 368,
     });
-    expect(cssStyle("width: calc(100% - 2rem)").width).toBe("calc(100% - 2rem)");
+    expect(cssStyle("width: calc(100% - 2rem)")).toEqual({});
     // Transforms in Tarve's order stay box-independent (centre origin, percents of the box).
     expect(cssStyle("transform: rotate(180deg)")).toEqual({ transform: { rotate: 180 } });
     expect(cssStyle("transform: translateX(-50%) translateY(0.45rem) scale(0.97)")).toEqual({ transform: { y: 7.2, xPercent: -50, scale: 0.97 } });
@@ -48,6 +48,83 @@ describe("Svelte CSS", () => {
     });
   });
 
+  test("a value Tarve cannot take leaves the earlier declaration, as CSS drops an invalid one", () => {
+    expect(cssStyle([["color", "red"], ["color", "nonsense"], ["box-shadow", "0 1px"], ["box-shadow", "0 1px 2px what(1)"]])).toEqual({ color: "red", boxShadow: "0 1px" });
+    expect(cssStyle("background: bogus(1); border: 1px solid what; text-align: middle; user-select: contain; filter: glow(2px); text-decoration: blink")).toEqual({});
+    expect(cssStyle("background: linear-gradient(red 10%, blue); background: linear-gradient(color-mix(in srgb, red 150%, blue), blue)")).toEqual({ background: "linear-gradient(red 10%, blue)" });
+    // Valid words with no native form are skipped, not taken for a bad colour.
+    expect(cssStyle("border: thin solid red; outline: 2px auto blue")).toEqual({ borderStyle: "solid", borderColor: "red", outlineWidth: 2, outlineColor: "blue" });
+    expect(cssStyle("text-decoration: underline dotted red 2px")).toEqual({ textDecoration: "underline", textDecorationStyle: "dotted", textDecorationColor: "red", textDecorationThickness: 2 });
+    // The text and script forms of an inline style ignore it too.
+    const element = document.createElement("div");
+    element.setAttribute("style", "color: red; color: rgb(from red r g)");
+    element.style.setProperty("color", "nonsense");
+    expect(element.getAttribute("style")).toBe("color: red;");
+    // Native takes no zero scale and no NaN matrix.
+    expect(cssStyle("transform: scale(0)").transform).toEqual({ scale: 1e-5 });
+    expect(cssStyle("transform: scale(big)")).toEqual({});
+    // `none` clears the paint, and a later colour still shows.
+    expect(cssStyle("background: none")).toEqual({ backgroundColor: "transparent" });
+    expect(cssStyle("background: none; background-color: red")).toEqual({ backgroundColor: "red" });
+    expect(cssStyle("background: url(a.png) center / cover, oklch(60% 0.1 20)")).toEqual({ backgroundImage: "url(a.png)", backgroundSize: "cover", backgroundColor: "oklch(60% 0.1 20)" });
+    expect(cssStyle("background: url(a.png), linear-gradient(color-mix(in srgb, rgb(1, 2, 3) 50%, red), blue) no-repeat").backgroundImage)
+      .toBe("url(a.png), linear-gradient(color-mix(in srgb, rgb(1, 2, 3) 50%, red), blue)");
+    // Both of a rule's declarations are kept: the fallback applies where the second is not supported.
+    const warnings: string[] = [];
+    expect(parseCss(".a { color: red; color: rgb(from red r g) }", message => warnings.push(message))[0]!.declarations).toEqual([["color", "red"], ["color", "rgb(from red r g)"]]);
+    expect(warnings).toEqual([".a { color: rgb(from red r g) } is not supported"]);
+  });
+
+  test(":is() and :where() keep the selectors they can read", () => {
+    resetCss();
+    const warnings: string[] = [];
+    registerCss(parseCss(":where(.field, :host) { opacity: 0.5 } :not(:host) { opacity: 0.1 }", message => warnings.push(message)));
+    const field = document.createElement("div"); field.className = "field";
+    expect(styleOf(field)).toEqual({ opacity: 0.5 });
+    expect(warnings).toHaveLength(1);
+    resetCss();
+  });
+
+  test("calc() keeps the one unit it computes in", () => {
+    expect(cssStyle("line-height: calc(1.5 * 1.2); opacity: calc(1 - 0.25); flex-basis: calc(100% / 4); transform: rotate(calc(0.25 * 360deg))")).toEqual({
+      lineHeight: 1.8, opacity: 0.75, basis: "25%", transform: { rotate: 90 },
+    });
+  });
+
+  test("light-dark() takes the side of the element's color-scheme, and `light dark` the system's", () => {
+    setSystemAppearanceSource(() => ({ colorScheme: "dark" }));
+    try {
+      resetCss();
+      registerCss(parseCss(`
+        .page { --ink: light-dark(#111, #eee) }
+        .dark { color-scheme: dark }
+        .light { color-scheme: light }
+        .both { color-scheme: light dark }
+        .text { color: var(--ink); background: light-dark(rgb(1, 2, 3), color-mix(in srgb, red, blue)) }
+      `));
+      const lone = document.createElement("div");
+      lone.setAttribute("style", "color-scheme: dark; color: light-dark(#111, #eee)");
+      expect(styleOf(lone)?.color).toBe("#eee");
+      const page = document.createElement("div"), box = document.createElement("div"), text = document.createElement("div");
+      page.className = "page"; text.className = "text";
+      page.appendChild(box); box.appendChild(text);
+      const side = (name: string) => { box.className = name; return styleOf(text); };
+      const light = { color: "#111", background: "rgb(1, 2, 3)" }, dark = { color: "#eee", background: "color-mix(in srgb, red, blue)" };
+      expect([side(""), side("light"), side("dark"), side("both")]).toEqual([light, light, dark, dark]);
+    } finally {
+      setSystemAppearanceSource(undefined);
+      resetCss();
+    }
+  });
+
+  test("an animation drops the keyframe values a style cannot hold", () => {
+    const element = document.createElement("div");
+    document.body.appendChild(element);
+    const animation = element.animate([{ opacity: 0, background: "nonsense", color: "red" }, { opacity: 1, background: "nonsense", color: "blue" }], { duration: 1000 });
+    expect((animation.effect.getKeyframes() as { values: object }[]).map(frame => frame.values)).toEqual([{ opacity: "0", color: "red" }, { opacity: "1", color: "blue" }]);
+    animation.cancel();
+    element.remove();
+  });
   test("transition timing functions reach native as CSS writes them, layout moves included", () => {
     expect(cssStyle("transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 200ms steps(4, jump-end) 50ms, left 1s step-start").transition).toEqual({
       transform: { duration: 300, easing: "cubic-bezier(0.34, 1.56, 0.64, 1)" },
@@ -101,7 +178,7 @@ describe("Svelte CSS", () => {
       .item.s1:not(.active) { opacity: 0.5 }
       input.s1:checked ~ span.s1 { color: green }
       .x::before { content: "" }
-      .x::selection { color: red }
+      .x::marker { color: red }
     `, message => warnings.push(message)));
     expect(warnings).toHaveLength(1);
     const card = document.createElement("div"); card.className = "card s1";
@@ -148,7 +225,7 @@ describe("Svelte CSS", () => {
     resetCss();
   });
 
-  test("a rule under a hovered ancestor is the native group hover; other ancestor states are dropped", () => {
+  test("a rule under a hovered ancestor is the native group hover; an unfocused ancestor's :focus rule does not apply", () => {
     resetCss();
     registerCss(parseCss(`
       .card { padding: 4px }

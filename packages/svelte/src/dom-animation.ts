@@ -8,6 +8,9 @@ export type Keyframe = { offset: number; values: Record<string, string> };
  */
 export function neutralValue(key: string, value: string): string {
   if (key === "opacity") return "1";
+  if (key === "translate") return value.replace(NUMBER, "0");
+  if (key === "rotate") return value.replace(ANGLE_AMOUNT, "0");
+  if (key === "scale") return value.replace(NUMBER, "1");
   if (key === "transform") {
     if (value.trim() === "none") return "none";
     return value.replace(/([a-zA-Z0-9]+)\(([^)]*)\)/g, (_match, fn: string, args: string) =>
@@ -55,6 +58,8 @@ export function normalizeColors(value: string): string {
 }
 
 export const NUMBER = /-?\d*\.?\d+(?:e-?\d+)?/gi;
+/** The angle of a `rotate` value, not the numbers of its axis (`0 0 1 90deg`). */
+const ANGLE_AMOUNT = /-?\d*\.?\d+(?:e-?\d+)?(?=deg|rad|turn|grad)/gi;
 /** Interpolates two CSS values number by number when they share a shape; else switches halfway. */
 export function mix(from: string, to: string, t: number): string {
   const a = normalizeColors(from), b = normalizeColors(to);
@@ -107,9 +112,46 @@ export function easing(name: string): (t: number) => number {
   if (value === "ease-in-out") return bezier(0.42, 0, 0.58, 1);
   const cubic = /^cubic-bezier\(([^)]*)\)$/.exec(value);
   if (cubic) { const [a = 0, b = 0, c = 1, e = 1] = cubic[1]!.split(",").map(Number); return bezier(a, b, c, e); }
+  const points = /^linear\((.+)\)$/.exec(value);
+  if (points) return linear(points[1]!);
   const steps = /^steps\(\s*(\d+)\s*(?:,\s*(start|end|jump-start|jump-end))?\s*\)$/.exec(value);
   if (steps) { const count = Number(steps[1]); const start = steps[2]?.includes("start"); return t => Math.min(1, (start ? Math.ceil(t * count) : Math.floor(t * count)) / count); }
   if (value === "step-start") return t => (t > 0 ? 1 : 0);
   if (value === "step-end") return t => (t >= 1 ? 1 : 0);
   return t => t;
+}
+
+/**
+ * CSS `linear(0, 0.25 75%, 1)`: straight lines through its points (CSS Easing 2). An output's
+ * percentages place it (two repeat it); the first and last default to 0% and 100%, the others
+ * spread evenly between their neighbours, and none goes before an earlier one.
+ */
+function linear(stops: string): (t: number) => number {
+  const points: { output: number; input?: number }[] = [];
+  for (const stop of stops.split(",")) {
+    const [output, ...inputs] = stop.trim().split(/\s+/);
+    if (inputs.length > 2 || !inputs.every(input => /^-?\d*\.?\d+%$/.test(input))) return t => t;
+    if (!inputs.length) points.push({ output: Number(output) });
+    for (const input of inputs) points.push({ output: Number(output), input: parseFloat(input) / 100 });
+  }
+  if (points.length < 2 || points.some(point => !Number.isFinite(point.output))) return t => t;
+  points[0]!.input ??= 0;
+  points.at(-1)!.input ??= 1;
+  let largest = -Infinity;
+  for (const point of points) if (point.input !== undefined) point.input = largest = Math.max(point.input, largest);
+  for (let index = 1; index < points.length; index++) {
+    if (points[index]!.input !== undefined) continue;
+    let next = index;
+    while (points[next]!.input === undefined) next++;
+    const from = points[index - 1]!.input!, to = points[next]!.input!;
+    for (let at = index; at < next; at++) points[at]!.input = from + (to - from) * (at - index + 1) / (next - index + 1);
+    index = next;
+  }
+  return t => {
+    // The last point at or before `t`, and the one after it; past the ends, the end lines go on.
+    let at = 0;
+    for (let index = 0; index < points.length; index++) if (points[index]!.input! <= t) at = index;
+    const a = points[Math.min(at, points.length - 2)]!, b = points[Math.min(at, points.length - 2) + 1]!;
+    return a.input === b.input ? b.output : a.output + (b.output - a.output) * (t - a.input!) / (b.input! - a.input!);
+  };
 }

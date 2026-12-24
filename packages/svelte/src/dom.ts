@@ -4,8 +4,9 @@
  * view rebuilds only the dirty path and reuses every other compiled subtree.
  */
 
-import { onSystemAppearanceChange, systemAppearance, type NativeAccessibleNode } from "@tarve/core";
-import { matchesList, parseSelectorList, selectorMatches } from "./selectors";
+import { onSystemAppearanceChange, type NativeAccessibleNode } from "@tarve/core";
+import { mediaHolds, parseMedia } from "./media";
+import { CHECKED, formState, matchesList, parseSelectorList, radioGroup, selectorMatches, VALIDITY, validityState, type Selector, type StateAnchor } from "./selectors";
 import { keyframesOf, interpolateFrames, easing } from "./dom-animation";
 
 export const ELEMENT_NODE = 1;
@@ -21,17 +22,79 @@ let scheduler: (() => void) | undefined;
 /** Called once per dirty batch; the mount sets it to the app's update. */
 export function setScheduler(next: (() => void) | undefined): void { scheduler = next; }
 
+/** Whether a style can hold a declaration written by a script, an attribute or a keyframe: one it cannot is ignored, as in a browser. */
+let accepts: (name: string, value: string) => boolean = () => true;
+/** css.ts, which knows the values, sets it. */
+export function setDeclarationCheck(check: typeof accepts): void { accepts = check; }
+
 let nextKey = 0;
 
 /** What component CSS reads beyond an element itself (set when rules register). */
-export const styleDependencies = { descendants: false, siblings: false, ancestors: false };
+export const styleDependencies = {
+  descendants: false, siblings: false, ancestors: false, /** Some paint uses `currentColor`: the renderer resolves it per element. */ currentColor: false,
+  /** `:nth-child(… of S)`: an attribute change renumbers the siblings before the element too. */
+  earlierSiblings: false,
+  /** Rules read form state (`:checked`, `:invalid`, `:placeholder-shown`): a change of it on a control restyles what it reaches. */
+  forms: false,
+  /** Compounds reading `:valid`/`:invalid`, which a form or fieldset takes from its controls (`form:invalid button` → `form`). */
+  validity: [] as StateAnchor[],
+  /** Compounds whose focus rules read outside their subject (`.field:focus-within .label` → `.field`). */
+  focus: [] as StateAnchor[],
+  /** A `:has()` reads focus: a focus change restyles the ancestors. */
+  focusHas: false,
+  /** `:has()` compounds before a combinator (`.card:has(.on) .btn` → `.card`). */
+  has: [] as StateAnchor[],
+  /** The subjects of `:has()` rules that set what descendants inherit, a colour or a custom property; `siblings`: they read following siblings. */
+  hasInherited: [] as { subject: Selector; siblings: boolean }[],
+};
 
-/** `:has()` reads descendants and following siblings: a change restyles the ancestors and earlier siblings. */
+/**
+ * `:has()` reads descendants and following siblings: a change restyles the ancestors and earlier
+ * siblings, and what rules style from one of them (`.card:has(.on) .btn`).
+ */
 function restyleAncestors(node: TNode | null): void {
+  const { has, hasInherited } = styleDependencies;
   for (let current = node; current; current = current.parentNode) {
     if (current.nodeType !== ELEMENT_NODE) continue;
     restyle(current as TElement);
-    for (let sibling = (current as TElement).previousElementSibling; sibling; sibling = sibling.previousElementSibling) restyle(sibling);
+    if (hasInherited.some(({ subject }) => selectorMatches(current as TElement, subject, "any"))) restyleFollowers(current as TElement, COLOR | VARIABLES);
+    if (has.length) restyleAnchored(current as TElement, has);
+    for (let sibling = (current as TElement).previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+      restyle(sibling);
+      if (hasInherited.some(({ subject, siblings }) => siblings && selectorMatches(sibling, subject, "any"))) restyleFollowers(sibling, COLOR | VARIABLES);
+      if (has.length) restyleAnchored(sibling, has);
+    }
+  }
+}
+
+/** Restyles what the rules of `anchors` style from `element`, for each anchor compound it matches. */
+function restyleAnchored(element: TElement, anchors: readonly StateAnchor[]): void {
+  for (const anchor of anchors) if (selectorMatches(element, anchor.compounds[anchor.index]!, "any")) restyleReached(element, anchor, anchor.index);
+}
+
+/** Restyles the subjects `anchor`'s rule reaches from `element`, which matches its compound `index`, through the combinators after it. */
+function restyleReached(element: TElement, anchor: StateAnchor, index: number): void {
+  if (index === anchor.compounds.length - 1) {
+    restyle(element);
+    restyleBelow(element);
+    return;
+  }
+  const next = anchor.compounds[index + 1]!, combinator = anchor.selector.combinators[index], then = anchor.selector.combinators[index + 1];
+  // A match whose own reach holds every later one's (`.a ~ .x ~ .y`, `.a .x .y`) ends the search there.
+  const visit = (candidate: TElement): boolean => {
+    if (!selectorMatches(candidate, next, "any")) return false;
+    restyleReached(candidate, anchor, index + 1);
+    return then === combinator && (then === "~" || then === " ");
+  };
+  if (combinator === "+") { const sibling = element.nextElementSibling; if (sibling) visit(sibling); }
+  else if (combinator === "~") { for (let sibling = element.nextElementSibling; sibling; sibling = sibling.nextElementSibling) if (visit(sibling)) break; }
+  else visitBelow(element, combinator === ">", visit);
+}
+
+function visitBelow(node: TNode, childrenOnly: boolean, visit: (element: TElement) => boolean): void {
+  for (let child = node._first; child; child = child._next) {
+    if (child.nodeType !== ELEMENT_NODE) continue;
+    if (!visit(child as TElement) && !childrenOnly) visitBelow(child, false, visit);
   }
 }
 
@@ -49,17 +112,81 @@ function restyleTree(node: TNode): void {
   }
 }
 
+const COLOR = 1, FONT_SIZE = 2, VARIABLES = 4;
+/** `element` paints with a text colour it inherits (`currentColor`): a change of colour above restyles it. */
+export function followColor(element: TElement): void {
+  element._follows |= COLOR;
+  leadToFollower(element.parentElement, COLOR);
+}
+/** `element` has lengths of the font size it inherits (`em`): a change of it above restyles it. */
+export function followFontSize(element: TElement): void {
+  element._follows |= FONT_SIZE;
+  leadToFollower(element.parentElement, FONT_SIZE);
+}
+/** `element` reads custom properties (`var()`, `light-dark()`): one set above restyles it. */
+export function followVariables(element: TElement): void {
+  element._follows |= VARIABLES;
+  leadToFollower(element.parentElement, VARIABLES);
+}
+/** Marks the way down to an element that follows inherited values, for `restyleFollowers` and `resizeFont`. */
+function leadToFollower(from: TElement | null, what: number): void {
+  for (let current = from; current && (current._followedBelow & what) !== what; current = current.parentElement) current._followedBelow |= what;
+}
+
+/**
+ * The font size `element` renders with changed: restyles what follows it below, as it renders (they
+ * render after it, in the same pass) and with no render of its own.
+ */
+export function resizeFont(element: TElement): void {
+  if (!(element._followedBelow & FONT_SIZE)) return;
+  for (let child = element._first; child; child = child._next) {
+    if (child.nodeType !== ELEMENT_NODE || !(((child as TElement)._follows | (child as TElement)._followedBelow) & FONT_SIZE)) continue;
+    (child as TElement)._attrVersion++;
+    (child as TElement)._version++;
+    resizeFont(child as TElement);
+  }
+}
+
+/** Restyles the descendants that read inherited values of `what`, and those between, which keep what they pass down. */
+function restyleFollowers(element: TElement, what: number): void {
+  if (!(element._followedBelow & what)) return;
+  for (let child = element._first; child; child = child._next) {
+    if (child.nodeType !== ELEMENT_NODE) continue;
+    const { _follows, _followedBelow } = child as TElement;
+    if ((_follows | (_followedBelow & ~COLOR)) & what) restyle(child as TElement);
+    restyleFollowers(child as TElement, what);
+  }
+}
+/** `<html>` and `<body>`, which are never rendered: no render of theirs tells a new font size. */
+const isPage = (element: TElement) => element === documentInstance.documentElement || element === documentInstance.body;
+/** What descendants inherit from the declarations `name` names. */
+const inheritedFrom = (name: string) => name === "color" ? COLOR : name.startsWith("--") || name === "color-scheme" ? VARIABLES : name === "font-size" || name === "font" ? FONT_SIZE : 0;
+let pageFontHook: ((page: TElement, sized: boolean) => boolean) | undefined;
+/** Called when a script changes what may give the page a font size, `sized` when a `font-size`: whether its `em` changed. */
+export function setPageFontHook(hook: (page: TElement, sized: boolean) => boolean): void { pageFontHook = hook; }
+
+/** Restyles what the attributes and place of `element` change below it. */
+function restyleBelow(element: TElement): void {
+  if (styleDependencies.descendants) restyleTree(element); else restyleFollowers(element, isPage(element) ? COLOR | FONT_SIZE : COLOR);
+}
+
 /**
  * An element's attributes changed: rules with ancestor selectors may now match
  * its descendants differently, sibling selectors its following siblings.
  */
 function restyleAround(element: TElement): void {
   if (styleDependencies.ancestors) restyleAncestors(element.parentNode);
-  if (styleDependencies.descendants) restyleTree(element);
+  restyleBelow(element);
   if (styleDependencies.siblings) {
     for (let sibling = element.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
       restyle(sibling);
-      if (styleDependencies.descendants) restyleTree(sibling);
+      restyleBelow(sibling);
+    }
+  }
+  if (styleDependencies.earlierSiblings) {
+    for (let sibling = element.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+      restyle(sibling);
+      restyleBelow(sibling);
     }
   }
 }
@@ -67,6 +194,65 @@ function restyleAround(element: TElement): void {
 /** Restyles every element under `root` (a media query or viewport unit changed). */
 export function restyleAll(root: TNode): void {
   restyleTree(root);
+}
+
+/** Restyles what a change of `element` reaches beyond it, as far as the registered rules read. */
+function restyleReach(element: TElement): void {
+  if (element._followedBelow || styleDependencies.descendants || styleDependencies.siblings || styleDependencies.ancestors) restyleAround(element);
+}
+
+/** The attributes `formState` reads. */
+const FORM_ATTRIBUTES = new Set(["type", "value", "checked", "selected", "required", "disabled", "readonly", "placeholder", "pattern", "min", "max", "step",
+  "minlength", "maxlength", "multiple", "size", "name", "form"]);
+
+/** The control whose form state an attribute of `element` decides: itself, or the select an option is in. */
+function formControl(element: TElement): TElement | null {
+  const tag = element.localName;
+  return tag === "input" || tag === "textarea" || tag === "select" ? element : tag === "option" ? element._ownerSelect : null;
+}
+
+/**
+ * The `formState` bits `changed` changed on `control`: restyles it with what it reaches (unless
+ * `restyled`), the rest of its radio group, and what reads the validity of the forms and fieldsets around it.
+ */
+function formChanged(control: TElement, changed: number, restyled: boolean): void {
+  if (!changed) return;
+  if (!restyled) { restyle(control); restyleReach(control); }
+  if (changed & CHECKED && control.localName === "input" && control.getAttribute("name") && control.getAttribute("type")?.toLowerCase() === "radio") {
+    for (const radio of radioGroup(control) as TElement[]) if (radio !== control) { restyle(radio); restyleReach(radio); }
+  }
+  if (changed & VALIDITY && styleDependencies.validity.length) {
+    for (let current = control.parentElement; current; current = current.parentElement) {
+      if (current.localName === "form" || current.localName === "fieldset") restyleAnchored(current, styleDependencies.validity);
+    }
+  }
+}
+
+/** The user changed `control`, or tried to submit its form: it shows whether it is valid from now on (`:user-invalid`). */
+export function userInteracted(control: TElement): void {
+  if (control._userValidity) return;
+  control._userValidity = true;
+  restyle(control);
+  restyleReach(control);
+}
+
+/** A submission of `form` was tried: its controls show whether they are valid (`:user-invalid`). */
+export function userValidate(form: TElement): void {
+  for (const control of form.querySelectorAll("input, select, textarea")) userInteracted(control);
+}
+
+/** Focus moved off `previous` onto `next`: restyles what rules reading focus outside their subject reach. */
+function restyleFocus(previous: TElement | null, next: TElement | null): void {
+  for (const [element, other] of [[previous, next], [next, previous]] as const) {
+    if (!element) continue;
+    if (styleDependencies.focusHas) restyleAncestors(element);
+    if (!styleDependencies.focus.length) continue;
+    for (let current: TElement | null = element; current; current = current.parentElement) {
+      // An element around both keeps its focus within.
+      if (current !== previous && current !== next && current.contains(other)) break;
+      restyleAnchored(current, styleDependencies.focus);
+    }
+  }
 }
 
 type MutationRecordInit = { type: "childList" | "attributes" | "characterData"; target: TNode; addedNodes?: TNode[]; removedNodes?: TNode[]; attributeName?: string; oldValue?: string | null; previousSibling?: TNode | null; nextSibling?: TNode | null };
@@ -390,7 +576,7 @@ export class TNode extends TEventTarget {
     for (let child = this._first; child; child = child._next) {
       if (child.nodeType !== ELEMENT_NODE) continue;
       restyle(child as TElement);
-      if (styleDependencies.descendants) restyleTree(child);
+      restyleBelow(child as TElement);
     }
   }
   _unlink(child: TNode): void {
@@ -425,11 +611,16 @@ export class TNode extends TEventTarget {
     touch(this);
     if (observed && this !== replacing) notify({ type: "childList", target: this, addedNodes: [node], previousSibling: node._prev, nextSibling: before });
     if (styleDependencies.ancestors) restyleAncestors(this);
-    if (node.nodeType === ELEMENT_NODE && (styleDependencies.descendants || styleDependencies.siblings)) {
-      // Its ancestors (or siblings) changed: what component CSS matched may differ.
-      restyle(node as unknown as TElement);
-      if (styleDependencies.descendants) restyleTree(node);
-      if (styleDependencies.siblings) this._restyleChildren();
+    if (node.nodeType === ELEMENT_NODE) {
+      const element = node as unknown as TElement;
+      const follows = element._follows | element._followedBelow;
+      if (follows) leadToFollower(element.parentElement, follows);
+      if (follows || styleDependencies.descendants || styleDependencies.siblings) {
+        // Its ancestors (or siblings) changed: what component CSS matched may differ.
+        restyle(element);
+        restyleBelow(element);
+        if (styleDependencies.siblings) this._restyleChildren();
+      }
     }
     return node;
   }
@@ -560,6 +751,8 @@ const camel = (name: string) => name.replace(/-([a-z])/g, (_, letter: string) =>
 /** `element.style`: CSS declarations by property name. */
 export class TStyle {
   _values = new Map<string, string>();
+  /** The properties set with `!important`. */
+  _important?: Set<string>;
   constructor(private readonly owner: TElement) {
     return new Proxy(this, {
       get(target, key, receiver) {
@@ -574,38 +767,74 @@ export class TStyle {
   }
   get cssText(): string {
     let out = "";
-    for (const [name, value] of this._values) out += `${out ? " " : ""}${name}: ${value};`;
+    for (const [name, value] of this._values) out += `${out ? " " : ""}${name}: ${value}${this._important?.has(name) ? " !important" : ""};`;
     return out;
   }
   set cssText(text: string) {
-    this._values = parseDeclarations(text ?? "");
-    this.owner._styleChanged();
+    const previous = this._values;
+    this._values = new Map(declarationList(text ?? "").filter(([name, value]) => accepts(name, value)));
+    this._important = text?.includes("!") ? new Set(statements(text).filter(part => IMPORTANT.test(part)).map(part => declarationList(part)[0]?.[0] ?? "")) : undefined;
+    let inherited = 0;
+    for (const values of [previous, this._values]) for (const name of values.keys()) {
+      const what = inheritedFrom(name);
+      if (what && previous.get(name) !== this._values.get(name)) inherited |= what;
+    }
+    this.owner._styleChanged(inherited);
   }
   get length(): number { return this._values.size; }
   getPropertyValue(name: string): string { return this._values.get(name) ?? ""; }
-  setProperty(name: string, value: string | null, _priority?: string): void {
+  getPropertyPriority(name: string): string { return this._important?.has(name) ? "important" : ""; }
+  setProperty(name: string, value: string | null, priority?: string): void {
     if (value === null || value === "") { this.removeProperty(name); return; }
-    if (this._values.get(name) === value) return;
+    const important = priority === "important";
+    if ((this._values.get(name) === value && important === (this._important?.has(name) ?? false)) || !accepts(name, String(value))) return;
     this._values.set(name, String(value));
-    this.owner._styleChanged();
+    if (important) (this._important ??= new Set()).add(name); else this._important?.delete(name);
+    this.owner._styleChanged(inheritedFrom(name));
   }
   removeProperty(name: string): string {
     const old = this._values.get(name) ?? "";
-    if (this._values.delete(name)) this.owner._styleChanged();
+    this._important?.delete(name);
+    if (this._values.delete(name)) this.owner._styleChanged(inheritedFrom(name));
     return old;
   }
 }
 
-export function parseDeclarations(text: string): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const part of text.split(";")) {
+const IMPORTANT = /!\s*important\s*$/i;
+/** A `;` that may be inside parentheses or quotes (`url(data:image/png;base64,…)`, `content: "a;b"`), which ends no declaration. */
+const NESTED_SEMICOLON = /\([^)]*;|"[^"]*;|'[^']*;/;
+/** `text` cut at each `;` outside quotes and parentheses. */
+function statements(text: string): string[] {
+  const out: string[] = [];
+  let depth = 0, quote = 0, start = 0;
+  for (let at = 0; at < text.length; at++) {
+    const char = text.charCodeAt(at);
+    if (quote) { if (char === 92) at++; else if (char === quote) quote = 0; continue; }
+    if (char === 34 || char === 39) quote = char;
+    else if (char === 40) depth++;
+    else if (char === 41) { if (depth) depth--; }
+    else if (char === 59 && !depth) { out.push(text.slice(start, at)); start = at + 1; }
+  }
+  out.push(text.slice(start));
+  return out;
+}
+
+/** The declarations as written: a property may repeat, a fallback before the value that may not be supported. */
+export function declarationList(text: string): [string, string][] {
+  const out: [string, string][] = [];
+  for (const part of NESTED_SEMICOLON.test(text) ? statements(text) : text.split(";")) {
     const colon = part.indexOf(":");
     if (colon < 0) continue;
-    const name = part.slice(0, colon).trim().toLowerCase();
-    const value = part.slice(colon + 1).replace(/!important/i, "").trim();
-    if (name && value) out.set(name, value);
+    const written = part.slice(0, colon).trim();
+    const name = written.startsWith("--") ? written : written.toLowerCase();
+    const value = part.slice(colon + 1).replace(IMPORTANT, "").trim();
+    if (name && value) out.push([name, value]);
   }
   return out;
+}
+
+export function parseDeclarations(text: string): Map<string, string> {
+  return new Map(declarationList(text));
 }
 
 class TClassList {
@@ -649,10 +878,20 @@ export class TElement extends TNode {
   /** The live value of a form control, apart from its `value` attribute (as in the DOM). */
   _value?: string;
   _checked?: boolean;
+  declare _indeterminate?: boolean;
+  /** The user committed a change, or tried to submit its form (`:user-invalid`). */
+  declare _userValidity?: boolean;
+  /** The value was last changed by the user, not by a script (`minlength`, `maxlength`). */
+  declare _userEdited?: boolean;
   /** Bumped when attributes, style or listened events change: the view reuses its props until then. */
   _attrVersion = 0;
   _renderCache?: { version: number; props: Record<string, any> };
-  _cssVariables?: { version: number; map: Map<string, string> | undefined };
+  _cssVariables?: { version: number; map: Map<string, string> | undefined; /** What children inherit, once asked for. */ below?: Map<string, string> };
+  /** The inherited values its style reads, and those some descendant's does (`followColor`, `followFontSize`). */
+  _follows = 0;
+  _followedBelow = 0;
+  /** The font size its children inherit, asked for by one with `em` lengths. */
+  _fontSize?: { version: number; size: number };
   /** The CSS `animation` running on this element, keyed by its parsed shorthand. */
   _cssAnimation?: { key: string; animation: unknown };
   /** Scroll offsets and reach as native last reported them (scroll events, layout reads). */
@@ -684,7 +923,17 @@ export class TElement extends TNode {
     return copy;
   }
   override _interestChanged(): void { this._attrVersion++; touch(this); }
-  _styleChanged(): void { this._attrVersion++; touch(this); }
+  /** `inherited`: the kinds of value descendants may read that changed (`inheritedFrom`). */
+  _styleChanged(inherited: number): void {
+    this._attrVersion++;
+    touch(this);
+    // A font size reaches descendants as the element renders (`resizeFont`).
+    if (inherited & (FONT_SIZE | VARIABLES)) {
+      const resized = isPage(this) && pageFontHook?.(this, (inherited & FONT_SIZE) !== 0);
+      inherited = resized ? inherited | FONT_SIZE : inherited & ~FONT_SIZE;
+    }
+    if (inherited) restyleFollowers(this, inherited);
+  }
 
   get attributes(): { name: string; value: string }[] {
     return [...this._attributes].map(([name, value]) => ({ name, value }));
@@ -700,20 +949,26 @@ export class TElement extends TNode {
     if (name === "style") { this.style.cssText = text; return; }
     const oldValue = this._attributes.get(name);
     if (oldValue === text) return;
+    const control = styleDependencies.forms && FORM_ATTRIBUTES.has(name) ? formControl(this) : null;
+    const before = control ? formState(control) : 0;
     this._attributes.set(name, text);
     this._attrVersion++;
     touch(this);
-    if (styleDependencies.descendants || styleDependencies.siblings || styleDependencies.ancestors) restyleAround(this);
+    if (this._followedBelow || styleDependencies.descendants || styleDependencies.siblings || styleDependencies.ancestors) restyleAround(this);
+    if (control) formChanged(control, before ^ formState(control), control === this);
     if (observed) notify({ type: "attributes", target: this, attributeName: name, oldValue: oldValue ?? null });
   }
   setAttributeNS(_namespace: string | null, name: string, value: unknown): void { this.setAttribute(name, value); }
   removeAttribute(name: string): void {
     if (name === "style") { if (this._style?.length) this.style.cssText = ""; return; }
     const oldValue = this._attributes.get(name);
+    const control = oldValue !== undefined && styleDependencies.forms && FORM_ATTRIBUTES.has(name) ? formControl(this) : null;
+    const before = control ? formState(control) : 0;
     if (this._attributes.delete(name)) {
       this._attrVersion++;
       touch(this);
-      if (styleDependencies.descendants || styleDependencies.siblings || styleDependencies.ancestors) restyleAround(this);
+      if (this._followedBelow || styleDependencies.descendants || styleDependencies.siblings || styleDependencies.ancestors) restyleAround(this);
+      if (control) formChanged(control, before ^ formState(control), control === this);
       if (observed) notify({ type: "attributes", target: this, attributeName: name, oldValue: oldValue ?? null });
     }
   }
@@ -761,9 +1016,22 @@ export class TElement extends TNode {
       return;
     }
     if (this.localName === "option") { this.setAttribute("value", text); return; }
-    if (this._value === text) return;
-    this._value = text;
-    touch(this);
+    this._setValue(text, false);
+  }
+  /** An input's or textarea's value; `user`: typed, so `minlength`/`maxlength` hold it and it shows whether it is valid. */
+  _setValue(text: string, user: boolean): void {
+    const forms = styleDependencies.forms;
+    if (this._value === text && !(user && forms)) return;
+    const before = forms ? formState(this) : 0;
+    if (this._value !== text) {
+      this._value = text;
+      touch(this);
+    }
+    if (forms) {
+      this._userEdited = user;
+      if (user) this._userValidity = true;
+      formChanged(this, before ^ formState(this), false);
+    }
   }
 
   /** The select an option belongs to (through an optgroup). */
@@ -799,6 +1067,7 @@ export class TElement extends TNode {
   set selected(next: boolean) {
     const value = !!next;
     const select = this._ownerSelect;
+    const before = styleDependencies.forms && select && this._checked !== value ? formState(select) : undefined;
     if (value && select && !select.hasAttribute("multiple")) {
       for (const option of select.options) if (option !== this && option.selected) { option._checked = false; option._attrVersion++; touch(option); }
     }
@@ -806,6 +1075,7 @@ export class TElement extends TNode {
     this._checked = value;
     this._attrVersion++;
     touch(this);
+    if (before !== undefined) formChanged(select!, before ^ formState(select!), false);
   }
   get defaultSelected(): boolean { return this.hasAttribute("selected"); }
   set defaultSelected(value: boolean) { this.toggleAttribute("selected", !!value); }
@@ -820,10 +1090,23 @@ export class TElement extends TNode {
   get checked(): boolean { return this._checked ?? this.hasAttribute("checked"); }
   set checked(next: boolean) {
     if (this._checked === !!next) return;
+    const validity = styleDependencies.validity.length ? validityState(this) : 0;
     this._checked = !!next;
     // :checked rules read it.
     this._attrVersion++;
     touch(this);
+    if (styleDependencies.forms) {
+      restyleReach(this);
+      formChanged(this, CHECKED | (styleDependencies.validity.length ? validity ^ validityState(this) : 0), true);
+    }
+  }
+  get indeterminate(): boolean { return this._indeterminate ?? false; }
+  set indeterminate(next: boolean) {
+    if (!!next === this.indeterminate) return;
+    this._indeterminate = !!next;
+    this._attrVersion++;
+    touch(this);
+    if (styleDependencies.forms) restyleReach(this);
   }
   get type(): string { return this.getAttribute("type") ?? (this.localName === "input" ? "text" : this.localName === "button" ? "submit" : ""); }
   set type(value: string) { this.setAttribute("type", value); }
@@ -974,10 +1257,10 @@ export class TElement extends TNode {
     return style;
   }
   _setAnimationFrame(animation: object, frame: Record<string, string> | undefined): void {
+    const color = this._animations?.get(animation)?.color;
     if (frame) (this._animations ??= new Map()).set(animation, frame);
     else if (!this._animations?.delete(animation)) return;
-    this._attrVersion++;
-    touch(this);
+    this._styleChanged(frame?.color !== color ? COLOR : 0);
   }
   /**
    * Web Animations, driven at 60 fps: each frame restyles this element with the
@@ -993,6 +1276,7 @@ export class TElement extends TNode {
     const ease = easing(timing.easing ?? "linear");
     // An implicit first/last keyframe takes the element's own (inline) value, else the neutral one.
     const frames = keyframesOf(keyframes ?? [], key => this.style?.getPropertyValue(key.replace(/[A-Z]/g, char => "-" + char.toLowerCase())) || undefined);
+    for (const { values } of frames) for (const [name, value] of Object.entries(values)) if (!accepts(name, value)) delete values[name];
     const element = this;
     let resolveFinished!: () => void;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1391,28 +1675,8 @@ export class TWindow extends TEventTarget {
     });
   }
   matchMedia(query: string): TMediaQueryList {
-    const test = () => {
-      const window = this;
-      return query.split(/\s+and\s+/i).every(part => {
-        const feature = /\(\s*([\w-]+)\s*:\s*([^)]+?)\s*\)/.exec(part);
-        if (!feature) return /^\s*(only\s+)?(screen|all)\s*$/i.test(part);
-        const value = parseFloat(feature[2]!);
-        switch (feature[1]) {
-          case "min-width": return window.innerWidth >= value;
-          case "max-width": return window.innerWidth <= value;
-          case "min-height": return window.innerHeight >= value;
-          case "max-height": return window.innerHeight <= value;
-          case "prefers-color-scheme": return (feature[2] === "dark") === (systemAppearance().colorScheme === "dark");
-          case "prefers-reduced-motion": return feature[2] === "no-preference";
-          // As css.ts: no other value matches (`less` and `custom` never apply here; a browser rejects the rest).
-          case "prefers-contrast": return (feature[2] === "more" || feature[2] === "no-preference") && (feature[2] === "more") === systemAppearance().highContrast;
-          case "forced-colors": return (feature[2] === "active" || feature[2] === "none") && (feature[2] === "active") === (systemAppearance().forcedColors !== undefined);
-          case "orientation": return (feature[2] === "portrait") === (window.innerHeight >= window.innerWidth);
-          default: return false;
-        }
-      });
-    };
-    return new TMediaQueryList(query, test, this, /prefers-color-scheme|prefers-contrast|forced-colors/.test(query));
+    const media = parseMedia(query);
+    return new TMediaQueryList(query, () => mediaHolds(media), this, media.look);
   }
   scrollTo(): void {}
 }
@@ -1526,6 +1790,7 @@ export function moveFocus(next: TElement | null, fromNative = false): void {
   const previous = documentInstance.activeElement;
   if (previous === next) return;
   documentInstance.activeElement = next;
+  if (styleDependencies.focus.length || styleDependencies.focusHas) restyleFocus(previous, next);
   if (previous) {
     previous.dispatchEvent(new TEvent("blur", { relatedTarget: next }));
     previous.dispatchEvent(new TEvent("focusout", { bubbles: true, relatedTarget: next }));
