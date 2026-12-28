@@ -381,6 +381,15 @@ harness = false
 opt-level = 1
 # Backtraces keep file:line; no variable info. Clean build 149 → 108 s, incremental 7.1 → 5.5 s.
 debug = "line-tables-only"
+# With the optimized dependencies below, a rebuild after an edit takes 10-20 s instead of 20-33 s
+# on Windows, and a clean build 288 s instead of 199 s. Against the dev profile without both, wire
+# decoding and tree mutations run 7% faster, mounting with layout 14% and the general probe
+# (tests::perf_probe) 11% slower.
+lto = "off"
+
+[profile.dev.package."*"]
+opt-level = 3
+codegen-units = 1
 
 [profile.release]
 # opt-level stays 3: "s"/"z" shrink the Windows core library 13.3 → 10.6/10.1 MB but slow layout,
@@ -398,3 +407,13 @@ strip = true
 inherits = "release"
 lto = "thin"
 codegen-units = 16
+
+# Local optimized rebuilds (TARVE_NATIVE_PROFILE=fast-release): incremental, LTO only among each
+# crate's own codegen units. On Windows a rebuild after an edit takes 20-32 s, against 51 s with
+# `release-dev`. Within 2% of it in the layout, mutation and paint benchmarks, but small wire
+# patches decode 7% slower: compare performance with `release-dev`. scripts/package.ts never uses it.
+[profile.fast-release]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true

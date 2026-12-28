@@ -146,14 +146,15 @@ const repository = resolve(import.meta.dirname, "../..");
 const manifest = join(repository, "native/Cargo.toml");
 
 /**
- * Cargo profile for optimized native builds. TARVE_NATIVE_PROFILE=release-dev picks the thin-LTO
- * profile (native/Cargo.toml): half the build time for a library over twice the size.
+ * Cargo profile for optimized native builds. TARVE_NATIVE_PROFILE picks a local one (native/Cargo.toml):
+ * `release-dev` (thin LTO) takes half the build time for a slightly larger library, and
+ * `fast-release` (incremental) rebuilds fastest after an edit.
  */
-export function nativeReleaseProfile(): "release" | "release-dev" {
+export function nativeReleaseProfile(): "release" | "release-dev" | "fast-release" {
   const profile = process.env.TARVE_NATIVE_PROFILE?.trim();
   if (!profile || profile === "release") return "release";
-  if (profile === "release-dev") return profile;
-  throw new Error(`Unknown TARVE_NATIVE_PROFILE: ${profile}. Expected release or release-dev.`);
+  if (profile === "release-dev" || profile === "fast-release") return profile;
+  throw new Error(`Unknown TARVE_NATIVE_PROFILE: ${profile}. Expected release, release-dev or fast-release.`);
 }
 
 /** Whether this Tarve checkout can compile a trimmed native library for `target`. */
