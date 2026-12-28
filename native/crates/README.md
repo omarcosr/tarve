@@ -26,7 +26,8 @@ Leaf modules with no `crate::`/`super::` use of tarve_native's internals. lib.rs
 
 Release builds use LTO (fat, or thin in `release-dev`), so code inlines across crates as it did
 inside one crate. Small hot functions called per sample or per span (`Stretcher::push`/`pull`,
-`HighlightKind::key`) are `#[inline]` so dev builds inline them too.
+`HighlightKind::key`) are `#[inline]` so dev and `fast-release` builds, which have no LTO across
+crates, inline them too.
 
 Not moved: `svg.rs` and `shadow.rs` paint through `crate::paint::PaintTarget`, `environment.rs`
 reads `crate::protocol`, `x11_state.rs` takes `protocol::WindowOptions`. They go with the crates

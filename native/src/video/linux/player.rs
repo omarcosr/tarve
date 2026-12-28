@@ -182,7 +182,7 @@ impl Player {
                 (self.gst.gst_element_query_position)(self.pipeline, FORMAT_TIME, &mut value)
             }
         };
-        (found != 0 && value >= 0).then(|| value as f64 / 1e9)
+        (found != 0 && value >= 0).then_some(value as f64 / 1e9)
     }
 
     pub(super) fn seek(&mut self, time: f64) {

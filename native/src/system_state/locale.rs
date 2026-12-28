@@ -159,7 +159,7 @@ pub(crate) fn strftime_to_cldr(format: &str) -> String {
             'F' => "y-MM-dd",
             'c' => "EEE MMM d HH:mm:ss y",
             'j' => "DDD",
-            'U' | 'V' | 'W' => "ww",
+            'U'..='W' => "ww",
             'Z' => "z",
             'z' => "xx",
             'n' | 't' => {

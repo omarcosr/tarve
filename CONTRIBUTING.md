@@ -18,6 +18,8 @@ bun run check
 bun run test
 ```
 
+To rebuild an optimized native library again and again while trying a change, run `bun run build` with `TARVE_NATIVE_PROFILE=fast-release` set: the build is incremental (`bun run build:native` is a debug build and ignores it). Compare performance with `release-dev`, as CI does; published packages always use `release`.
+
 To try an unreleased build in another project, stage both native runtimes, then `bun run package`, `bun run pack` and `bun add <path>/dist/tarve-core-<version>.tgz`. `bun run pack` also packs `dist/tarve-android-runtime-<version>.tgz` (`@tarve/android-runtime`, with `native/android` when it is built), which `@tarve/core` depends on and npm does not have before the release: with Bun, add `"overrides": { "@tarve/android-runtime": "<path>/dist/tarve-android-runtime-<version>.tgz" }` to the project's `package.json` first; with npm, `npm install` both tarballs together.
 
 ## Native runtimes and packaging

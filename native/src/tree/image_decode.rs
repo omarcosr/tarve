@@ -296,20 +296,6 @@ impl Drop for BigTurn {
     }
 }
 
-/// How many big decodes ran at once with the turn, at most (tests check they take turns).
-#[cfg(test)]
-pub(crate) mod big_probe {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    pub(super) static NOW: AtomicUsize = AtomicUsize::new(0);
-    pub(crate) static MOST: AtomicUsize = AtomicUsize::new(0);
-    pub(crate) static TOTAL: AtomicUsize = AtomicUsize::new(0);
-    pub(super) fn enter() {
-        let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
-        MOST.fetch_max(now, Ordering::SeqCst);
-        TOTAL.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 /// Decodes PNG, JPEG, WebP, GIF or ICO bytes at `target`: a JPEG straight at a reduced size where
 /// its DCT allows, a PNG averaged down row by row as it decodes, anything else at its own size and
 /// then shrunk. An animated image gives its first frame.
@@ -671,5 +657,19 @@ impl Eq for RemoteJob {}
 impl std::hash::Hash for RemoteJob {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.url.hash(state);
+    }
+}
+
+/// How many big decodes ran at once with the turn, at most (tests check they take turns).
+#[cfg(test)]
+pub(crate) mod big_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    pub(super) static NOW: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static MOST: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static TOTAL: AtomicUsize = AtomicUsize::new(0);
+    pub(super) fn enter() {
+        let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+        MOST.fetch_max(now, Ordering::SeqCst);
+        TOTAL.fetch_add(1, Ordering::SeqCst);
     }
 }

@@ -56,7 +56,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: rustfmt
 
       - name: Check locked Rust dependency graphs
@@ -132,7 +132,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -199,7 +199,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -280,7 +280,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -336,7 +336,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -403,7 +403,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: clippy
 
       - name: Cache Cargo
@@ -571,7 +571,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       # rpm, rpmlint and osslsigncode: the RPM and Authenticode signing tests run against the real tools.
       - name: Install Linux native and virtual display dependencies
@@ -653,7 +653,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -732,7 +732,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -813,7 +813,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -885,7 +885,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
@@ -985,7 +985,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Cache Cargo
         if: matrix.group == 'node-cli'
@@ -1088,7 +1088,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo
@@ -1159,7 +1159,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: clippy
 
       - name: Cache Cargo
@@ -1266,7 +1266,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: clippy
 
       - name: Cache Cargo
@@ -1342,7 +1342,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
