@@ -16,6 +16,7 @@
     "android-activity",
     "accesskit_android",
     "vello",
+    "vello_cpu",
     "vello_encoding",
     "vello_shaders",
     "softbuffer",

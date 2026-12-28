@@ -27,6 +27,7 @@ parley = { path = "../native/vendor/parley" }
 android-activity = { path = "../native/vendor/android-activity" }
 accesskit_android = { path = "../native/vendor/accesskit_android" }
 vello = { path = "../native/vendor/vello" }
+vello_cpu = { path = "../native/vendor/vello_cpu" }
 vello_encoding = { path = "../native/vendor/vello_encoding" }
 vello_shaders = { path = "../native/vendor/vello_shaders" }
 softbuffer = { path = "../native/vendor/softbuffer" }
