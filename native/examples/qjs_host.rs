@@ -7,6 +7,8 @@
     clippy::print_stderr,
     reason = "a command-line prototype: its console output is the interface"
 )]
+extern crate tarve_qjs_prototype as rquickjs;
+
 use std::time::{Duration, Instant};
 
 /// The runtime is loaded like Bun/Node/txiki load it: the release DLL, by path (TARVE_NATIVE).

@@ -13,8 +13,8 @@
 //! Elsewhere the answer is `supported: false`: Linux has no jump list a running app can set;
 //! `tarve package` writes jump-list tasks (package.json `tarve.jumpList`) into the desktop
 //! entry's Actions instead.
+use crate::event::{Event, JumpListAnswer, RemovedJumpListItem};
 use crate::protocol::jump_list::{JumpList, JumpListItem};
-use serde_json::{Value, json};
 
 /// `arg` quoted for `CommandLineToArgvW`: backslashes doubled before a quote (escaped) and at the
 /// end, others kept.
@@ -80,21 +80,20 @@ pub(crate) fn answer(
     removed: &[&JumpListItem],
     categories_hidden: bool,
     error: Option<String>,
-) -> Value {
-    let mut answer = json!({"type":"jumpList", "requestId":list.request_id, "supported":supported});
-    if !removed.is_empty() {
-        answer["removed"] = removed
+) -> Event {
+    Event::JumpList(JumpListAnswer {
+        categories_hidden,
+        error,
+        removed: removed
             .iter()
-            .map(|item| json!({"title":item.title, "args":item.args}))
-            .collect();
-    }
-    if categories_hidden {
-        answer["categoriesHidden"] = json!(true);
-    }
-    if let Some(error) = error {
-        answer["error"] = json!(error);
-    }
-    answer
+            .map(|item| RemovedJumpListItem {
+                args: item.args.clone(),
+                title: item.title.clone(),
+            })
+            .collect(),
+        request_id: list.request_id.clone(),
+        supported,
+    })
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -120,7 +119,7 @@ fn in_order(job: Job) {
 }
 
 /// Replaces the app's jump list; `answered` receives the `jumpList` answer (on another thread).
-pub(crate) fn set(list: JumpList, answered: impl FnOnce(Value) + Send + 'static) {
+pub(crate) fn set(list: JumpList, answered: impl FnOnce(Event) + Send + 'static) {
     #[cfg(target_os = "windows")]
     in_order(Box::new(move || {
         let answer = match windows_impl::commit(&list) {
@@ -161,7 +160,7 @@ mod windows_impl {
         DestinationList, EnumerableObjectCollection, FOLDERID_Recent, ICustomDestinationList,
         IShellLinkW, KDC_FREQUENT, KDC_RECENT, KF_FLAG_CREATE, SHGetKnownFolderPath, ShellLink,
     };
-    use windows::core::{BSTR, HSTRING, Interface, PCWSTR, PWSTR};
+    use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 
     /// Writes `list`; returns the title and arguments of each link the user removed, and whether
     /// the categories were left out.
@@ -315,9 +314,16 @@ mod windows_impl {
             let length = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
             let args = String::from_utf16_lossy(&buffer[..length]);
             let title = unsafe { link.cast::<IPropertyStore>()?.GetValue(&PKEY_Title) }?;
-            let title = BSTR::try_from(&title)
-                .map(|title| title.to_string())
-                .unwrap_or_default();
+            // Read as `text` wrote it (VT_LPWSTR), not through PropVariantToBSTR: propsys.dll
+            // would then load with every app.
+            let title = unsafe {
+                let inner = &title.Anonymous.Anonymous;
+                if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                    inner.Anonymous.pwszVal.to_string().unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            };
             out.push((title, args));
         }
         Ok(out)
@@ -328,6 +334,7 @@ mod windows_impl {
 mod tests {
     use super::*;
     use crate::protocol::jump_list::JumpListCategory;
+    use serde_json::json;
 
     #[test]
     fn arguments_round_trip_through_command_line_to_argv() {

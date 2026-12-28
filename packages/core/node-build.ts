@@ -143,6 +143,7 @@ export async function buildNode(options: NodeBuildOptions, packHost?: PackHostCo
         publisher: metadata.publisher,
         copyright: metadata.copyright,
         ico: images?.ico,
+        systemImports: true,
       });
     }
     if (config.platform === "linux" && (metadata.icon || metadata.appId)) writeLinuxDesktopEntry(outfile, metadata, images?.png);

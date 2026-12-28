@@ -610,6 +610,7 @@ export class WireWriter {
       case "update": {
         const start = this.beginOp(OP.UPDATE);
         this.tree(() => this.node(command.root));
+        if (command.seenEditsById) this.value(command.seenEditsById, 0);
         this.endOp(start);
         return;
       }
@@ -838,7 +839,11 @@ export function decodeWire(frame: Uint8Array, handles: string[] = []): NativeCom
     let result: NativeCommand | SceneDocument;
     switch (code) {
       case OP.DOCUMENT: result = document(); break;
-      case OP.UPDATE: result = { type: "update", root: tree(node) }; break;
+      case OP.UPDATE: {
+        const root = tree(node);
+        result = at < end ? { type: "update", root, seenEditsById: value(0) as Record<string, number> } : { type: "update", root };
+        break;
+      }
       case OP.PATCH: result = { type: "patch", nodes: tree(styles => Array.from({ length: varint() }, () => node(styles))) }; break;
       case OP.MUTATE:
         result = {

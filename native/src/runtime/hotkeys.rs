@@ -2,7 +2,7 @@
 //! removes the last of each, and as the first and last of them registered `whileModal` come and
 //! go: a key press runs a hotkey or the key's own action (a scroll, a click, Escape's close of a
 //! modal), as `preventDefault` on a browser's keydown would decide, without asking the app.
-use serde_json::Value;
+use crate::event::Shortcut;
 use std::collections::HashMap;
 
 /// Each shortcut with a hotkey: whether one of its hotkeys also runs while a modal is open, and
@@ -31,21 +31,20 @@ impl Hotkeys {
     /// as the app matches it: by its name, else by its US key (`fallback`), not while a `modal`
     /// holds it unless one of the hotkeys runs then too, and not one opening the menu bar while
     /// a text client takes the keys as they come (`rawKeys`).
-    pub(crate) fn runs(&self, shortcut: &Value) -> bool {
+    pub(crate) fn runs(&self, shortcut: &Shortcut) -> bool {
         if self.0.is_empty() {
             return false;
         }
-        let hotkey = |field: &str| {
-            shortcut
-                .get(field)
-                .and_then(Value::as_str)
-                .and_then(|name| self.0.get(name))
-        };
-        let flag = |field: &str| shortcut.get(field) == Some(&true.into());
-        hotkey("shortcut")
-            .or_else(|| hotkey("fallback"))
+        self.0
+            .get(&shortcut.shortcut)
+            .or_else(|| {
+                shortcut
+                    .fallback
+                    .as_ref()
+                    .and_then(|fallback| self.0.get(fallback))
+            })
             .is_some_and(|&(while_modal, menu_key)| {
-                (while_modal || !flag("modal")) && !(menu_key && flag("rawKeys"))
+                (while_modal || !shortcut.modal) && !(menu_key && shortcut.raw_keys)
             })
     }
 }
@@ -53,8 +52,19 @@ impl Hotkeys {
 #[cfg(test)]
 mod tests {
     use super::Hotkeys;
+    use crate::event::Shortcut;
     use crate::protocol::Command;
     use serde_json::json;
+
+    /// A `shortcut` event's fields as JSON writes them.
+    fn shortcut(event: serde_json::Value) -> Shortcut {
+        Shortcut {
+            fallback: event["fallback"].as_str().map(str::to_string),
+            modal: event["modal"] == true,
+            raw_keys: event["rawKeys"] == true,
+            shortcut: event["shortcut"].as_str().unwrap().to_string(),
+        }
+    }
 
     #[test]
     fn the_app_names_a_shortcut_as_its_first_hotkey_comes_and_its_last_goes() {
@@ -78,11 +88,13 @@ mod tests {
     #[test]
     fn a_key_runs_a_hotkey_while_the_app_has_one_for_it() {
         let mut hotkeys = Hotkeys::default();
-        let space = json!({"type":"shortcut", "shortcut":"Space"});
+        let space = shortcut(json!({"type":"shortcut", "shortcut":"Space"}));
         assert!(!hotkeys.runs(&space));
         hotkeys.set("Space".into(), true, false, false);
         assert!(hotkeys.runs(&space));
-        assert!(!hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Shift+Space"})));
+        assert!(!hotkeys.runs(&shortcut(
+            json!({"type":"shortcut", "shortcut":"Shift+Space"})
+        )));
         hotkeys.set("Space".into(), false, false, false);
         assert!(!hotkeys.runs(&space));
     }
@@ -90,7 +102,8 @@ mod tests {
     #[test]
     fn the_us_key_matches_when_the_layouts_own_has_no_hotkey() {
         let mut hotkeys = Hotkeys::default();
-        let cyrillic_l = json!({"type":"shortcut", "shortcut":"Ctrl+Д", "fallback":"Ctrl+L"});
+        let cyrillic_l =
+            shortcut(json!({"type":"shortcut", "shortcut":"Ctrl+Д", "fallback":"Ctrl+L"}));
         hotkeys.set("Ctrl+L".into(), true, false, false);
         assert!(hotkeys.runs(&cyrillic_l));
         hotkeys.set("Ctrl+L".into(), false, false, false);
@@ -102,9 +115,13 @@ mod tests {
         let mut hotkeys = Hotkeys::default();
         hotkeys.set("Ctrl+S".into(), true, false, false);
         hotkeys.set("Ctrl+K".into(), true, true, false);
-        assert!(!hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Ctrl+S", "modal":true})));
-        assert!(hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Ctrl+K", "modal":true})));
-        assert!(hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Ctrl+S"})));
+        assert!(!hotkeys.runs(&shortcut(
+            json!({"type":"shortcut", "shortcut":"Ctrl+S", "modal":true})
+        )));
+        assert!(hotkeys.runs(&shortcut(
+            json!({"type":"shortcut", "shortcut":"Ctrl+K", "modal":true})
+        )));
+        assert!(hotkeys.runs(&shortcut(json!({"type":"shortcut", "shortcut":"Ctrl+S"}))));
     }
 
     #[test]
@@ -121,8 +138,12 @@ mod tests {
         let mut hotkeys = Hotkeys::default();
         hotkeys.set("F10".into(), true, false, true);
         hotkeys.set("Ctrl+S".into(), true, false, false);
-        assert!(hotkeys.runs(&json!({"type":"shortcut", "shortcut":"F10"})));
-        assert!(!hotkeys.runs(&json!({"type":"shortcut", "shortcut":"F10", "rawKeys":true})));
-        assert!(hotkeys.runs(&json!({"type":"shortcut", "shortcut":"Ctrl+S", "rawKeys":true})));
+        assert!(hotkeys.runs(&shortcut(json!({"type":"shortcut", "shortcut":"F10"}))));
+        assert!(!hotkeys.runs(&shortcut(
+            json!({"type":"shortcut", "shortcut":"F10", "rawKeys":true})
+        )));
+        assert!(hotkeys.runs(&shortcut(
+            json!({"type":"shortcut", "shortcut":"Ctrl+S", "rawKeys":true})
+        )));
     }
 }

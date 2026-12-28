@@ -199,7 +199,7 @@ fn key_viewport(entry: &Entry, horizontal: bool) -> f64 {
     if !horizontal && entry.node.kind == "textarea" {
         return textarea_viewport(&entry.node, entry.rect).1;
     }
-    let border = entry.node.insets("borderWidth");
+    let border = entry.node.insets(StyleKey::BorderWidth);
     let size = if horizontal {
         entry.rect.width() - f64::from(border[1] + border[3])
     } else {

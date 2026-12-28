@@ -872,3 +872,227 @@ fn layout_memory() {
         mb(before - live())
     );
 }
+
+/// An app removing a large list again and again, with no pass of the window loop between its
+/// updates but the one after each frame: TARVE_DROP_ROWS text rows (100000) mounted and laid
+/// out, a slice (1 ms) after the frame, all removed, a slice after that frame; TARVE_MUTATE_ROUNDS
+/// rounds (100). Timed: the longest mount, removal (the batch alone) and slice; counted: the most
+/// removed entries waiting, and the most entries held (the tree's and those waiting).
+///   cargo test --profile release-dev --lib drop_rounds -- --ignored --nocapture
+#[test]
+#[ignore = "benchmark"]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
+fn drop_rounds() {
+    let rounds: usize = std::env::var("TARVE_MUTATE_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let rows: usize = std::env::var("TARVE_DROP_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    let text = |id: String, label: String| -> Node {
+        serde_json::from_value(json!({"id": id, "kind": "text", "text": label, "style": {"fontSize": 14}, "children": []})).unwrap()
+    };
+    let ids: Vec<String> = (0..rows).map(|index| format!("{index}.0")).collect();
+    let mut tree = Tree::new(node(
+        "root",
+        "window",
+        json!({}),
+        vec![node("list", "column", json!({}), vec![])],
+    ));
+    tree.compute(1040.0, 736.0).unwrap();
+    let slice = std::time::Duration::from_millis(1);
+    let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+    let (mut mount_most, mut removal_most, mut slice_most) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut waiting_most, mut held_most) = (0, 0);
+    let sliced = |tree: &mut Tree, slice_most: &mut f64| {
+        tree.retire_frame();
+        let start = Instant::now();
+        tree.release_retired_slice(slice);
+        *slice_most = slice_most.max(ms(start));
+    };
+    for _ in 0..rounds {
+        let mut mount: Vec<crate::protocol::TreeMutation> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| crate::protocol::TreeMutation::Create {
+                node: Box::new(text(id.clone(), format!("Person {index}"))),
+            })
+            .collect();
+        mount.push(crate::protocol::TreeMutation::Children {
+            id: "list".into(),
+            children: ids.clone(),
+        });
+        let start = Instant::now();
+        tree.mutate_prevalidated(mount).unwrap();
+        tree.compute(1040.0, 736.0).unwrap();
+        mount_most = mount_most.max(ms(start));
+        held_most = held_most.max(tree.entries.len() + tree.waiting());
+        sliced(&mut tree, &mut slice_most);
+        let mut removal = vec![crate::protocol::TreeMutation::Children {
+            id: "list".into(),
+            children: Vec::new(),
+        }];
+        removal.extend(
+            ids.iter()
+                .map(|id| crate::protocol::TreeMutation::Remove { id: id.clone() }),
+        );
+        let start = Instant::now();
+        tree.mutate_prevalidated(removal).unwrap();
+        removal_most = removal_most.max(ms(start));
+        tree.compute(1040.0, 736.0).unwrap();
+        waiting_most = waiting_most.max(tree.waiting());
+        held_most = held_most.max(tree.entries.len() + tree.waiting());
+        sliced(&mut tree, &mut slice_most);
+    }
+    println!(
+        "drop rounds: {rounds} x {rows} text rows: longest mount {mount_most:.1} ms, removal {removal_most:.1} ms, slice {slice_most:.1} ms; most waiting {waiting_most}, most held {held_most} entries (largest tree {})",
+        rows + 2
+    );
+}
+
+/// Freeing what a removal left after its frame at once (`Tree::release_retired_text`, as before)
+/// or a slice at a time (`Tree::release_retired_slice`, 1 ms, as the window loop does between
+/// events), by the size of the removal: lists of TARVE_DROP_ROWS rows (16, 64, 256, 1024, 4096,
+/// 10000) shaped by TARVE_ROW_SHAPE (`text`: one text node a row; `order`: the dashboard's eleven
+/// nodes), each mounted, laid out and emptied. Timed: the longest block (at once: the release;
+/// sliced: the longest slice), the total, the next update (a label set and its layout; sliced:
+/// after the first slice, the rest still waiting) and the next mount (the rows back, laid out).
+/// Both ways in turn, the median of TARVE_MUTATE_ROUNDS rounds (15).
+///   cargo test --profile release-dev --lib drop_bench -- --ignored --nocapture
+#[test]
+#[ignore = "benchmark"]
+#[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
+fn drop_bench() {
+    let rounds = std::env::var("TARVE_MUTATE_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15);
+    let sizes: Vec<usize> = std::env::var("TARVE_DROP_ROWS").ok().map_or_else(
+        || vec![16, 64, 256, 1024, 4096, 10_000],
+        |sizes| {
+            sizes
+                .split(',')
+                .filter_map(|size| size.parse().ok())
+                .collect()
+        },
+    );
+    let shape = std::env::var("TARVE_ROW_SHAPE").unwrap_or_else(|_| "text".into());
+    let text = |id: String, label: String| -> Node {
+        serde_json::from_value(json!({"id": id, "kind": "text", "text": label, "style": {"fontSize": 14}, "children": []})).unwrap()
+    };
+    let row = |index: usize| -> Node {
+        let id = format!("{index}.0");
+        match shape.as_str() {
+            "order" => order_row(&id, index),
+            _ => text(id, format!("Person {index}")),
+        }
+    };
+    let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+    let median = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    let slice = std::time::Duration::from_millis(1);
+    for &rows in &sizes {
+        let ids: Vec<String> = (0..rows).map(|index| format!("{index}.0")).collect();
+        let mut tree = Tree::new(node(
+            "root",
+            "window",
+            json!({}),
+            vec![
+                text("status".into(), "Orders".into()),
+                node("list", "column", json!({}), vec![]),
+            ],
+        ));
+        tree.compute(1040.0, 736.0).unwrap();
+        let mount = |tree: &mut Tree| {
+            let mut mount: Vec<crate::protocol::TreeMutation> = (0..rows)
+                .map(|index| crate::protocol::TreeMutation::Create {
+                    node: Box::new(row(index)),
+                })
+                .collect();
+            mount.push(crate::protocol::TreeMutation::Children {
+                id: "list".into(),
+                children: ids.clone(),
+            });
+            tree.mutate_prevalidated(mount).unwrap();
+            tree.compute(1040.0, 736.0).unwrap();
+        };
+        let empty = |tree: &mut Tree| {
+            let mut removal = vec![crate::protocol::TreeMutation::Children {
+                id: "list".into(),
+                children: Vec::new(),
+            }];
+            removal.extend(
+                ids.iter()
+                    .map(|id| crate::protocol::TreeMutation::Remove { id: id.clone() }),
+            );
+            tree.mutate_prevalidated(removal).unwrap();
+            tree.compute(1040.0, 736.0).unwrap();
+        };
+        let update = |tree: &mut Tree, round: usize| {
+            let start = Instant::now();
+            tree.patch_prevalidated(vec![text("status".into(), format!("Orders {round}"))])
+                .unwrap();
+            tree.compute(1040.0, 736.0).unwrap();
+            ms(start)
+        };
+        // Longest block, total, slices, next update, next mount.
+        let mut times: [Vec<[f64; 5]>; 2] = [Vec::new(), Vec::new()];
+        for round in 0..rounds {
+            for sliced in [round % 2 == 1, round % 2 == 0] {
+                mount(&mut tree);
+                tree.release_retired_text();
+                empty(&mut tree);
+                let (longest, total, slices, next);
+                if sliced {
+                    let start = Instant::now();
+                    tree.retire_frame();
+                    let mut more = tree.release_retired_slice(slice);
+                    let first = ms(start);
+                    next = update(&mut tree, round);
+                    let (mut most, mut sum, mut count) = (first, first, 1.0);
+                    while more {
+                        let start = Instant::now();
+                        more = tree.release_retired_slice(slice);
+                        let took = ms(start);
+                        most = most.max(took);
+                        sum += took;
+                        count += 1.0;
+                    }
+                    (longest, total, slices) = (most, sum, count);
+                } else {
+                    let start = Instant::now();
+                    tree.release_retired_text();
+                    let took = ms(start);
+                    (longest, total, slices) = (took, took, 1.0);
+                    next = update(&mut tree, round);
+                }
+                let start = Instant::now();
+                mount(&mut tree);
+                let mounted = ms(start);
+                empty(&mut tree);
+                tree.release_retired_text();
+                times[usize::from(sliced)].push([longest, total, slices, next, mounted]);
+            }
+        }
+        let line = |times: &[[f64; 5]]| {
+            let at = |i: usize| median(times.iter().map(|t| t[i]).collect());
+            format!(
+                "longest block {:.3} ms, total {:.3} ms ({:.0} slices), next update {:.3} ms, next mount {:.3} ms",
+                at(0),
+                at(1),
+                at(2),
+                at(3),
+                at(4)
+            )
+        };
+        println!(
+            "drop {rows} rows ({shape}): at once: {} | sliced: {}",
+            line(&times[0]),
+            line(&times[1])
+        );
+    }
+}

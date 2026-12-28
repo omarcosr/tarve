@@ -3,7 +3,7 @@
 // the same paths (the bytes Events::push queues, the base64 or byte handles of images and pastes):
 //
 //   bun run bench:seam
-//   cargo test --manifest-path native/Cargo.toml --release --lib seam_bench -- --ignored --nocapture
+//   cargo test --manifest-path native/Cargo.toml -p tarve_native --release --lib seam_bench -- --ignored --nocapture
 //
 // TARVE_SEAM_RUNTIMES picks runtimes (default bun,node,txiki), TARVE_SEAM_ROUNDS the timed rounds.
 // tarve_send and tarve_poll_events run in the library nativePath() finds (TARVE_NATIVE overrides it):

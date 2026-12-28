@@ -6,23 +6,23 @@
 
 use super::permissions::load_class;
 use super::{LOG_WARN, log, with_env};
+use crate::event::{Event, Lifecycle, LifecycleChange};
 use jni::JNIEnv;
 use jni::objects::JClass;
 use jni::sys::jint;
-use serde_json::json;
 use std::sync::Mutex;
 
 /// The activity's state as TarveActivity last reported it: its ACTIVE (0), INACTIVE (1) or
 /// BACKGROUND (2).
 static STATE: Mutex<jint> = Mutex::new(0);
 
-fn event(state: jint) -> serde_json::Value {
+fn event(state: jint) -> Event {
     let state = match state {
-        0 => "active",
-        1 => "inactive",
-        _ => "background",
+        0 => Lifecycle::Active,
+        1 => Lifecycle::Inactive,
+        _ => Lifecycle::Background,
     };
-    json!({"type": "lifecycle", "state": state})
+    Event::Lifecycle(LifecycleChange { state })
 }
 
 extern "system" fn native_lifecycle(_: JNIEnv, _: JClass, state: jint) {

@@ -155,14 +155,21 @@ fn a_scripted_drop_carries_the_images_straight_pixels() {
     }))
     .unwrap();
     let events = tree
-        .scripted_system_drag("drop", (50.0, 50.0), Some(&data), &[], |rgba| json!(rgba))
+        .scripted_system_drag("drop", (50.0, 50.0), Some(&data), &[])
         .unwrap();
     assert_eq!(
         events,
         vec![
             json!({"type":"dataDrop", "id":"zone", "x":50.0, "y":50.0, "effect":"copy",
-            "image":{"width":1, "height":1, "rgba":[255, 0, 0, 128]}})
-        ],
+            "image":{"width":1, "height":1, "rgba":"/wAAgA=="}})
+        ]
+    );
+    let [Event::DataDrop(drop)] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        &drop.image.as_ref().unwrap().rgba[..],
+        [255, 0, 0, 128],
         "premultiplied (128, 0, 0, 128) is straight red at half alpha"
     );
 }
@@ -176,18 +183,14 @@ fn an_image_dropped_where_no_target_takes_it_leaves_no_bytes_for_the_host_to_tak
         "image": {"kind":"rgba", "key":"k", "data":"gAAAgA==", "width":1, "height":1, "premultiplied":true}
     }))
     .unwrap();
-    let made = std::cell::Cell::new(0);
+    // An event's bytes become a handle only as it is written for the host: none here.
     let events = tree
-        .scripted_system_drag("drop", (150.0, 150.0), Some(&data), &[], |rgba| {
-            made.set(made.get() + 1);
-            json!(rgba)
-        })
+        .scripted_system_drag("drop", (150.0, 150.0), Some(&data), &[])
         .unwrap();
     assert!(
         events.iter().all(|event| event.kind() != "dataDrop"),
         "{events:?}"
     );
-    assert_eq!(made.get(), 0, "no handle is made for an image no one takes");
 }
 
 /// 20 rows 40 px tall.

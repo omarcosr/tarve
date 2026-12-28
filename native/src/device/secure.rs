@@ -13,20 +13,20 @@
 //! Desktops never suspend a running app: there it answers `supported: false` and nothing is
 //! needed.
 use crate::byte_handles::Bytes;
+use crate::event::{BytesAnswer, Event, RequestAnswer};
 use crate::protocol::requests::{KeepAlive, SecureStore};
-use serde_json::{Value, json};
 
 /// A `keepAlive` answer.
-pub(crate) fn keep_alive_event(id: &str, supported: bool, error: Option<&str>) -> Value {
-    let mut event = json!({"type":"keepAlive", "requestId":id, "supported":supported});
-    if let Some(error) = error {
-        event["error"] = json!(error);
-    }
-    event
+pub(crate) fn keep_alive_event(id: &str, supported: bool, error: Option<&str>) -> Event {
+    Event::KeepAlive(RequestAnswer {
+        error: error.map(str::to_string),
+        request_id: id.to_string(),
+        supported,
+    })
 }
 
 /// Starts, refreshes (`active` with a new title or text) or ends the background service.
-pub(crate) fn keep_alive(request: &KeepAlive) -> Value {
+pub(crate) fn keep_alive(request: &KeepAlive) -> Event {
     if super::fake::enabled() {
         return keep_alive_event(&request.request_id, true, None);
     }
@@ -68,32 +68,37 @@ pub(crate) fn secure_store_request(request: SecureStore, events: crate::runtime:
         let sink = events.clone();
         let spawned = std::thread::Builder::new()
             .name("tarve-secret-service".into())
-            .spawn(move || sink.push(secure_store(&request, sink.byte_handles())));
+            .spawn(move || sink.push(secure_store(&request)));
         if let Err(error) = spawned {
-            events.push(
-                json!({"type":"secureStore", "requestId":id, "supported":true,
-                "error":format!("secureStore could not start a thread: {error}")}),
-            );
+            events.push(Event::SecureStore(BytesAnswer {
+                data: None,
+                error: Some(format!("secureStore could not start a thread: {error}")),
+                request_id: id,
+                supported: true,
+            }));
         }
         return;
     }
-    events.push(secure_store(&request, events.byte_handles()));
+    events.push(secure_store(&request));
 }
 
-/// Answers a `secureStore` request: `data` for `seal` and `open` (a byte handle where the host
-/// takes them, `handles`, else base64), none for `delete`.
-fn secure_store(request: &SecureStore, handles: bool) -> Value {
-    let mut event = json!({"type":"secureStore", "requestId":request.request_id, "supported":true});
+/// Answers a `secureStore` request: `data` for `seal` and `open`, none for `delete`.
+fn secure_store(request: &SecureStore) -> Event {
+    let mut answer = BytesAnswer {
+        data: None,
+        error: None,
+        request_id: request.request_id.clone(),
+        supported: true,
+    };
     match run(request) {
-        Ok(Some(bytes)) => event["data"] = crate::byte_handles::event_value(&bytes, handles),
-        Ok(None) => {}
+        Ok(data) => answer.data = data.map(Into::into),
         Err(Failure::Unsupported(message)) => {
-            event["supported"] = json!(false);
-            event["error"] = json!(message);
+            answer.supported = false;
+            answer.error = Some(message);
         }
-        Err(Failure::Failed(message)) => event["error"] = json!(message),
+        Err(Failure::Failed(message)) => answer.error = Some(message),
     }
-    event
+    Event::SecureStore(answer)
 }
 
 fn run(request: &SecureStore) -> Result<Option<Vec<u8>>, Failure> {
@@ -210,8 +215,7 @@ fn platform(
     Err(Failure::Unsupported(UNSUPPORTED.into()))
 }
 
-/// CryptProtectData / CryptUnprotectData (crypt32), declared here so the `windows` crates need
-/// no extra feature.
+/// CryptProtectData / CryptUnprotectData (crypt32, loaded on first use: `system_dll`).
 #[cfg(target_os = "windows")]
 mod dpapi {
     use std::ffi::c_void;
@@ -225,28 +229,6 @@ mod dpapi {
 
     /// Never show a UI: the app is the only caller.
     const UI_FORBIDDEN: u32 = 0x1;
-
-    #[link(name = "crypt32")]
-    unsafe extern "system" {
-        fn CryptProtectData(
-            input: *const Blob,
-            description: *const u16,
-            entropy: *const Blob,
-            reserved: *const c_void,
-            prompt: *const c_void,
-            flags: u32,
-            output: *mut Blob,
-        ) -> i32;
-        fn CryptUnprotectData(
-            input: *const Blob,
-            description: *mut *mut u16,
-            entropy: *const Blob,
-            reserved: *const c_void,
-            prompt: *const c_void,
-            flags: u32,
-            output: *mut Blob,
-        ) -> i32;
-    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -267,33 +249,41 @@ mod dpapi {
             len: 0,
             data: null_mut(),
         };
+        let name = if protect { "seal" } else { "open" };
+        let failed =
+            |error: crate::system_dll::Missing| format!("Could not {name} the data: {error}");
+        let (input, entropy) = ((&raw const input).cast(), (&raw const entropy).cast());
+        let output_blob = (&raw mut output).cast();
         // SAFETY: the blobs point at live buffers for the call; DPAPI only reads them and
         // allocates `output` with LocalAlloc, freed below.
-        let ok = unsafe {
-            if protect {
-                CryptProtectData(
-                    &input,
+        let ok = if protect {
+            let protect = crate::system_dll::CryptProtectData().map_err(failed)?;
+            unsafe {
+                protect(
+                    input,
                     null(),
-                    &entropy,
+                    entropy,
                     null(),
                     null(),
                     UI_FORBIDDEN,
-                    &mut output,
+                    output_blob,
                 )
-            } else {
-                CryptUnprotectData(
-                    &input,
+            }
+        } else {
+            let open = crate::system_dll::CryptUnprotectData().map_err(failed)?;
+            unsafe {
+                open(
+                    input,
                     null_mut(),
-                    &entropy,
+                    entropy,
                     null(),
                     null(),
                     UI_FORBIDDEN,
-                    &mut output,
+                    output_blob,
                 )
             }
         };
         if ok == 0 {
-            let name = if protect { "seal" } else { "open" };
             return Err(format!(
                 "Could not {name} the data: {}",
                 std::io::Error::last_os_error()
@@ -317,6 +307,7 @@ mod tests {
     use crate::protocol::Command;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
+    use serde_json::json;
 
     fn request(action: &str, alias: &str, data: Option<&[u8]>) -> SecureStore {
         SecureStore {
@@ -363,10 +354,10 @@ mod tests {
         for alias in ["", "../x", "a/b", "a b", "ç", &"x".repeat(65)] {
             assert!(!valid_alias(alias), "{alias}");
         }
-        let event = secure_store(&request("seal", "../x", Some(b"s")), false);
+        let event = secure_store(&request("seal", "../x", Some(b"s")));
         assert_eq!(event["supported"], json!(true));
         assert!(event["error"].as_str().unwrap().contains("alias"));
-        let event = secure_store(&request("burn", "a", None), false);
+        let event = secure_store(&request("burn", "a", None));
         assert_eq!(event["error"], json!("unknown secureStore action burn"));
     }
 
@@ -408,7 +399,7 @@ mod tests {
             b"secret"
         );
         assert!(dpapi::call("other", &sealed, false).is_err());
-        let event = secure_store(&request("open", "termio.test", Some(&sealed)), false);
+        let event = secure_store(&request("open", "termio.test", Some(&sealed)));
         assert_eq!(event["data"], json!(STANDARD.encode(b"secret")));
     }
 
@@ -429,7 +420,10 @@ mod tests {
                 file: None,
             };
             crate::byte_handles::release(handle);
-            let event = secure_store(&request, true);
+            let event: serde_json::Value = serde_json::from_slice(
+                &secure_store(&request).json_bytes(crate::event::Envelope::default(), true),
+            )
+            .unwrap();
             let length = event["data"]["length"].as_u64().unwrap() as usize;
             let handle = u32::try_from(event["data"]["handle"].as_u64().unwrap()).unwrap();
             let bytes = take(handle, length).unwrap().to_vec();

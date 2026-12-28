@@ -1,0 +1,39 @@
+[package]
+name = "tarve-native-cdylib"
+version = "0.0.0"
+description = "tarve_native as the shared library the TS and Go hosts load (its C ABI, src/bridge)"
+edition.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[lib]
+# The library's file name stays tarve_native.dll / libtarve_native.so / libtarve_native.dylib /
+# tarve_native.wasm. Its code and tests are tarve_native's.
+name = "tarve_native"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+bench = false
+
+[lints]
+workspace = true
+
+# tarve_native's features under the same names, so that `--features` on the workspace sets both.
+[features]
+default = ["native/default"]
+vello-gpu = ["native/vello-gpu"]
+syntax = ["native/syntax"]
+markdown = ["native/markdown"]
+net = ["native/net"]
+media = ["native/media"]
+scene3d = ["native/scene3d"]
+mimalloc = ["native/mimalloc"]
+fxhash = ["native/fxhash"]
+qjs-prototype = ["native/qjs-prototype"]
+seam-bench = ["native/seam-bench"]
+rust-host = ["native/rust-host"]
+android-js = ["native/android-js"]
+
+[dependencies]
+native = { package = "tarve_native", path = "../..", default-features = false }

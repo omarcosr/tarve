@@ -618,7 +618,7 @@ pub(super) struct WindowOs {
     pub(super) state_watched: bool,
     /// The window's icon as decoded, sized again for each DPI the window goes to.
     #[cfg(target_os = "windows")]
-    icon: Option<image::RgbaImage>,
+    icon: Option<crate::image_data::IconPixels>,
 }
 
 impl WindowOs {
@@ -744,6 +744,15 @@ pub(super) fn set_all_workspaces(
         );
     }
     super::with_logical_size(hwnd as u64, |state| state.tool_window.set(on));
+    // winit added every window to the taskbar as it was made (`ITaskbarList::AddTab`) before its
+    // patch (vendor/winit/TARVE-PATCH.md): a tool window still is, before it becomes one.
+    if on
+        && !skip_taskbar
+        && !super::with_logical_size(hwnd as u64, |state| state.taskbar_tab.replace(true))
+    {
+        use winit::platform::windows::WindowExtWindows;
+        window.set_skip_taskbar(false);
+    }
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let next = if on {
@@ -854,7 +863,7 @@ impl WindowOs {
     pub(super) fn set_icon(
         &mut self,
         window: &Window,
-        icon: Option<image::RgbaImage>,
+        icon: Option<crate::image_data::IconPixels>,
     ) -> Result<(), String> {
         check_icon(window)?;
         #[cfg(target_os = "windows")]
@@ -863,7 +872,10 @@ impl WindowOs {
             self.icon = icon;
         }
         #[cfg(target_os = "linux")]
-        window.set_window_icon(icon.map(super::window_icon).transpose()?);
+        window.set_window_icon(
+            icon.map(|crate::image_data::IconPixels::Rgba(image)| super::window_icon(image))
+                .transpose()?,
+        );
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = icon;
         Ok(())
@@ -879,12 +891,14 @@ impl WindowOs {
     }
 }
 
-/// Windows: the title bar and taskbar icons made from `icon` at the window's DPI (`icon_sides`).
+/// Windows: the title bar and taskbar icons made from `icon` at the window's DPI (`icon_sides`):
+/// scaled from its pixels, or the executable's icon as Windows picks or scales it.
 #[cfg(target_os = "windows")]
-fn apply_icon(window: &Window, icon: Option<&image::RgbaImage>) -> Result<(), String> {
+fn apply_icon(window: &Window, icon: Option<&crate::image_data::IconPixels>) -> Result<(), String> {
+    use crate::image_data::{IconPixels, module_window_icon};
     use winit::platform::windows::WindowExtWindows;
     let (small, large) = match icon {
-        Some(image) => {
+        Some(IconPixels::Rgba(image)) => {
             let [small, large] = icon_sides(window);
             // From the large icon, not the source: a scaling pass costs what its source does.
             let large = super::scale_icon(image, large);
@@ -892,6 +906,13 @@ fn apply_icon(window: &Window, icon: Option<&image::RgbaImage>) -> Result<(), St
             (
                 Some(super::window_icon(small)?),
                 Some(super::window_icon(large)?),
+            )
+        }
+        Some(IconPixels::Resource) => {
+            let [small, large] = icon_sides(window);
+            (
+                Some(module_window_icon(small)?),
+                Some(module_window_icon(large)?),
             )
         }
         None => (None, None),

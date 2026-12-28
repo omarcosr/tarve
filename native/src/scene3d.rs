@@ -14,6 +14,7 @@ mod shader;
 mod tests;
 mod world;
 
+use crate::event::{Event, SceneEvent};
 use crate::renderer::Graphics;
 use crate::runtime::{
     GraphicsRecoveryCircuitAction, graphics_recoveries_after_stability,
@@ -21,14 +22,12 @@ use crate::runtime::{
 };
 use crate::tree::Tree;
 use input::Input;
-use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use vello::peniko::ImageData;
 pub(crate) use world::Gpu;
-use world::scene_event;
 
 /// How far (logical px) a press travels before it is a drag: an orbit turns, no click follows.
 const DRAG_THRESHOLD: f64 = 4.0;
@@ -67,7 +66,7 @@ impl Slot {
         id: &str,
         tree: &mut Tree,
         graphics: Option<&mut dyn Compositor>,
-        events: &mut Vec<Value>,
+        events: &mut Vec<Event>,
         message: String,
     ) {
         if let (Some(image), Some(graphics)) = (self.image.take(), graphics) {
@@ -78,7 +77,7 @@ impl Slot {
         }
         self.failed = Some(Input::of(tree, id));
         tree.set_scene_frame(id, None);
-        events.push(scene_event(id, "error", json!({"message": message})));
+        events.push(Event::Scene(SceneEvent::error(id, message)));
     }
 }
 
@@ -179,15 +178,20 @@ fn discard(world: world::World) {
     let _ = guard(move || drop(world));
 }
 
-fn pointer_event(kind: &str, hover: &Hover, entered: Option<bool>) -> Value {
-    let mut event = json!({"type": kind, "id": &*hover.node});
-    if let Some(entered) = entered {
-        event["entered"] = json!(entered);
-    }
-    if let Some(index) = hover.index {
-        event["index"] = json!(index);
-    }
-    event
+fn hover_event(hover: &Hover, entered: bool) -> Event {
+    Event::Hover(crate::event::Hover {
+        entered,
+        id: hover.node.to_string(),
+        index: hover.index,
+    })
+}
+
+fn click_event(hover: &Hover) -> Event {
+    Event::Click(crate::event::Click {
+        id: hover.node.to_string(),
+        index: hover.index,
+        pointer: None,
+    })
 }
 
 /// What scenes use of the window's renderer (`Graphics`): Vello's GPU, and the textures Vello
@@ -248,6 +252,8 @@ pub(crate) fn own_gpu() -> Result<Gpu, String> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
     descriptor.backend_options = wgpu::BackendOptions::from_env_or_default();
+    #[cfg(target_os = "windows")]
+    let _system_libraries = crate::system_dll::WgpuLibraries::hold(descriptor.backends);
     let instance = wgpu::Instance::new(descriptor);
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -295,7 +301,7 @@ impl Scenes {
         tree: &mut Tree,
         mut graphics: Option<&mut dyn Compositor>,
         scale: f64,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         self.scale = scale;
         let mut events = Vec::new();
         let ids: Vec<String> = tree.scene_ids().cloned().collect();
@@ -441,7 +447,7 @@ impl Scenes {
         id: &str,
         tree: &mut Tree,
         mut graphics: Option<&mut dyn Compositor>,
-        events: &mut Vec<Value>,
+        events: &mut Vec<Event>,
     ) {
         let Some(rect) = tree.entries.get(id).map(|entry| entry.rect) else {
             return;
@@ -595,16 +601,16 @@ impl Scenes {
         Some((scene, hit))
     }
 
-    fn set_hover(&mut self, next: Option<Hover>) -> Vec<Value> {
+    fn set_hover(&mut self, next: Option<Hover>) -> Vec<Event> {
         if self.hovered == next {
             return Vec::new();
         }
         let mut events = Vec::new();
         if let Some(previous) = self.hovered.take() {
-            events.push(pointer_event("hover", &previous, Some(false)));
+            events.push(hover_event(&previous, false));
         }
         if let Some(next) = &next {
-            events.push(pointer_event("hover", next, Some(true)));
+            events.push(hover_event(next, true));
         }
         self.hovered = next;
         events
@@ -612,7 +618,7 @@ impl Scenes {
 
     /// The pointer moved (the tree has its position): an orbit drag turns or pans the camera,
     /// otherwise the entity under the pointer is hovered. True when a frame must follow.
-    pub(crate) fn pointer_moved(&mut self, tree: &Tree) -> (Vec<Value>, bool) {
+    pub(crate) fn pointer_moved(&mut self, tree: &Tree) -> (Vec<Event>, bool) {
         if self.slots.is_empty() {
             return (Vec::new(), false);
         }
@@ -645,7 +651,7 @@ impl Scenes {
     }
 
     /// The pointer left the window: nothing is hovered.
-    pub(crate) fn pointer_left(&mut self) -> Vec<Value> {
+    pub(crate) fn pointer_left(&mut self) -> Vec<Event> {
         self.set_hover(None)
     }
 
@@ -682,7 +688,7 @@ impl Scenes {
     /// A button went up: an orbit drag ends (turning on if flung); a left press that did not
     /// drag the orbit clicks the entity it was on, or the scene when it was on none.
     /// True when a frame must follow.
-    pub(crate) fn released(&mut self, tree: &Tree, button: Button) -> (Vec<Value>, bool) {
+    pub(crate) fn released(&mut self, tree: &Tree, button: Button) -> (Vec<Event>, bool) {
         let Some(press) = self.press.take_if(|press| press.button == button) else {
             return (Vec::new(), false);
         };
@@ -699,9 +705,9 @@ impl Scenes {
         let release = self.pick(tree).filter(|(scene, _)| *scene == press.scene);
         let events = match (press.hit, release) {
             (Some(pressed), Some((_, Some(released)))) if pressed == released => {
-                vec![pointer_event("click", &pressed, None)]
+                vec![click_event(&pressed)]
             }
-            (None, Some((scene, None))) => vec![json!({"type": "click", "id": scene})],
+            (None, Some((scene, None))) => vec![Event::Click(crate::event::Click::of(scene))],
             _ => Vec::new(),
         };
         (events, false)

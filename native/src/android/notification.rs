@@ -7,7 +7,6 @@
 use super::{LOG_WARN, log, with_env};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString, JValue};
-use serde_json::json;
 
 /// `notificationClick` for a tap: `TarveNotifications.nativeClick` while the runtime listens,
 /// `TarveActivity.nativeNotificationClick` for one that started or reached the app before it did.
@@ -16,11 +15,9 @@ pub(super) extern "system" fn native_click(mut env: JNIEnv, _: JClass, id: JStri
         .then(|| env.get_string(&id).map(String::from).ok())
         .flatten()
         .filter(|id| !id.is_empty());
-    let mut event = json!({"type": "notificationClick"});
-    if let Some(id) = id {
-        event["id"] = json!(id);
-    }
-    crate::bridge::entry_points::emit(event);
+    crate::bridge::entry_points::emit(crate::event::Event::NotificationClick(
+        crate::event::NotificationClick { args: None, id },
+    ));
 }
 
 fn load_class<'local>(

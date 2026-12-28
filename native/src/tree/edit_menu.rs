@@ -117,7 +117,8 @@ pub(crate) fn without_access_key(label: &str) -> String {
 fn windows_labels() -> &'static [Option<String>; 7] {
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW,
+        LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyMenu, GetMenuStringW, LoadMenuW, MF_BYCOMMAND,
@@ -127,10 +128,13 @@ fn windows_labels() -> &'static [Option<String>; 7] {
         let mut labels: [Option<String>; 7] = Default::default();
         let mut read = |library: &str, menu: usize, commands: &[(EditAction, u32)]| unsafe {
             let name: Vec<u16> = library.encode_utf16().chain(Some(0)).collect();
+            // System32's: by name alone, a copy beside the executable would be read first.
             let module = LoadLibraryExW(
                 name.as_ptr(),
                 std::ptr::null_mut(),
-                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+                LOAD_LIBRARY_AS_DATAFILE
+                    | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+                    | LOAD_LIBRARY_SEARCH_SYSTEM32,
             );
             if module.is_null() {
                 return;
@@ -417,7 +421,7 @@ impl Tree {
     /// The `context` event of `id` at `at`. The built-in menu it asks for (`request`) opens now,
     /// or, when `id` has `onContextMenu`, once the app answers the event's `seq`.
     fn context_event(&mut self, id: &str, at: (f64, f64), request: Option<MenuRequest>) -> Event {
-        let mut event = json!({"type":"context", "id":id, "x":at.0, "y":at.1});
+        let mut seq = None;
         if let Some(request) = request {
             let asks = self.entries.get(id).is_some_and(|entry| {
                 entry.node.pointer_handlers & pointer_handlers::CONTEXT_MENU != 0
@@ -426,12 +430,17 @@ impl Tree {
                 let state = self.edit_state();
                 state.seq += 1;
                 state.pending = Some((state.seq, request));
-                event["seq"] = state.seq.into();
+                seq = Some(state.seq);
             } else {
                 self.open_edit_menu(request);
             }
         }
-        Event::Json(event)
+        Event::Context(crate::event::Context {
+            id: id.to_string(),
+            seq,
+            x: at.0,
+            y: at.1,
+        })
     }
 
     /// Where the Menu key, Shift+F10 or assistive technology's context-menu action on `id` sends
@@ -477,7 +486,7 @@ impl Tree {
             state.pending = None;
         }
         if let Some(id) = self.outside_dismissal_at_pointer() {
-            return vec![json_event!({"type":"outside", "id":id})];
+            return vec![Event::Outside(Target::new(id))];
         }
         self.hovered = self.hit_root(false);
         self.refresh_hover_chain();
@@ -540,7 +549,7 @@ impl Tree {
             }
         }
         if let Some(blurred) = self.focus_with_visibility(id, false) {
-            events.push(json_event!({"type":"blur", "id":blurred}));
+            events.push(Event::Blur(Target::new(blurred)));
         }
         if self.focused.as_deref() != Some(id) {
             return;
@@ -559,7 +568,7 @@ impl Tree {
     /// over (`selected_text`, `SelectAll`): the control lets go, as on a primary press there.
     fn secondary_press_text(&mut self, id: &str, events: &mut Vec<Event>) {
         if let Some(blurred) = self.release_focus() {
-            events.push(json_event!({"type":"blur", "id":blurred}));
+            events.push(Event::Blur(Target::new(blurred)));
         }
         if let Some(index) = self.static_text_index_from_pointer(id)
             && self
@@ -624,8 +633,8 @@ impl Tree {
     ) -> Option<((f64, f64), f64)> {
         let rect = self.visible_rect(id)?;
         let node = self.entries[id].node.clone();
-        let pad = node.insets("padding");
-        let border = node.insets("borderWidth");
+        let pad = node.insets(StyleKey::Padding);
+        let border = node.insets(StyleKey::BorderWidth);
         let origin = (
             rect.x0 + f64::from(pad[3] + border[3]),
             rect.y0 + f64::from(pad[0] + border[0]),
@@ -914,7 +923,12 @@ impl Tree {
         })?;
         self.dismiss_touch_select();
         self.ime_cancel();
-        Some(vec![json_event!({"type":"paste", "id":id, "text":text})])
+        Some(vec![Event::Paste(crate::event::Paste {
+            files: None,
+            id,
+            image: None,
+            text: Some(text.to_string()),
+        })])
     }
 
     /// The drawn menu's box and each item's row, in root coordinates, kept inside the root.
@@ -1060,33 +1074,35 @@ impl Tree {
     }
 
     /// The open menu for `inspect`: where it is, and each item's label, state and row.
-    pub fn edit_menu_snapshot(&mut self) -> Value {
-        let Some((rect, rows)) = self.edit_menu_frame() else {
-            return Value::Null;
-        };
-        let Some(menu) = self
+    pub fn edit_menu_snapshot(&mut self) -> Option<crate::event::EditMenuSnapshot> {
+        let (rect, rows) = self.edit_menu_frame()?;
+        let menu = self
             .edit_menu
             .as_ref()
-            .and_then(|state| state.menu.as_ref())
-        else {
-            return Value::Null;
-        };
-        let items: Vec<Value> = menu
+            .and_then(|state| state.menu.as_ref())?;
+        let items = menu
             .items
             .iter()
             .zip(&rows)
             .enumerate()
-            .map(|(index, (item, row))| {
-                json!({
-                    "action": item.action.name(), "label": item.action.shown_label(),
-                    "enabled": item.enabled, "highlighted": menu.highlighted == Some(index),
-                    "x": row.x0, "y": row.y0, "width": row.width(), "height": row.height()
-                })
+            .map(|(index, (item, row))| crate::event::EditMenuItem {
+                action: item.action.name(),
+                enabled: item.enabled,
+                height: row.height(),
+                highlighted: menu.highlighted == Some(index),
+                label: item.action.shown_label(),
+                width: row.width(),
+                x: row.x0,
+                y: row.y0,
             })
             .collect();
-        json!({
-            "target": menu.target, "x": rect.x0, "y": rect.y0,
-            "width": rect.width(), "height": rect.height(), "items": items
+        Some(crate::event::EditMenuSnapshot {
+            height: rect.height(),
+            items,
+            target: menu.target.clone(),
+            width: rect.width(),
+            x: rect.x0,
+            y: rect.y0,
         })
     }
 

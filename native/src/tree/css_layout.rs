@@ -7,19 +7,22 @@ pub(super) fn apply_automatic_minimums(node: &Node, style: &mut Style) {
     // Replaced elements (img, svg): CSS's automatic minimum size is their
     // specified size, so a sized image never shrinks below it.
     if matches!(node.kind.as_str(), "image" | "svg" | "video") {
-        if node.style["minWidth"].is_null() && node.style["width"].is_number() {
-            style.min_size.width = length(node.number("width", 0.0));
+        if node.style.at(StyleKey::MinWidth).is_null() && node.style.at(StyleKey::Width).is_number()
+        {
+            style.min_size.width = length(node.number(StyleKey::Width, 0.0));
         }
-        if node.style["minHeight"].is_null() && node.style["height"].is_number() {
-            style.min_size.height = length(node.number("height", 0.0));
+        if node.style.at(StyleKey::MinHeight).is_null()
+            && node.style.at(StyleKey::Height).is_number()
+        {
+            style.min_size.height = length(node.number(StyleKey::Height, 0.0));
         }
     }
     // An input's text scrolls inside it, so its value never sets its minimum width (a browser's
     // <input> does not grow with its value): the specified width, as CSS's specified size
     // suggestion, else 0 so a `flex` field shrinks with its row.
-    if node.kind == "input" && node.style["minWidth"].is_null() {
-        style.min_size.width = length(if node.style["width"].is_number() {
-            node.number("width", 0.0)
+    if node.kind == "input" && node.style.at(StyleKey::MinWidth).is_null() {
+        style.min_size.width = length(if node.style.at(StyleKey::Width).is_number() {
+            node.number(StyleKey::Width, 0.0)
         } else {
             0.0
         });
@@ -27,16 +30,16 @@ pub(super) fn apply_automatic_minimums(node: &Node, style: &mut Style) {
 }
 
 pub(super) fn apply_css_flex(node: &Node, style: &mut Style) {
-    let shorthand = match &node.style["flex"] {
-        serde_json::Value::Number(number) => number
-            .as_f64()
+    let flex = node.style.at(StyleKey::Flex);
+    let shorthand = if flex.is_number() {
+        flex.as_f64()
             .filter(|n| n.is_finite() && *n >= 0.0)
-            .map(|n| (n as f32, 1.0, length(0.0))),
-        serde_json::Value::String(text) => css_flex_shorthand(text),
-        _ => None,
+            .map(|n| (n as f32, 1.0, length(0.0)))
+    } else {
+        flex.text().and_then(|text| css_flex_shorthand(&text))
     };
-    let grow = node.style["grow"].as_f64();
-    let basis = css_basis(&node.style["basis"]);
+    let grow = node.style.at(StyleKey::Grow).as_f64();
+    let basis = css_basis(node.style.at(StyleKey::Basis));
     if shorthand.is_none() && grow.is_none() && basis.is_none() {
         return;
     }
@@ -45,7 +48,7 @@ pub(super) fn apply_css_flex(node: &Node, style: &mut Style) {
     if let Some(grow) = grow {
         flex_grow = grow as f32;
     }
-    if let Some(shrink) = node.style["shrink"].as_f64() {
+    if let Some(shrink) = node.style.at(StyleKey::Shrink).as_f64() {
         flex_shrink = shrink as f32;
     }
     if let Some(basis) = basis {
@@ -98,21 +101,26 @@ pub(super) fn css_dimension(token: &str) -> Option<Dimension> {
     token.parse::<Dimension>().ok()
 }
 
-pub(super) fn css_basis(value: &serde_json::Value) -> Option<Dimension> {
-    match value {
-        serde_json::Value::Number(number) => number.as_f64().map(|n| length(n as f32)),
-        serde_json::Value::String(text) => css_dimension(text.trim()),
-        _ => None,
+pub(super) fn css_basis(value: View<'_>) -> Option<Dimension> {
+    if let Some(n) = value.as_f64() {
+        return Some(length(n as f32));
+    }
+    match value.value() {
+        Some(&StyleValue::Length(px, tarve_style::Unit::Px)) => Some(length(px as f32)),
+        Some(&StyleValue::Length(pc, tarve_style::Unit::Percent)) => {
+            Some(percent(pc as f32 / 100.0))
+        }
+        _ => css_dimension(value.text()?.trim()),
     }
 }
 
-pub(crate) fn grid_line(
-    value: &serde_json::Value,
-) -> Option<taffy::Line<taffy::GridPlacement<String>>> {
-    let text = match value {
-        serde_json::Value::Number(number) => number.to_string(),
-        serde_json::Value::String(text) => text.trim().to_string(),
-        _ => return None,
+pub(crate) fn grid_line(value: View<'_>) -> Option<taffy::Line<taffy::GridPlacement<String>>> {
+    let text = if let Some(number) = value.as_f64() {
+        let mut text = String::new();
+        tarve_style::write_js_number(&mut text, number);
+        text
+    } else {
+        value.text()?.trim().to_string()
     };
     let mut parts = text.splitn(2, '/');
     let start = parts
@@ -131,15 +139,14 @@ pub(crate) fn grid_line(
 /// `repeat(auto-fill, minmax(176px, 1fr))` or `200px 1fr auto`. `"none"` is CSS's initial
 /// value: no explicit tracks, so items fill implicit ones (one auto column, a row each).
 pub(crate) fn grid_template(
-    value: &serde_json::Value,
+    value: View<'_>,
     default_count: usize,
 ) -> Vec<GridTemplateComponent<String>> {
-    if value.as_str().is_some_and(|text| text.trim() == "none") {
+    let text = value.text();
+    if text.as_deref().is_some_and(|text| text.trim() == "none") {
         return Vec::new();
     }
-    if let Some(text) = value.as_str()
-        && let Some(tracks) = css_track_list(text)
-    {
+    if let Some(tracks) = text.as_deref().and_then(css_track_list) {
         return tracks;
     }
     let count = value
@@ -204,27 +211,27 @@ pub(crate) fn css_track_list(text: &str) -> Option<Vec<GridTemplateComponent<Str
 /// Layout styles shared by the nodes they fit (`shared_layout_style`): by the address of the
 /// node's interned style, with that style held so the address stays its own.
 pub(crate) type LayoutStyles =
-    HashMap<(usize, u64), Vec<(Arc<Value>, NodeKind, ScrollOrientation, std::rc::Rc<Style>)>>;
+    HashMap<(usize, u64), Vec<(NodeStyle, NodeKind, ScrollOrientation, std::rc::Rc<Style>)>>;
 
 /// The layout style of a node that does not animate (see `build_layout`), shared with every
 /// node of the same style, kind and scroll orientation: a list's rows hold one between them.
 pub(super) fn shared_layout_style(styles: &mut LayoutStyles, entry: &Entry) -> std::rc::Rc<Style> {
     use std::hash::{Hash, Hasher};
     let node = &entry.node;
-    let value = node.style.shared();
+    let value = &node.style;
     #[cfg(feature = "fxhash")]
     let mut hasher = rustc_hash::FxHasher::default();
     #[cfg(not(feature = "fxhash"))]
     let mut hasher = std::hash::DefaultHasher::new();
     node.kind.hash(&mut hasher);
     node.scroll_orientation.hash(&mut hasher);
-    let key = (Arc::as_ptr(value) as usize, hasher.finish());
+    let key = (value.as_ptr() as usize, hasher.finish());
     if styles.len() > 4096 {
         styles.clear();
     }
     if let Some((_, _, _, style)) = styles.get(&key).and_then(|bucket| {
         bucket.iter().find(|(held, kind, orientation, _)| {
-            Arc::ptr_eq(held, value)
+            NodeStyle::ptr_eq(held, value)
                 && *kind == node.kind
                 && *orientation == node.scroll_orientation
         })
@@ -233,8 +240,8 @@ pub(super) fn shared_layout_style(styles: &mut LayoutStyles, entry: &Entry) -> s
     }
     let style = std::rc::Rc::new(layout_style(entry, false));
     // A style no other node holds is not held here either: holding it would make the next
-    // write to it (`NodeStyle::set_keys`, a size set every frame) copy it.
-    if Arc::strong_count(value) == 1 {
+    // write to it (`Style::set_typed`, a size set every frame) copy it.
+    if NodeStyle::strong_count(value) == 1 {
         return style;
     }
     styles.entry(key).or_default().push((
@@ -258,37 +265,38 @@ pub(super) fn layout_inset(entry: &Entry) -> Rect<LengthPercentageAuto> {
         };
     }
     Rect {
-        top: motion_limit(entry, "top"),
-        right: motion_limit(entry, "right"),
-        bottom: motion_limit(entry, "bottom"),
-        left: motion_limit(entry, "left"),
+        top: motion_limit(entry, StyleKey::Top),
+        right: motion_limit(entry, StyleKey::Right),
+        bottom: motion_limit(entry, StyleKey::Bottom),
+        left: motion_limit(entry, StyleKey::Left),
     }
 }
 
 /// CSS `order` of a flex or grid item: where it is laid out and painted among its siblings.
 pub(super) fn css_order(node: &Node) -> i32 {
     node.style
-        .get_key(crate::protocol::StyleKey::Order)
-        .and_then(Value::as_f64)
+        .get(StyleKey::Order)
+        .and_then(StyleValue::as_f64)
         .filter(|order| order.is_finite())
         .map_or(0, |order| order as i32)
 }
 
 pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
     let node = &entry.node;
-    let pad = node.insets("padding");
-    let margin = &node.style["margin"];
+    let pad = node.insets(StyleKey::Padding);
+    let margin = node.style.at(StyleKey::Margin);
     let border = if suppress_border {
         [0.0; 4]
     } else {
-        node.insets("borderWidth").map(|value| value.max(0.0))
+        node.insets(StyleKey::BorderWidth)
+            .map(|value| value.max(0.0))
     };
     let mut style = Style {
         // A `<scene>`'s entities are placed by their 3D transforms, not by layout.
         display: if node.kind.is_scene_entity() {
             Display::None
         } else {
-            match node.string("display", "flex") {
+            match node.string(StyleKey::Display, "flex") {
                 "grid" => Display::Grid,
                 "block" => Display::Block,
                 "none" => Display::None,
@@ -296,7 +304,7 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
             }
         },
         flex_direction: match node.string(
-            "direction",
+            StyleKey::Direction,
             if node.kind == "row" { "row" } else { "column" },
         ) {
             "row" => FlexDirection::Row,
@@ -311,21 +319,28 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
             taffy::style::Direction::Ltr
         },
         // CSS `box-sizing`: Tarve sizes border boxes unless a node asks for content boxes.
-        box_sizing: if node.string("boxSizing", "border-box") == "content-box" {
+        box_sizing: if node.string(StyleKey::BoxSizing, "border-box") == "content-box" {
             taffy::style::BoxSizing::ContentBox
         } else {
             taffy::style::BoxSizing::BorderBox
         },
-        aspect_ratio: node.style["aspectRatio"]
+        aspect_ratio: node
+            .style
+            .at(StyleKey::AspectRatio)
             .as_f64()
             .map(|value| value as f32)
             .filter(|value| value.is_finite() && *value > 0.0),
-        flex_wrap: match &node.style["wrap"] {
-            Value::Bool(true) => FlexWrap::Wrap,
-            Value::String(wrap) if wrap == "reverse" => FlexWrap::WrapReverse,
-            _ => FlexWrap::NoWrap,
+        flex_wrap: {
+            let wrap = node.style.at(StyleKey::Wrap);
+            if wrap.as_bool() == Some(true) {
+                FlexWrap::Wrap
+            } else if wrap.is_str("reverse") {
+                FlexWrap::WrapReverse
+            } else {
+                FlexWrap::NoWrap
+            }
         },
-        position: if node.string("position", "relative") == "absolute" {
+        position: if node.string(StyleKey::Position, "relative") == "absolute" {
             Position::Absolute
         } else {
             Position::Relative
@@ -333,16 +348,16 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
         inset: layout_inset(entry),
         order: css_order(node),
         size: Size {
-            width: motion_dimension(entry, "width"),
-            height: motion_dimension(entry, "height"),
+            width: motion_dimension(entry, StyleKey::Width),
+            height: motion_dimension(entry, StyleKey::Height),
         },
         min_size: Size {
-            width: limit(&node.style["minWidth"]),
-            height: limit(&node.style["minHeight"]),
+            width: limit(node.style.at(StyleKey::MinWidth)),
+            height: limit(node.style.at(StyleKey::MinHeight)),
         },
         max_size: Size {
-            width: limit(&node.style["maxWidth"]),
-            height: limit(&node.style["maxHeight"]),
+            width: limit(node.style.at(StyleKey::MaxWidth)),
+            height: limit(node.style.at(StyleKey::MaxHeight)),
         },
         // Percentages (CSS `padding: 5%`) are of the container's width, as in CSS.
         padding: Rect {
@@ -366,14 +381,14 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
         },
         // CSS `column-gap` is the horizontal gap and `row-gap` the vertical; both fall back to `gap`.
         gap: Size {
-            width: length(node.number("columnGap", node.number("gap", 0.0))),
-            height: length(node.number("rowGap", node.number("gap", 0.0))),
+            width: length(node.number(StyleKey::ColumnGap, node.number(StyleKey::Gap, 0.0))),
+            height: length(node.number(StyleKey::RowGap, node.number(StyleKey::Gap, 0.0))),
         },
-        flex_grow: node.number("flex", 0.0),
+        flex_grow: node.number(StyleKey::Flex, 0.0),
         // CSS: every flex item may shrink (`flex-shrink: 1`), never below its content.
-        flex_shrink: node.number("shrink", 1.0),
+        flex_shrink: node.number(StyleKey::Shrink, 1.0),
         // `flex-start` and `flex-end` flip with `wrap: "reverse"`; `start` and `end` do not.
-        align_items: Some(match node.string("align", "stretch") {
+        align_items: Some(match node.string(StyleKey::Align, "stretch") {
             "start" => AlignItems::START,
             "flex-start" => AlignItems::FLEX_START,
             "center" => AlignItems::CENTER,
@@ -382,7 +397,7 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
             "baseline" => AlignItems::BASELINE,
             _ => AlignItems::STRETCH,
         }),
-        justify_content: Some(match node.string("justify", "start") {
+        justify_content: Some(match node.string(StyleKey::Justify, "start") {
             "center" => JustifyContent::CENTER,
             "end" => JustifyContent::END,
             "flex-end" => JustifyContent::FLEX_END,
@@ -394,10 +409,10 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
             _ => JustifyContent::FLEX_START,
         }),
         // CSS `align-self`, `align-content`, `justify-items`, `justify-self`: unset means the container decides.
-        align_self: align_keyword(node.string("alignSelf", "")),
-        align_content: content_keyword(node.string("alignContent", "")),
-        justify_items: align_keyword(node.string("justifyItems", "")),
-        justify_self: align_keyword(node.string("justifySelf", "")),
+        align_self: align_keyword(node.string(StyleKey::AlignSelf, "")),
+        align_content: content_keyword(node.string(StyleKey::AlignContent, "")),
+        justify_items: align_keyword(node.string(StyleKey::JustifyItems, "")),
+        justify_self: align_keyword(node.string(StyleKey::JustifySelf, "")),
         ..Default::default()
     };
     apply_css_flex(node, &mut style);
@@ -420,16 +435,16 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
     }
     if style.display == Display::Grid {
         // CSS `justify-content: normal` stretches auto tracks; START would not.
-        if node.style["justify"].is_null() {
+        if node.style.at(StyleKey::Justify).is_null() {
             style.justify_content = None;
         }
-        style.grid_template_columns = grid_template(&node.style["columns"], 2);
-        style.grid_template_rows = grid_template(&node.style["rows"], 0);
+        style.grid_template_columns = grid_template(node.style.at(StyleKey::Columns), 2);
+        style.grid_template_rows = grid_template(node.style.at(StyleKey::Rows), 0);
         // CSS `grid-auto-rows` / `grid-auto-columns`: the size of implicit tracks.
-        style.grid_auto_rows = auto_tracks(&node.style["autoRows"]);
-        style.grid_auto_columns = auto_tracks(&node.style["autoColumns"]);
+        style.grid_auto_rows = auto_tracks(node.style.at(StyleKey::AutoRows));
+        style.grid_auto_columns = auto_tracks(node.style.at(StyleKey::AutoColumns));
         // CSS `grid-auto-flow`: `dense` alone is `row dense`.
-        style.grid_auto_flow = match node.string("autoFlow", "row") {
+        style.grid_auto_flow = match node.string(StyleKey::AutoFlow, "row") {
             "column" => taffy::style::GridAutoFlow::Column,
             "dense" | "row dense" => taffy::style::GridAutoFlow::RowDense,
             "column dense" => taffy::style::GridAutoFlow::ColumnDense,
@@ -437,10 +452,10 @@ pub(super) fn layout_style(entry: &Entry, suppress_border: bool) -> Style {
         };
     }
     // CSS `grid-column` / `grid-row`: "span 2", "2", "1 / 3", "2 / span 2".
-    if let Some(line) = grid_line(&node.style["gridColumn"]) {
+    if let Some(line) = grid_line(node.style.at(StyleKey::GridColumn)) {
         style.grid_column = line;
     }
-    if let Some(line) = grid_line(&node.style["gridRow"]) {
+    if let Some(line) = grid_line(node.style.at(StyleKey::GridRow)) {
         style.grid_row = line;
     }
     style

@@ -119,6 +119,7 @@ export async function buildTxiki(options: TxikiBuildOptions, packHost?: PackHost
         publisher: metadata.publisher,
         copyright: metadata.copyright,
         ico: images?.ico,
+        systemImports: true,
       });
     }
     // macOS: the app runs in a Worker (src/main-thread.ts), which loads a file, not the bytecode

@@ -1,5 +1,6 @@
 use super::*;
 use crate::protocol::Command;
+use serde_json::json;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ fn job(id: &str, action: &str, accelerator: Option<&str>) -> Job {
 }
 
 /// A sink and what reached it.
-fn sink() -> (Sink, mpsc::Receiver<Value>) {
+fn sink() -> (Sink, mpsc::Receiver<Event>) {
     let (send, received) = mpsc::channel();
     (
         Arc::new(move |event| {
@@ -28,7 +29,7 @@ fn sink() -> (Sink, mpsc::Receiver<Value>) {
 }
 
 #[track_caller]
-fn next(events: &mpsc::Receiver<Value>) -> Value {
+fn next(events: &mpsc::Receiver<Event>) -> Event {
     events
         .recv_timeout(Duration::from_secs(5))
         .expect("an event within 5 s")
@@ -888,7 +889,7 @@ mod x11_display {
 
     /// Waits until the hotkey thread has handled what the server sent it before.
     #[track_caller]
-    fn settle(service: &super::super::x11::Service, events: &mpsc::Receiver<Value>) {
+    fn settle(service: &super::super::x11::Service, events: &mpsc::Receiver<Event>) {
         service.send(job("settled", "unregister", Some("F1")));
         assert_eq!(next(events)["requestId"], "settled");
     }

@@ -1,6 +1,6 @@
 //! `<audio>` in a library built without the native "media" feature (rodio):
 //! a load reports an error event, as a browser does for an unsupported source.
-use serde_json::{Value, json};
+use crate::event::{Event, MediaError};
 use std::time::Instant;
 
 const UNAVAILABLE: &str = "audio playback needs the native \"media\" feature";
@@ -36,16 +36,18 @@ impl Media {
         _volume: Option<f64>,
         _muted: Option<bool>,
         _looped: Option<bool>,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         match src.filter(|src| action == "load" && !src.is_empty()) {
-            Some(src) => vec![
-                json!({"type":"media", "id":id, "event":"error", "code":"format", "message":failure(src, UNAVAILABLE)}),
-            ],
+            Some(src) => vec![Event::MediaError(MediaError {
+                code: "format",
+                id: id.to_string(),
+                message: failure(src, UNAVAILABLE),
+            })],
             None => Vec::new(),
         }
     }
 
-    pub fn set_rate(&mut self, _id: &str, _rate: f64) -> Vec<Value> {
+    pub fn set_rate(&mut self, _id: &str, _rate: f64) -> Vec<Event> {
         Vec::new()
     }
 
@@ -57,7 +59,7 @@ impl Media {
         Vec::new()
     }
 
-    pub fn tick(&mut self, _now: Instant) -> Vec<Value> {
+    pub fn tick(&mut self, _now: Instant) -> Vec<Event> {
         Vec::new()
     }
 }

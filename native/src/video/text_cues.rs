@@ -23,15 +23,18 @@ pub(crate) struct TextTrack {
 
 impl TextTrack {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub(crate) fn json(tracks: &[TextTrack]) -> serde_json::Value {
-        serde_json::Value::Array(
-            tracks
-                .iter()
-                .map(|track| {
-                    serde_json::json!({"id": track.index, "label": track.label, "language": track.language, "enabled": track.enabled})
-                })
-                .collect(),
-        )
+    pub(crate) fn json(tracks: &[TextTrack]) -> Vec<crate::event::MediaTrack> {
+        tracks
+            .iter()
+            .map(|track| crate::event::MediaTrack {
+                codec: None,
+                enabled: track.enabled,
+                id: track.index,
+                label: track.label.clone(),
+                language: track.language.clone(),
+                playable: None,
+            })
+            .collect()
     }
 }
 

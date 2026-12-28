@@ -31,7 +31,7 @@ impl App {
         self.sync_long_press(false);
         // Over a `<scene>`: its entities' hover, or the orbit drag's turn.
         let (scene_events, moved) = self.scenes.pointer_moved(&self.tree);
-        events.extend(scene_events.into_iter().map(Event::from));
+        events.extend(scene_events);
         if moved {
             self.scene_input_frame();
         }
@@ -52,7 +52,7 @@ impl App {
         let (scene_events, moved) = self
             .scenes
             .released(&self.tree, crate::scene3d::Button::Left);
-        events.extend(scene_events.into_iter().map(Event::from));
+        events.extend(scene_events);
         if moved {
             self.scene_input_frame();
         }

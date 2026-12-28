@@ -623,7 +623,9 @@ fn toggling_the_gutter_rebuilds_the_code_layout() {
             id: "code".into(),
             kind: "code".into(),
             text: "alpha\nbravo\ncharlie".into(),
-            style: serde_json::json!({ "fontFamily": "Consolas", "fontSize": 13 }).into(),
+            style: crate::protocol::style_from_json(
+                &serde_json::json!({ "fontFamily": "Consolas", "fontSize": 13 }),
+            ),
             ..serde_json::from_value(serde_json::json!({
                 "id":"code", "kind":"code", "text":"alpha\nbravo\ncharlie"
             }))
@@ -1064,12 +1066,12 @@ fn a_text_prepared_after_a_failed_batch_shapes_with_its_own_style() {
         }));
     }));
     assert!(failed.is_err());
-    // The style alone holds its allocation again, so restyling it keeps its address.
+    // Restyled once the failed batch is over, it measures as a fresh engine does.
     engine.forget_style_hashes();
-    node.style.set_keys([(
-        std::borrow::Cow::Borrowed("fontSize"),
-        serde_json::json!(30),
-    )]);
+    node.style.set_typed(
+        crate::protocol::StyleKey::FontSize,
+        crate::protocol::StyleValue::Number(30.0),
+    );
     engine.prepare(&node);
     let mut fresh = TextEngine::new();
     fresh.prepare(&node);

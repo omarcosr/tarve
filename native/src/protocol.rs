@@ -1,32 +1,57 @@
 pub(crate) use crate::byte_handles::Payload;
+pub use crate::image_data::{EncodedImage, IconImage, Src, SystemImage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{borrow::Cow, collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod decode;
 pub(crate) mod jump_list;
 pub(crate) mod notifications;
 pub(crate) mod requests;
 pub use requests::FileDialogOptions;
 mod errors;
+mod motion_from;
+#[cfg(test)]
+mod no_json_tests;
+#[cfg(feature = "scene3d-props")]
+pub mod scene3d;
+#[cfg(not(feature = "scene3d-props"))]
+mod scene3d_sent;
 pub(crate) mod schema;
 mod style_table;
 mod style_validation;
+pub(crate) mod style_view;
+mod syntax_theme;
 pub(crate) mod taskbar;
 pub mod text_client;
 pub mod text_hints;
+mod text_runs;
 #[cfg(test)]
 mod validate_tests;
 pub mod wire;
-pub use errors::{error, fatal_error, nonfatal_error};
+pub use errors::{error, fatal_error, nonfatal_error, refused};
+pub use motion_from::{MotionFrom, MotionTransform};
+#[cfg(not(feature = "scene3d-props"))]
+pub use scene3d_sent::Scene3dSent;
 pub(crate) use schema::StyleKey;
 use schema::{MOTION_PROPERTIES, NUMERIC_MOTION_PROPERTIES, STATE_STYLE_KEYS};
 #[cfg(test)]
 pub(crate) use style_table::clear_style_table;
-use style_table::{install_style_table, intern_style, root_then_clear};
+pub(crate) use style_table::{EMPTY_OBJECT, merge_set, style_from_json, value_from_json};
+use style_table::{install_style_table, root_then_clear};
 #[allow(unused_imports)]
 pub(crate) use style_validation::*;
+pub(crate) use style_view::{StyleRead, View};
+pub use syntax_theme::SyntaxTheme;
+pub use tarve_style::StyleValue;
 pub use text_hints::{SelectMode, SelectionDirection};
+#[cfg(test)]
+pub(crate) use text_runs::runs_from_json;
+pub use text_runs::{TextRun, TextRuns};
 
 pub const VERSION: u32 = 75;
 
@@ -45,40 +70,42 @@ fn range_max() -> f64 {
 fn range_step() -> f64 {
     1.0
 }
+/// Fields in the order of their JSON keys: `inspect` writes a node's control as declared, its keys
+/// sorted as a `json!` object had them.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Control {
-    pub role: String,
-    #[serde(default)]
-    pub label: String,
     #[serde(default)]
     pub checked: Option<bool>,
     #[serde(default)]
-    pub selected: Option<bool>,
+    pub description: String,
     #[serde(default)]
     pub expanded: Option<bool>,
     #[serde(default)]
     pub group: String,
     #[serde(default)]
-    pub orientation: String,
-    #[serde(default)]
-    pub value: f64,
-    #[serde(default)]
-    pub min: f64,
+    pub label: String,
     #[serde(default = "range_max")]
     pub max: f64,
-    #[serde(default = "range_step")]
-    pub step: f64,
     #[serde(default)]
-    pub required: bool,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub sort_direction: String,
+    pub min: f64,
     /// A tree, grid or list whose items can be selected together (`aria-multiselectable`):
     /// Shift with the moving keys, Ctrl/Cmd+Space and Select All reach the focused item.
     #[serde(default)]
     pub multiselectable: bool,
+    #[serde(default)]
+    pub orientation: String,
+    #[serde(default)]
+    pub required: bool,
+    pub role: String,
+    #[serde(default)]
+    pub selected: Option<bool>,
+    #[serde(default)]
+    pub sort_direction: String,
+    #[serde(default = "range_step")]
+    pub step: f64,
+    #[serde(default)]
+    pub value: f64,
 }
 
 /// An ARIA state that is a flag or one of a few names (`aria-checked="mixed"`,
@@ -149,7 +176,8 @@ pub struct Aria {
 }
 
 /// A virtual accessible node of a custom-drawn node: one part of what it draws, in its border box.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+/// Read by `decode` without serde's buffered `flatten`.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AccessibleNode {
     pub id: String,
@@ -222,7 +250,7 @@ fn default_virtual_list_alignment() -> String {
 pub enum ImageSource {
     Encoded {
         key: String,
-        data: Payload,
+        data: EncodedImage,
         #[serde(default)]
         media_type: String,
     },
@@ -260,7 +288,7 @@ pub struct CanvasPayload {
 #[serde(untagged)]
 pub enum CanvasImageSource {
     Path {
-        path: String,
+        path: Src,
     },
     Image {
         image: Box<ImageSource>,
@@ -273,169 +301,13 @@ pub enum CanvasImageSource {
     },
 }
 
-/// A node's style object, shared between nodes with equal styles.
+/// A node's style: typed values by `StyleKey` in one shared pointer (`tarve_style::Style`).
 ///
-/// Component trees repeat the same style on every row, button and label: a
-/// list of 2,000 buttons parses 2,000 identical maps of ~20 keys, several KB
-/// each. Deserializing interns the map, so equal styles keep one allocation,
-/// clones are a reference count and equal styles compare by pointer first.
-/// Writes go through `Arc::make_mut` and never touch the shared copy.
-///
-/// Native reads a style by key many times a frame (validation, stacking, layout, paint), and
-/// most keys it asks for are absent. Each style carries a Bloom filter of its keys, so asking
-/// for an absent key is a hash and a bit test instead of a search of the map.
-#[derive(Clone, Debug)]
-pub struct NodeStyle(Arc<Value>, u128);
-
-/// Two bits of a 128-bit Bloom filter for `key`, from its length and first and last eight
-/// bytes: constant time for any key, and style keys differ there.
-#[inline]
-pub(crate) fn style_key_bits(key: &str) -> u128 {
-    let bytes = key.as_bytes();
-    let n = bytes.len();
-    let (head, tail) = if n >= 8 {
-        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
-        (word(0), word(n - 8))
-    } else {
-        let mut buffer = [0u8; 8];
-        buffer[..n].copy_from_slice(bytes);
-        let word = u64::from_le_bytes(buffer);
-        (word, word)
-    };
-    let hash = (head ^ tail.rotate_left(29) ^ n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (1u128 << (hash >> 57)) | (1u128 << ((hash >> 50) & 127))
-}
-
-fn style_bits(value: &Value) -> u128 {
-    value.as_object().map_or(0, |map| {
-        map.keys().fold(0, |bits, key| bits | style_key_bits(key))
-    })
-}
-
-impl NodeStyle {
-    pub fn new(value: Value) -> Self {
-        let (value, bits) = intern_style(value);
-        Self(value, bits)
-    }
-
-    /// Sets top-level keys where the style is (copying it first only when another node shares
-    /// it), keeping the key filter exact. For bound signals, which set a colour every frame.
-    /// The interned style itself: equal styles are the same allocation.
-    pub(crate) fn shared(&self) -> &Arc<Value> {
-        &self.0
-    }
-
-    pub fn set_keys(&mut self, values: impl IntoIterator<Item = StyleSetEntry>) {
-        let style = Arc::make_mut(&mut self.0);
-        if !style.is_object() {
-            *style = Value::Object(serde_json::Map::new());
-        }
-        let Value::Object(map) = style else {
-            return;
-        };
-        for (key, value) in values {
-            // A key the style holds (a moving box's `left`, every frame) keeps its String.
-            if let Some(slot) = map.get_mut(key.as_ref()) {
-                *slot = value;
-                continue;
-            }
-            self.1 |= style_key_bits(&key);
-            map.insert(key.into_owned(), value);
-        }
-    }
-
-    /// Whether the style may hold a key of these filter bits (`style_key_bits`): false is certain.
-    #[inline]
-    pub fn may_hold(&self, bits: u128) -> bool {
-        self.1 & bits == bits
-    }
-
-    /// `Value::get` for a key: `None` without searching the map when the filter rules it out.
-    #[inline]
-    pub fn get(&self, key: &str) -> Option<&Value> {
-        let bits = style_key_bits(key);
-        if self.1 & bits != bits {
-            return None;
-        }
-        self.0.get(key)
-    }
-
-    /// `get` by interned key: the filter bits are precomputed (`schema::STYLE_KEY_BITS`).
-    #[inline]
-    pub fn get_key(&self, key: StyleKey) -> Option<&Value> {
-        let bits = key.bits();
-        if self.1 & bits != bits {
-            return None;
-        }
-        self.0.get(key.name())
-    }
-}
-
-impl std::ops::Index<&str> for NodeStyle {
-    type Output = Value;
-    fn index(&self, key: &str) -> &Value {
-        static NULL: Value = Value::Null;
-        self.get(key).unwrap_or(&NULL)
-    }
-}
-
-impl std::ops::IndexMut<&str> for NodeStyle {
-    fn index_mut(&mut self, key: &str) -> &mut Value {
-        &mut std::ops::DerefMut::deref_mut(self)[key]
-    }
-}
-
-impl Default for NodeStyle {
-    fn default() -> Self {
-        static NULL: std::sync::OnceLock<Arc<Value>> = std::sync::OnceLock::new();
-        Self(NULL.get_or_init(|| Arc::new(Value::Null)).clone(), 0)
-    }
-}
-
-impl From<Value> for NodeStyle {
-    fn from(value: Value) -> Self {
-        Self::new(value)
-    }
-}
-
-impl std::ops::Deref for NodeStyle {
-    type Target = Value;
-    fn deref(&self) -> &Value {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for NodeStyle {
-    fn deref_mut(&mut self) -> &mut Value {
-        // The caller may add keys: the filter can no longer rule any out.
-        self.1 = u128::MAX;
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-impl PartialEq for NodeStyle {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
-    }
-}
-
-impl PartialEq<Value> for NodeStyle {
-    fn eq(&self, other: &Value) -> bool {
-        *self.0 == *other
-    }
-}
-
-impl Serialize for NodeStyle {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for NodeStyle {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        style_table::node_style(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
+/// Component trees repeat the same style on every row, button and label: the readers intern it
+/// (`intern`), so equal styles keep one allocation, clones are a reference count and equal styles
+/// compare by pointer first. Writes copy a shared style first and never touch the shared copy. A
+/// lookup is a bit test, a popcount and an index; an absent key, the common case, the bit test.
+pub type NodeStyle = tarve_style::Style;
 
 /// Closed sets of names a node field takes: one byte each instead of a `String`. A name
 /// outside the set reads as `Unknown`, and the node keeps it (`NodeExtra::unknown`) for
@@ -604,7 +476,7 @@ pub struct NodeExtra {
     pub language: String,
     pub path: String,
     pub show_line_numbers: bool,
-    pub syntax_theme: Value,
+    pub syntax_theme: SyntaxTheme,
     pub word_diff: bool,
     pub collapsed_paths: Vec<String>,
     pub max_lines: Option<usize>,
@@ -612,9 +484,9 @@ pub struct NodeExtra {
     pub new_text: Option<String>,
     pub highlight: Option<Box<TextHighlight>>,
     /// Inline styled ranges of a text node (`<strong>`, `<a>`, … inside a
-    /// paragraph): `[{ start, end, style, id? }]`, byte offsets into `text`.
-    pub runs: Value,
-    pub src: String,
+    /// paragraph), byte offsets into `text`; `None` where the node gave none.
+    pub runs: Option<TextRuns>,
+    pub src: Src,
     pub image: Option<Box<ImageSource>>,
     pub fit: String,
     /// An animated image holds the frame it shows instead of playing.
@@ -632,6 +504,12 @@ pub struct NodeExtra {
     /// to (HTML `maxlength`): typing past it is dropped and a paste is cut to fit. A longer
     /// `value` set by the app is kept and can only shrink.
     pub max_length: Option<usize>,
+    /// The user's edits of the field the app had seen (`TextValue::edits`) when it sent
+    /// `value`: a value sent before a later edit leaves what was typed since, which that edit's
+    /// `change` brings to the app. None (a host older than it; a value the app sets of its own
+    /// accord): `value` is shown. JSON and wire hosts name it `seenEdits`, by name on the wire
+    /// (`wire::SEEN_EDITS`); a full update's go beside its tree (`Node::set_seen_edits`).
+    pub seen_edits: Option<u32>,
     /// An `input`/`textarea`'s keyboard hints, `reportSelection` and `reportPaste`.
     pub text_hints: text_hints::TextHints,
     pub scroll_speed: f64,
@@ -640,7 +518,7 @@ pub struct NodeExtra {
     pub labelled_by: Vec<String>,
     pub roving_group: String,
     pub window_action: String,
-    pub motion_from: Value,
+    pub motion_from: Option<Box<MotionFrom>>,
     /// Asks for one `motionSettled` once none of `properties` runs a transition.
     pub motion_wait: Option<Box<MotionWait>>,
     /// Takes text, URLs, files and images dragged in from other apps (`dataDrag*` events).
@@ -652,7 +530,7 @@ pub struct NodeExtra {
     /// `layout` prop.
     pub layout: bool,
     /// A `<scene>`'s settings and its entities' (camera, light, mesh, …) properties.
-    pub scene3d: Value,
+    pub scene3d: Scene3dProps,
     /// Emit `typeAhead` with the text typed while a control in its subtree (or itself) has
     /// focus: the collection holding the control finds the item it names.
     pub report_type_ahead: bool,
@@ -661,6 +539,30 @@ pub struct NodeExtra {
     pub text_client: Option<Box<text_client::TextClient>>,
     /// The `kind`, `inputType` and `scrollOrientation` names sent that are `Unknown`.
     pub unknown: [Option<Box<str>>; 3],
+}
+
+/// A node's `scene3d`, read once as it arrives (`scene3d::Scene3d`). Without the `scene3d-props`
+/// feature only its fingerprint is kept: a scene then only reports that it cannot show, again
+/// when it changes.
+#[cfg(feature = "scene3d-props")]
+pub type Scene3dProps = Option<Box<scene3d::Scene3d>>;
+#[cfg(not(feature = "scene3d-props"))]
+pub type Scene3dProps = Scene3dSent;
+
+/// `scene3d` as the JSON node reader takes it: into its types (`scene3d::props`) where the library
+/// has them, else as sent, its fingerprint taken afterwards (`SentJson::read_into`).
+#[cfg(feature = "scene3d-props")]
+type Scene3dJson = Scene3dProps;
+#[cfg(not(feature = "scene3d-props"))]
+type Scene3dJson = Value;
+
+#[cfg(feature = "scene3d-props")]
+const NO_SCENE3D: Scene3dProps = None;
+#[cfg(not(feature = "scene3d-props"))]
+const NO_SCENE3D: Scene3dProps = Scene3dSent::NONE;
+
+fn no_scene3d(props: &&Scene3dProps) -> bool {
+    props.is_none()
 }
 
 /// `key` tells one wait from the next on the same node.
@@ -675,15 +577,15 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     language: String::new(),
     path: String::new(),
     show_line_numbers: false,
-    syntax_theme: Value::Null,
+    syntax_theme: SyntaxTheme::NONE,
     word_diff: true,
     collapsed_paths: Vec::new(),
     max_lines: None,
     old_text: None,
     new_text: None,
     highlight: None,
-    runs: Value::Null,
-    src: String::new(),
+    runs: None,
+    src: Src::EMPTY,
     image: None,
     fit: String::new(),
     paused: false,
@@ -694,6 +596,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     value: None,
     placeholder: String::new(),
     max_length: None,
+    seen_edits: None,
     text_hints: text_hints::TextHints::NONE,
     scroll_speed: 1.0,
     virtual_list: None,
@@ -701,12 +604,12 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     labelled_by: Vec::new(),
     roving_group: String::new(),
     window_action: String::new(),
-    motion_from: Value::Null,
+    motion_from: None,
     motion_wait: None,
     data_drop_target: false,
     drop_effect: None,
     layout: false,
-    scene3d: Value::Null,
+    scene3d: NO_SCENE3D,
     report_type_ahead: false,
     aria: None,
     text_client: None,
@@ -1034,6 +937,16 @@ impl Node {
         self.kind = self.set_name(0, NodeKind::parse(name), NodeKind::Unknown, name);
     }
 
+    #[cfg(feature = "scene3d-props")]
+    pub(crate) fn set_scene3d(&mut self, props: scene3d::Scene3d) {
+        self.extra_mut().scene3d = props.boxed();
+    }
+
+    #[cfg(not(feature = "scene3d-props"))]
+    pub(crate) fn set_scene3d(&mut self, props: Scene3dSent) {
+        self.extra_mut().scene3d = props;
+    }
+
     pub fn set_input_type(&mut self, name: String) {
         self.input_type = self.set_name(1, InputType::parse(&name), InputType::Unknown, &name);
     }
@@ -1075,7 +988,7 @@ impl Node {
 struct NodeJson {
     pub id: String,
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "style_table::node_style")]
     pub style: NodeStyle,
     #[serde(default)]
     pub children: Vec<Node>,
@@ -1102,9 +1015,9 @@ struct NodeJson {
     pub new_text: Option<String>,
     pub highlight: Option<Box<TextHighlight>>,
     #[serde(default)]
-    pub runs: Value,
+    pub runs: Option<TextRuns>,
     #[serde(default)]
-    pub src: String,
+    pub src: Src,
     pub image: Option<Box<ImageSource>>,
     #[serde(default)]
     pub fit: String,
@@ -1133,6 +1046,8 @@ struct NodeJson {
     pub read_only: bool,
     #[serde(default)]
     pub max_length: Option<usize>,
+    #[serde(default)]
+    pub seen_edits: Option<u32>,
     #[serde(default)]
     pub input_mode: Option<text_hints::InputMode>,
     #[serde(default)]
@@ -1200,7 +1115,8 @@ struct NodeJson {
     #[serde(default)]
     pub layout: bool,
     #[serde(default)]
-    pub scene3d: Value,
+    #[cfg_attr(feature = "scene3d-props", serde(deserialize_with = "scene3d::props"))]
+    pub scene3d: Scene3dJson,
     #[serde(default)]
     pub keep_focus: bool,
     #[serde(default)]
@@ -1234,18 +1150,61 @@ fn default_scroll_orientation() -> String {
     "vertical".into()
 }
 
+/// What a JSON node sent for the fields the node keeps typed, as the reader took it (`Value`).
+struct SentJson {
+    syntax_theme: Value,
+    motion_from: Value,
+    #[cfg(not(feature = "scene3d-props"))]
+    scene3d: Value,
+}
+
+impl SentJson {
+    fn any(&self) -> bool {
+        #[cfg(not(feature = "scene3d-props"))]
+        if !self.scene3d.is_null() {
+            return true;
+        }
+        !self.syntax_theme.is_null() || !self.motion_from.is_null()
+    }
+
+    /// Reads each value sent into its type in `extra`, as its own reader reads it from the wire.
+    /// Out of line and only for a node that sent one: the reader and the conversion of every other
+    /// node stay as they were. Reading a `Value` cannot fail: these readers take any value.
+    #[cold]
+    #[inline(never)]
+    fn read_into(self, extra: &mut NodeExtra) {
+        if !self.syntax_theme.is_null() {
+            extra.syntax_theme =
+                SyntaxTheme::deserialize(self.syntax_theme).unwrap_or(SyntaxTheme::NONE);
+        }
+        if !self.motion_from.is_null() {
+            extra.motion_from = MotionFrom::deserialize(self.motion_from).ok().map(Box::new);
+        }
+        #[cfg(not(feature = "scene3d-props"))]
+        if !self.scene3d.is_null() {
+            extra.scene3d = Scene3dSent::deserialize(self.scene3d).unwrap_or(Scene3dSent::NONE);
+        }
+    }
+}
+
 impl From<NodeJson> for Node {
     fn from(json: NodeJson) -> Self {
         let kind = NodeKind::parse(&json.kind);
         let input_type = InputType::parse(&json.input_type);
         let scroll_orientation = ScrollOrientation::parse(&json.scroll_orientation);
         let unknown = |known: bool, name: String| (!known).then(|| name.into_boxed_str());
-        let extra = NodeExtra {
+        let sent = SentJson {
+            syntax_theme: json.syntax_theme,
+            motion_from: json.motion_from,
+            #[cfg(not(feature = "scene3d-props"))]
+            scene3d: json.scene3d,
+        };
+        let mut extra = NodeExtra {
             source: json.source,
             language: json.language,
             path: json.path,
             show_line_numbers: json.show_line_numbers,
-            syntax_theme: json.syntax_theme,
+            syntax_theme: SyntaxTheme::NONE,
             word_diff: json.word_diff,
             collapsed_paths: json.collapsed_paths,
             max_lines: json.max_lines,
@@ -1264,6 +1223,7 @@ impl From<NodeJson> for Node {
             value: json.value,
             placeholder: json.placeholder,
             max_length: json.max_length,
+            seen_edits: json.seen_edits,
             text_hints: text_hints::TextHints {
                 input_mode: json.input_mode,
                 enter_key_hint: json.enter_key_hint,
@@ -1279,12 +1239,15 @@ impl From<NodeJson> for Node {
             labelled_by: json.labelled_by,
             roving_group: json.roving_group,
             window_action: json.window_action,
-            motion_from: json.motion_from,
+            motion_from: None,
             motion_wait: json.motion_wait,
             data_drop_target: json.data_drop_target,
             drop_effect: json.drop_effect,
             layout: json.layout,
+            #[cfg(feature = "scene3d-props")]
             scene3d: json.scene3d,
+            #[cfg(not(feature = "scene3d-props"))]
+            scene3d: Scene3dSent::NONE,
             report_type_ahead: json.report_type_ahead,
             aria: json.aria,
             text_client: json.text_client,
@@ -1297,6 +1260,9 @@ impl From<NodeJson> for Node {
                 ),
             ],
         };
+        if sent.any() {
+            sent.read_into(&mut extra);
+        }
         Self {
             id: json.id,
             key: NodeKey::default(),
@@ -1343,6 +1309,7 @@ impl From<NodeJson> for Node {
 struct NodeJsonRef<'a> {
     id: &'a str,
     kind: &'a str,
+    #[serde(serialize_with = "style_table::serialize_style")]
     style: &'a NodeStyle,
     children: &'a [Node],
     text: &'a str,
@@ -1350,14 +1317,14 @@ struct NodeJsonRef<'a> {
     language: &'a str,
     path: &'a str,
     show_line_numbers: bool,
-    syntax_theme: &'a Value,
+    syntax_theme: &'a SyntaxTheme,
     word_diff: bool,
     collapsed_paths: &'a [String],
     max_lines: Option<usize>,
     old_text: &'a Option<String>,
     new_text: &'a Option<String>,
     highlight: &'a Option<Box<TextHighlight>>,
-    runs: &'a Value,
+    runs: &'a Option<TextRuns>,
     src: &'a str,
     image: &'a Option<Box<ImageSource>>,
     fit: &'a str,
@@ -1412,7 +1379,7 @@ struct NodeJsonRef<'a> {
     report_pointer: bool,
     pointer_handlers: u8,
     window_action: &'a str,
-    motion_from: &'a Value,
+    motion_from: &'a Option<Box<MotionFrom>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     motion_wait: &'a Option<Box<MotionWait>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1421,8 +1388,8 @@ struct NodeJsonRef<'a> {
     drop_effect: Option<DropEffect>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     layout: bool,
-    #[serde(skip_serializing_if = "Value::is_null")]
-    scene3d: &'a Value,
+    #[serde(skip_serializing_if = "no_scene3d")]
+    scene3d: &'a Scene3dProps,
     keep_focus: bool,
     focus_target: bool,
     report_keys: bool,
@@ -1522,28 +1489,34 @@ impl<'a> From<&'a Node> for NodeJsonRef<'a> {
 }
 
 impl Node {
-    pub fn number(&self, key: &str, fallback: f32) -> f32 {
-        self.style[key]
-            .as_f64()
+    pub fn number(&self, key: StyleKey, fallback: f32) -> f32 {
+        self.style
+            .get(key)
+            .and_then(StyleValue::as_f64)
             .map(|n| n as f32)
             .filter(|n| n.is_finite())
             .unwrap_or(fallback)
     }
-    pub fn string<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
-        self.style[key].as_str().unwrap_or(fallback)
+    /// A keyword or free string key's text (`display`, `fontFamily`); `fallback` for anything
+    /// else. Not for a colour or length key, whose strings the readers type.
+    pub fn string<'a>(&'a self, key: StyleKey, fallback: &'a str) -> &'a str {
+        debug_assert!(keyword_key(key), "{} holds typed strings", key.name());
+        self.style.at(key).as_str().unwrap_or(fallback)
     }
     /// CSS `direction: rtl` (`textDirection`). The front ends write an inherited value into
     /// every descendant, so the node's own style says.
     #[inline]
     pub fn rtl(&self) -> bool {
-        self.style
-            .get_key(StyleKey::TextDirection)
-            .is_some_and(|value| value == "rtl")
+        self.style.at(StyleKey::TextDirection).is_str("rtl")
     }
     /// A string style key that is absent by default. `None` means "do not paint
     /// this layer at all", which is how a row opts out of a background wash.
-    pub fn optional_string<'a>(&'a self, key: &str) -> Option<&'a str> {
-        self.style[key].as_str().filter(|value| !value.is_empty())
+    pub fn optional_string(&self, key: StyleKey) -> Option<&str> {
+        debug_assert!(keyword_key(key), "{} holds typed strings", key.name());
+        self.style
+            .at(key)
+            .as_str()
+            .filter(|value| !value.is_empty())
     }
     pub fn is_text(&self) -> bool {
         use NodeKind::*;
@@ -1570,6 +1543,27 @@ impl Node {
             && !self.inert
             && (self.focus_target || (self.focusable && self.interactive()))
     }
+    /// Gives the fields of this subtree that `by_id` names its `seen_edits`: a full update sends
+    /// them beside its tree (`seenEditsById`), so that no copy of the tree is made to carry them.
+    /// The walk ends at the last field named.
+    pub(crate) fn set_seen_edits(&mut self, by_id: &HashMap<String, u32>) {
+        fn set(node: &mut Node, by_id: &HashMap<String, u32>, left: &mut usize) {
+            if matches!(node.kind, NodeKind::Input | NodeKind::Textarea)
+                && let Some(&edits) = by_id.get(&node.id)
+            {
+                node.extra_mut().seen_edits = Some(edits);
+                *left -= 1;
+            }
+            for child in &mut node.children {
+                if *left == 0 {
+                    return;
+                }
+                set(child, by_id, left);
+            }
+        }
+        let mut left = by_id.len();
+        set(self, by_id, &mut left);
+    }
     pub fn text_value(&self) -> &str {
         if matches!(self.kind, NodeKind::Input | NodeKind::Textarea) {
             let extra = self.extra();
@@ -1594,17 +1588,39 @@ impl Node {
             self.text_value().to_string()
         }
     }
-    pub fn insets(&self, key: &str) -> [f32; 4] {
-        insets(&self.style[key])
+    pub fn insets(&self, key: StyleKey) -> [f32; 4] {
+        insets(self.style.at(key))
+    }
+}
+
+/// Tests: sets the key named `key` to what its JSON `value` reads as.
+#[cfg(test)]
+pub(crate) fn set_style_json(style: &mut NodeStyle, key: &str, value: Value) {
+    let key = StyleKey::from_name(key).expect("a style key");
+    style.set_typed(key, value_from_json(key, &value));
+}
+
+/// Whether every string `key` holds reads as `View::as_str` (a keyword, a free string, `auto`),
+/// none typed as a colour, a length or math.
+pub(crate) fn keyword_key(key: StyleKey) -> bool {
+    use schema::StyleValueKind::*;
+    match key.kind() {
+        Enum | String | Bool | Number | Object | Array | State | Style => true,
+        Mixed => !matches!(key, StyleKey::LineHeight),
+        _ => false,
     }
 }
 
 /// An `Insets` value (top, right, bottom, left): a number for every side, or `{ top, right, bottom, left }`.
-pub(crate) fn insets(value: &Value) -> [f32; 4] {
+pub(crate) fn insets(value: View<'_>) -> [f32; 4] {
     if let Some(n) = value.as_f64() {
         return [n as f32; 4];
     }
-    ["top", "right", "bottom", "left"].map(|side| value[side].as_f64().unwrap_or(0.0) as f32)
+    if let Some(StyleValue::Sides(sides)) = value.value() {
+        return [&sides.top, &sides.right, &sides.bottom, &sides.left]
+            .map(|side| side.as_ref().and_then(StyleValue::as_f64).unwrap_or(0.0) as f32);
+    }
+    ["top", "right", "bottom", "left"].map(|side| value.get(side).as_f64().unwrap_or(0.0) as f32)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1846,6 +1862,8 @@ pub enum WindowLevel {
     AlwaysOnBottom,
 }
 #[derive(Clone, Debug, Deserialize)]
+// `styles` installs the style table as the document is read: no marker for `non_exhaustive`.
+#[allow(clippy::manual_non_exhaustive)]
 pub struct Document {
     pub version: u32,
     /// Styles nodes share, written once: a node's `style` may be an index into it. JSON
@@ -1893,9 +1911,10 @@ pub struct Document {
     #[serde(default, rename = "userAgent")]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub user_agent: Option<String>,
-    /// Window and taskbar icon: PNG, ICO, JPEG or WebP bytes (base64 or a byte handle).
+    /// Window and taskbar icon: PNG, ICO, JPEG or WebP bytes (base64 or a byte handle), pixels,
+    /// or the executable's own icon.
     #[serde(default, rename = "windowIcon")]
-    pub window_icon: Option<Payload>,
+    pub window_icon: Option<IconImage>,
     /// The host takes the bytes of events (a pasted image, secureStore data) by handle
     /// (`tarve_bytes_take`) instead of as base64.
     #[serde(default, rename = "byteHandles")]
@@ -1917,8 +1936,81 @@ pub struct Document {
     pub root: Node,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+impl Document {
+    /// A document of this protocol `VERSION` showing `root` in a window made as `window` says,
+    /// every other option at the default its JSON gets when absent.
+    #[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+    pub fn new(window: WindowOptions, root: Node) -> Self {
+        Self {
+            version: VERSION,
+            styles: (),
+            renderer: RendererPreference::default(),
+            fonts: Vec::new(),
+            msaa: None,
+            text_rendering: None,
+            memory_trim_delay: None,
+            low_power: false,
+            keep_running: false,
+            app_identity: None,
+            launch: Vec::new(),
+            user_agent: None,
+            window_icon: None,
+            byte_handles: false,
+            keyboard_events: false,
+            pointer_events: false,
+            binary_events: false,
+            window,
+            root,
+        }
+    }
+}
+
+/// The window the TypeScript and Go hosts open for a `Window` that names nothing else: "Tarve",
+/// 1120×820 logical px (780×580 at least), centred, decorated, resizable and shown; white, where
+/// they take the theme's background.
+impl Default for WindowOptions {
+    fn default() -> Self {
+        Self {
+            title: "Tarve".into(),
+            width: 1120.0,
+            height: 820.0,
+            min_width: 780.0,
+            min_height: 580.0,
+            background: "#ffffff".into(),
+            decorations: true,
+            resizable: true,
+            position: Some(WindowPosition::Preset(WindowPositionPreset::Center)),
+            debug: false,
+            visible: true,
+            level: WindowLevel::default(),
+            skip_taskbar: false,
+            activation: WindowActivation::default(),
+            desktop_widget: None,
+            backdrop: WindowBackdrop::default(),
+            backdrop_tint: None,
+            backdrop_keep_inactive: false,
+            maximized: false,
+            report_window_state: false,
+            chrome: WindowChrome::default(),
+            opacity: None,
+            color_scheme: ColorScheme::default(),
+            max_width: None,
+            max_height: None,
+            aspect_ratio: None,
+            click_through: false,
+            content_protection: false,
+            all_workspaces: false,
+            zoom: None,
+            zoom_shortcuts: false,
+            owner: None,
+            modal: false,
+            popup: None,
+        }
+    }
+}
+
+/// `{"type": "create" | "patch" | "children" | "remove", fields}` (read by `decode`).
+#[derive(Clone, Debug)]
 pub enum TreeMutation {
     Create { node: Box<Node> },
     Patch { node: Box<Node> },
@@ -1930,7 +2022,7 @@ pub enum TreeMutation {
 #[serde(rename_all = "camelCase")]
 pub struct TrayOptions {
     #[serde(default)]
-    pub icon_data: Option<Payload>,
+    pub icon_data: Option<IconImage>,
     #[serde(default)]
     pub tooltip: Option<String>,
     #[serde(default)]
@@ -2009,7 +2101,7 @@ pub struct NodeSet {
 struct NodeSetJson {
     id: String,
     #[serde(default)]
-    style: Option<serde_json::Map<String, Value>>,
+    style: Option<StyleSet>,
     #[serde(default)]
     text: Option<String>,
 }
@@ -2018,59 +2110,65 @@ impl From<NodeSetJson> for NodeSet {
     fn from(set: NodeSetJson) -> Self {
         Self {
             id: set.id.into(),
-            style: set.style.map(|style| {
-                style
-                    .into_iter()
-                    .map(|(name, value)| (Cow::Owned(name), value))
-                    .collect()
-            }),
+            style: set.style,
             text: set.text,
         }
     }
 }
 
-/// A style key of a node set: a schema key's name is static.
-pub type StyleSetEntry = (Cow<'static, str>, Value);
+/// A style key of a node set and its value (`StyleValue::Null` clears the key).
+pub type StyleSetEntry = (StyleKey, StyleValue);
 
 /// The style keys a node set gives, with their values, in order. The first two stay inline: the
 /// common set (a colour, a box's `left` and `top`) allocates nothing beyond its values.
-#[derive(Default)]
 pub struct StyleSet {
     inline: [StyleSetEntry; 2],
     len: usize,
     more: Vec<StyleSetEntry>,
 }
 
+impl Default for StyleSet {
+    fn default() -> Self {
+        // The inline slots past `len` are never read.
+        const SLOT: StyleSetEntry = (StyleKey::Glass, StyleValue::Null);
+        Self {
+            inline: [SLOT; 2],
+            len: 0,
+            more: Vec::new(),
+        }
+    }
+}
+
 impl StyleSet {
     /// A key given again takes the later value, as in a JSON object.
-    pub fn insert(&mut self, name: Cow<'static, str>, value: Value) {
+    pub fn insert(&mut self, key: StyleKey, value: StyleValue) {
         if let Some(slot) = self.inline[..self.len]
             .iter_mut()
             .chain(&mut self.more)
-            .find(|(key, _)| *key == name)
+            .find(|(own, _)| *own == key)
         {
             slot.1 = value;
         } else if let Some(slot) = self.inline.get_mut(self.len) {
-            *slot = (name, value);
+            *slot = (key, value);
             self.len += 1;
         } else {
-            self.more.push((name, value));
+            self.more.push((key, value));
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+    pub fn iter(&self) -> impl Iterator<Item = (StyleKey, &StyleValue)> {
         self.inline[..self.len]
             .iter()
             .chain(&self.more)
-            .map(|(name, value)| (name.as_ref(), value))
+            .map(|(key, value)| (*key, value))
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.iter().map(|(name, _)| name)
+    pub fn keys(&self) -> impl Iterator<Item = StyleKey> + '_ {
+        self.iter().map(|(key, _)| key)
     }
 
-    pub fn contains_key(&self, name: &str) -> bool {
-        self.keys().any(|key| key == name)
+    pub fn contains_key(&self, key: StyleKey) -> bool {
+        self.keys().any(|own| own == key)
     }
 }
 
@@ -2088,10 +2186,20 @@ impl IntoIterator for StyleSet {
 impl FromIterator<StyleSetEntry> for StyleSet {
     fn from_iter<I: IntoIterator<Item = StyleSetEntry>>(entries: I) -> Self {
         let mut set = Self::default();
-        for (name, value) in entries {
-            set.insert(name, value);
+        for (key, value) in entries {
+            set.insert(key, value);
         }
         set
+    }
+}
+
+/// A Rust app's style as the keys a node set gives: each of its values, held as it is.
+impl From<&NodeStyle> for StyleSet {
+    fn from(style: &NodeStyle) -> Self {
+        style
+            .iter()
+            .map(|(key, value)| (key, value.clone()))
+            .collect()
     }
 }
 
@@ -2099,50 +2207,12 @@ impl FromIterator<StyleSetEntry> for StyleSet {
 /// from the wire.
 impl std::fmt::Debug for StyleSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut entries: Vec<_> = self.iter().collect();
+        let mut entries: Vec<_> = self
+            .iter()
+            .map(|(key, value)| (key.name(), value))
+            .collect();
         entries.sort_by_key(|&(name, _)| name);
         f.debug_map().entries(entries).finish()
-    }
-}
-
-impl Command {
-    /// Parses a command. An internally tagged enum buffers the whole input into serde's
-    /// `Content` tree before it reads a field; an update (`patch`, `mutate`, `update`), the
-    /// command sent every frame and the largest by far, names its type first (JS writes it so)
-    /// and is read straight into its fields instead, which halves its parse.
-    pub fn from_json(bytes: &[u8]) -> serde_json::Result<Self> {
-        #[derive(Deserialize)]
-        struct Patch {
-            nodes: Vec<Node>,
-        }
-        #[derive(Deserialize)]
-        struct Mutate {
-            mutations: Vec<TreeMutation>,
-        }
-        #[derive(Deserialize)]
-        struct Update {
-            root: Box<Node>,
-        }
-        #[derive(Deserialize)]
-        struct SetNodes {
-            nodes: Vec<NodeSet>,
-        }
-        if bytes.starts_with(br#"{"type":"patch","#) {
-            serde_json::from_slice::<Patch>(bytes)
-                .map(|patch| Command::Patch { nodes: patch.nodes })
-        } else if bytes.starts_with(br#"{"type":"mutate","#) {
-            serde_json::from_slice::<Mutate>(bytes).map(|mutate| Command::Mutate {
-                mutations: mutate.mutations,
-            })
-        } else if bytes.starts_with(br#"{"type":"setNodes","#) {
-            serde_json::from_slice::<SetNodes>(bytes)
-                .map(|set| Command::SetNodes { nodes: set.nodes })
-        } else if bytes.starts_with(br#"{"type":"update","#) {
-            serde_json::from_slice::<Update>(bytes)
-                .map(|update| Command::Update { root: update.root })
-        } else {
-            serde_json::from_slice(bytes)
-        }
     }
 }
 
@@ -2166,7 +2236,7 @@ pub struct DragData {
     #[serde(default)]
     pub paths: Vec<String>,
     #[serde(default)]
-    pub image: Option<Box<ImageSource>>,
+    pub image: Option<SystemImage>,
 }
 
 /// `scrollTo`'s sideways offset, CSS `scrollLeft`: from the start edge, so `0` down to
@@ -2203,12 +2273,19 @@ pub enum FocusNavigation {
     Cancel,
 }
 
+/// What reads a `PackedSets` frame (`wire::decode_sets`). The bridge names it, so a host that
+/// never sends wire frames (a Rust app) leaves the wire reader out of its binary.
+pub type SetsReader = fn(&[u8], &mut wire::NodeHandles) -> Result<Command, String>;
+
+/// `{"type": <variant>, fields}`. The derive (`remote = "Self"`: an inherent `deserialize`) reads
+/// the variant `Command::from_json` names straight from the text (`decode`).
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub enum Command {
     /// A command for another window of the app (`openWindow`'s id).
     ToWindow {
         window: String,
+        #[serde(deserialize_with = "decode::nested_command")]
         command: Box<Command>,
     },
     /// Opens another window of the app, with its own document.
@@ -2228,7 +2305,15 @@ pub enum Command {
     /// so none of the allocator's pages is shared between the app's thread and the window's
     /// (frees from another thread left a frame's worth of pages committed each time).
     #[serde(skip)]
-    PackedSets(Vec<u8>),
+    PackedSets {
+        frame: Vec<u8>,
+        read: SetsReader,
+    },
+    /// An event another thread raised for a Rust app's handler, which hears every event on the
+    /// windows' thread (`bridge::Handler`).
+    #[doc(hidden)]
+    #[serde(skip)]
+    Deliver(Box<crate::event::HostEvent>),
     Mutate {
         mutations: Vec<TreeMutation>,
     },
@@ -2319,9 +2404,9 @@ pub enum Command {
     WindowZoom {
         zoom: f64,
     },
-    /// The window's own icon (PNG, ICO, JPEG or WebP bytes); `None` takes it off.
+    /// The window's own icon (PNG, ICO, JPEG or WebP bytes, or pixels); `None` takes it off.
     WindowIcon {
-        icon: Option<Payload>,
+        icon: Option<IconImage>,
     },
     /// `windowChange` events (minimize, restore, maximize, unmaximize, show, hide, move)
     /// while `enabled`.
@@ -2492,6 +2577,30 @@ pub enum Command {
         id: String,
         canvas: Box<CanvasPayload>,
     },
+    /// A Rust app's `app.canvas(id)`: what the `<canvas>` `id` draws on its bitmap, as values
+    /// (`Tree::set_canvas_drawing`).
+    #[serde(skip)]
+    #[cfg(feature = "rust-host")]
+    CanvasDraw {
+        id: String,
+        drawing: Box<crate::canvas::typed::CanvasDrawing>,
+    },
+    /// A Rust app's snapshot of the `<canvas>` `id` into the image it reserved
+    /// (`host::canvas_reserve_image`), after what it drew so far: answered by `canvasPixels`
+    /// without pixels (an error when there is no such canvas).
+    #[serde(skip)]
+    #[cfg(feature = "rust-host")]
+    CanvasSnapshot {
+        request_id: String,
+        id: String,
+        image: u32,
+    },
+    /// A Rust app lets an image go, after the drawings it sent that name it.
+    #[serde(skip)]
+    #[cfg(feature = "rust-host")]
+    CanvasRelease {
+        image: u32,
+    },
     /// `getImageData`: the `<canvas>` `id`'s pixels in a rect, answered synchronously
     /// (`canvasPixels`).
     CanvasRead {
@@ -2531,7 +2640,16 @@ pub enum Command {
     WindowsMoved,
     #[serde(skip)]
     TrayEvent {
-        event: serde_json::Value,
+        event: crate::event::Event,
+    },
+    /// Explorer restarted: the tray icons are added again (tray.rs).
+    #[cfg(windows)]
+    #[serde(skip)]
+    TrayRecreate,
+    /// A tray menu's Edit role was chosen: it runs on the focused field (tray.rs).
+    #[serde(skip)]
+    TrayEdit {
+        action: crate::tree::EditAction,
     },
     /// The desktop portal reported an appearance change (`system_appearance`).
     #[cfg(target_os = "linux")]
@@ -2795,31 +2913,34 @@ impl From<accesskit_winit::Event> for Command {
     }
 }
 
+/// A document's or update's node: the checks of its style (and `motionFrom`) beyond
+/// `validate_control`'s.
+fn validate_node_style(n: &Node) -> Result<(), String> {
+    validate_enum(
+        StyleKey::TextAlign,
+        n.style.field_of(StyleKey::TextAlign),
+        &n.id,
+        None,
+    )?;
+    validate_enum(
+        StyleKey::UserSelect,
+        n.style.field_of(StyleKey::UserSelect),
+        &n.id,
+        None,
+    )?;
+    validate_enum(
+        StyleKey::TextDirection,
+        n.style.field_of(StyleKey::TextDirection),
+        &n.id,
+        None,
+    )?;
+    validate_text_decoration(n)?;
+    validate_motion(n, false)?;
+    validate_position_try(n)?;
+    Ok(())
+}
+
 pub fn validate(root: &Node) -> Result<(), String> {
-    fn validate_style(n: &Node) -> Result<(), String> {
-        validate_enum(
-            StyleKey::TextAlign,
-            n.style.get_key(StyleKey::TextAlign),
-            &n.id,
-            None,
-        )?;
-        validate_enum(
-            StyleKey::UserSelect,
-            n.style.get_key(StyleKey::UserSelect),
-            &n.id,
-            None,
-        )?;
-        validate_enum(
-            StyleKey::TextDirection,
-            n.style.get_key(StyleKey::TextDirection),
-            &n.id,
-            None,
-        )?;
-        validate_text_decoration(n)?;
-        validate_motion(n, false)?;
-        validate_position_try(n)?;
-        Ok(())
-    }
     /// `styles`: the shared styles (by address, alive while `root` is) whose style checks
     /// passed on an earlier node.
     fn walk<'a>(
@@ -2874,16 +2995,15 @@ pub fn validate(root: &Node) -> Result<(), String> {
         if depth > 0 && n.kind == "window" {
             return Err("Only the root can be a Window".into());
         }
-        let style = n.style.shared();
-        let address = Arc::as_ptr(style) as usize;
+        let address = n.style.as_ptr() as usize;
         if styles.contains(&address) {
             validate_control(n, true)?;
             validate_motion(n, true)?;
         } else {
             validate_control(n, false)?;
-            validate_style(n)?;
-            // An empty style is each node's own: nothing to remember.
-            if style.as_object().is_some_and(|map| !map.is_empty()) {
+            validate_node_style(n)?;
+            // An empty style has nothing to remember.
+            if !n.style.is_empty() {
                 styles.insert(address);
             }
         }
@@ -2899,65 +3019,50 @@ pub fn validate(root: &Node) -> Result<(), String> {
 }
 
 pub fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), String> {
+    validate_mutations_in(mutations, |error, _| error)
+}
+
+/// `validate_mutations`, `named` making each refusal of a created or patched node.
+fn validate_mutations_in<N: Fn(String, &Node) -> String + Copy>(
+    mutations: &[TreeMutation],
+    named: N,
+) -> Result<(), String> {
     /// A created node and the children it carries: the subtree is built as an update builds
     /// one (`Tree::mutate`), as deep as a document may be.
-    fn validate_created(node: &Node, depth: usize) -> Result<(), String> {
+    fn validate_created<N: Fn(String, &Node) -> String + Copy>(
+        node: &Node,
+        depth: usize,
+        named: N,
+    ) -> Result<(), String> {
         if depth > 128 {
-            return Err("UI tree exceeds depth limit".into());
+            return Err(named("UI tree exceeds depth limit".into(), node));
         }
-        validate_node_properties(node)?;
+        validate_node_properties(node).map_err(|error| named(error, node))?;
         if node.id.is_empty() {
-            return Err("A created node needs an ID".into());
+            return Err(named("A created node needs an ID".into(), node));
         }
-        if node.kind == "window" {
-            return Err("Structural mutations cannot create a Window".into());
+        if node.kind == NodeKind::Window {
+            return Err(named(
+                "Structural mutations cannot create a Window".into(),
+                node,
+            ));
         }
-        if ![
-            "titlebar",
-            "view",
-            "row",
-            "column",
-            "text",
-            "markdown",
-            "code",
-            "diff",
-            "button",
-            "image",
-            "scroll",
-            "input",
-            "textarea",
-            "pressable",
-            "svg",
-            "slider",
-            "splitter",
-            "video",
-            "surface",
-            "canvas",
-            "scene",
-            "group",
-            "camera",
-            "light",
-            "mesh",
-            "model",
-            "instances",
-            "buffer",
-            "texture",
-            "compute",
-        ]
-        .contains(&node.kind.as_str())
-        {
-            return Err(format!("Unknown component: {}", node.kind_name()));
+        if node.kind == NodeKind::Unknown {
+            return Err(named(
+                format!("Unknown component: {}", node.kind_name()),
+                node,
+            ));
         }
         for child in &node.children {
-            validate_created(child, depth + 1)?;
+            validate_created(child, depth + 1, named)?;
         }
         Ok(())
     }
     for mutation in mutations {
         match mutation {
-            TreeMutation::Create { node } => validate_created(node, 1)?,
+            TreeMutation::Create { node } => validate_created(node, 1, named)?,
             TreeMutation::Patch { node } => {
-                validate_patch_node(node)?;
+                validate_patch_node(node).map_err(|error| named(error, node))?;
             }
             TreeMutation::Children { id, children } => {
                 if id.is_empty() {
@@ -2980,12 +3085,24 @@ pub fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), String> {
     }
     Ok(())
 }
+
 pub fn validate_patch(nodes: &[Node]) -> Result<(), String> {
+    validate_patch_in(nodes, |error, _| error)
+}
+
+/// `validate_patch`, `named` making each refusal of a node.
+fn validate_patch_in<N: Fn(String, &Node) -> String + Copy>(
+    nodes: &[Node],
+    named: N,
+) -> Result<(), String> {
     let mut ids = HashSet::new();
     for node in nodes {
-        validate_patch_node(node)?;
+        validate_patch_node(node).map_err(|error| named(error, node))?;
         if !ids.insert(&node.id) {
-            return Err("A property patch must have unique IDs and no children".into());
+            return Err(named(
+                "A property patch must have unique IDs and no children".into(),
+                node,
+            ));
         }
     }
     Ok(())
@@ -3000,69 +3117,66 @@ fn validate_patch_node(node: &Node) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether node `n` holds nothing `validate_control` and `validate_motion` check once its style
+/// passed (`NodeStyle::is_checked`): no kind with checks of its own, no virtual list, no
+/// `motionFrom`. Most nodes, told by plain compares.
+#[inline]
+fn nothing_to_check(n: &Node) -> bool {
+    let extra = n.extra();
+    n.style.is_checked()
+        && !matches!(
+            n.kind,
+            NodeKind::Markdown
+                | NodeKind::Code
+                | NodeKind::Diff
+                | NodeKind::Scroll
+                | NodeKind::Input
+                | NodeKind::Slider
+                | NodeKind::Splitter
+        )
+        && extra.virtual_list.is_none()
+        && extra.motion_from.is_none()
+}
+
 /// What a patched or created node's own properties must hold. A style that passed once
-/// passes again: equal styles are one allocation (`NodeStyle`), checked once while it lives.
+/// passes again: equal styles are one allocation (`NodeStyle`), marked checked on it
+/// (`NodeStyle::is_checked`), so the mark goes when no node holds the style any more. The mark
+/// stands for every check `validate_typed_node` makes of a style: a textAlign a patch lets
+/// through leaves the style unmarked.
 fn validate_node_properties(node: &Node) -> Result<(), String> {
-    let style_known = style_validated(&node.style);
+    if nothing_to_check(node) {
+        return Ok(());
+    }
+    let style_known = node.style.is_checked();
     validate_control(node, style_known)?;
     validate_motion(node, style_known)?;
     if !style_known {
         validate_position_try(node)?;
         validate_enum(
             StyleKey::UserSelect,
-            node.style.get_key(StyleKey::UserSelect),
+            node.style.field_of(StyleKey::UserSelect),
             &node.id,
             None,
         )?;
         validate_enum(
             StyleKey::TextDirection,
-            node.style.get_key(StyleKey::TextDirection),
+            node.style.field_of(StyleKey::TextDirection),
             &node.id,
             None,
         )?;
         validate_text_decoration(node)?;
-        remember_style_validated(&node.style);
+        if validate_enum(
+            StyleKey::TextAlign,
+            node.style.field_of(StyleKey::TextAlign),
+            &node.id,
+            None,
+        )
+        .is_ok()
+        {
+            node.style.mark_checked();
+        }
     }
     Ok(())
-}
-
-thread_local! {
-    /// Styles that passed `validate_node_properties`'s style checks, by address. The weak
-    /// reference keeps the address from going to another style while it is listed.
-    static VALIDATED_STYLES: std::cell::RefCell<std::collections::HashMap<usize, std::sync::Weak<Value>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Styles `VALIDATED_STYLES` lists before it drops those gone, or starts over.
-const VALIDATED_STYLES_MAX: usize = 4096;
-
-fn style_validated(style: &NodeStyle) -> bool {
-    let address = Arc::as_ptr(style.shared()) as usize;
-    VALIDATED_STYLES.with(|styles| styles.borrow().contains_key(&address))
-}
-
-fn remember_style_validated(style: &NodeStyle) {
-    // An empty style is not interned (each node has its own) and has nothing to check.
-    if !style
-        .shared()
-        .as_object()
-        .is_some_and(|map| !map.is_empty())
-    {
-        return;
-    }
-    VALIDATED_STYLES.with(|styles| {
-        let mut styles = styles.borrow_mut();
-        if styles.len() >= VALIDATED_STYLES_MAX {
-            styles.retain(|_, style| style.strong_count() > 0);
-            if styles.len() >= VALIDATED_STYLES_MAX {
-                styles.clear();
-            }
-        }
-        styles.insert(
-            Arc::as_ptr(style.shared()) as usize,
-            Arc::downgrade(style.shared()),
-        );
-    });
 }
 
 pub fn validate_file_dialog(mode: &str, options: &FileDialogOptions) -> Result<(), String> {
@@ -3109,8 +3223,8 @@ pub fn validate_file_dialog(mode: &str, options: &FileDialogOptions) -> Result<(
 
 /// A slider's track and thumb keys: lengths are finite and >= 0, paints a colour string
 /// or a gradient object, `trackThickness` a length or `"fill"`.
-fn validate_slider_style(id: &str, style: &Value) -> Result<(), String> {
-    let length = |value: &Value| value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
+fn validate_slider_style(id: &str, style: &NodeStyle) -> Result<(), String> {
+    let length = |value: View<'_>| value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
     for key in [
         StyleKey::TrackInset,
         StyleKey::ThumbSize,
@@ -3118,17 +3232,15 @@ fn validate_slider_style(id: &str, style: &Value) -> Result<(), String> {
         StyleKey::ThumbHeight,
         StyleKey::ThumbRadius,
         StyleKey::ThumbBorderWidth,
-    ]
-    .map(StyleKey::name)
-    {
-        if let Some(value) = style.get(key)
+    ] {
+        if let Some(value) = style.field_of(key)
             && !value.is_null()
             && !length(value)
         {
-            return Err(format!("{key} on {id} must be a number >= 0"));
+            return Err(format!("{} on {id} must be a number >= 0", key.name()));
         }
     }
-    if let Some(value) = style.get("trackThickness")
+    if let Some(value) = style.field_of(StyleKey::TrackThickness)
         && !value.is_null()
         && !length(value)
         && value.as_str() != Some("fill")
@@ -3137,13 +3249,13 @@ fn validate_slider_style(id: &str, style: &Value) -> Result<(), String> {
             "trackThickness on {id} must be a number >= 0 or \"fill\""
         ));
     }
-    if let Some(value) = style.get("trackRadius")
+    if let Some(value) = style.field_of(StyleKey::TrackRadius)
         && !value.is_null()
         && !length(value)
-        && !value.as_object().is_some_and(|corners| {
-            corners.iter().all(|(corner, radius)| {
+        && !value.entries().is_some_and(|mut corners| {
+            corners.all(|(corner, radius)| {
                 matches!(
-                    corner.as_str(),
+                    corner,
                     "topLeft" | "topRight" | "bottomRight" | "bottomLeft"
                 ) && length(radius)
             })
@@ -3157,19 +3269,164 @@ fn validate_slider_style(id: &str, style: &Value) -> Result<(), String> {
         StyleKey::TrackBackground,
         StyleKey::ThumbColor,
         StyleKey::ThumbBorderColor,
-    ]
-    .map(StyleKey::name)
-    {
-        if let Some(value) = style.get(key)
+    ] {
+        if let Some(value) = style.field_of(key)
             && !value.is_null()
             && !value.is_string()
             && !value
-                .get("stops")
-                .is_some_and(|stops| stops.as_array().is_some_and(|stops| !stops.is_empty()))
+                .field("stops")
+                .is_some_and(|stops| stops.as_array().is_some_and(|stops| stops.len() > 0))
         {
             return Err(format!(
-                "{key} on {id} must be a colour or a gradient with stops"
+                "{} on {id} must be a colour or a gradient with stops",
+                key.name()
             ));
+        }
+    }
+    Ok(())
+}
+
+/// `validate` for a Rust app's typed tree: it refuses what JSON refuses, with JSON's message, as
+/// cheaply as the types allow (`validate_typed_node`), naming the node where JSON's message does
+/// not (`named`).
+pub fn validate_structure(root: &Node) -> Result<(), String> {
+    fn walk<'a>(n: &'a Node, ids: &mut HashSet<&'a str>, depth: usize) -> Result<(), String> {
+        if depth > 128 {
+            return Err(named("UI tree exceeds depth limit".into(), n));
+        }
+        if n.id.is_empty() || !ids.insert(&n.id) {
+            return Err(format!("Invalid or duplicate id: {}", n.id));
+        }
+        if depth > 0 && n.kind == NodeKind::Window {
+            return Err(named("Only the root can be a Window".into(), n));
+        }
+        validate_typed_node(n).map_err(|error| named(error, n))?;
+        for child in &n.children {
+            walk(child, ids, depth + 1)?;
+        }
+        Ok(())
+    }
+    if root.kind != NodeKind::Window {
+        return Err(named("Root must be Window".into(), root));
+    }
+    walk(root, &mut HashSet::new(), 0)
+}
+
+/// A Rust app's refusal of node `n`: JSON's message, with ` on <id>` where it does not name the
+/// node (a node without an id is not named). Made only when a node is refused.
+#[cold]
+fn named(error: String, n: &Node) -> String {
+    let on = format!(" on {}", n.id);
+    if n.id.is_empty() || error.contains(&on) {
+        error
+    } else {
+        error + &on
+    }
+}
+
+/// What `validate` refuses of one node, for a Rust app's typed node: a kind no component has (its
+/// name kept, `Node::set_kind`), its own fields as plain checks (`validate_control`, `motionFrom`),
+/// and its style once per style allocation (`NodeStyle::is_checked`).
+fn validate_typed_node(n: &Node) -> Result<(), String> {
+    if n.kind == NodeKind::Unknown {
+        return Err(format!("Unknown component: {}", n.kind_name()));
+    }
+    if nothing_to_check(n) {
+        return Ok(());
+    }
+    let style_known = n.style.is_checked();
+    validate_control(n, style_known)?;
+    if style_known {
+        return validate_motion(n, true);
+    }
+    validate_node_style(n)?;
+    n.style.mark_checked();
+    Ok(())
+}
+
+/// `validate_patch` for a Rust app's typed nodes, a kind no component has refused as well, the
+/// node named (`named`).
+pub fn validate_patch_structure(nodes: &[Node]) -> Result<(), String> {
+    if let Some(node) = nodes.iter().find(|node| node.kind == NodeKind::Unknown) {
+        return Err(named(
+            format!("Unknown component: {}", node.kind_name()),
+            node,
+        ));
+    }
+    validate_patch_in(nodes, named)
+}
+
+/// `validate_mutations` for a Rust app's typed mutations, a patched node of a kind no component
+/// has refused as well (a created one is, by `validate_mutations`), the node named (`named`).
+pub fn validate_mutations_structure(mutations: &[TreeMutation]) -> Result<(), String> {
+    for mutation in mutations {
+        if let TreeMutation::Patch { node } = mutation
+            && node.kind == NodeKind::Unknown
+        {
+            return Err(named(
+                format!("Unknown component: {}", node.kind_name()),
+                node,
+            ));
+        }
+    }
+    validate_mutations_in(mutations, named)
+}
+
+fn validate_leaf(node: &Node) -> Result<(), String> {
+    if matches!(node.kind.as_str(), "markdown" | "code" | "diff") && !node.children.is_empty() {
+        return Err(format!("{} must be a leaf node", node.kind));
+    }
+    Ok(())
+}
+
+fn validate_virtual_list(node: &Node) -> Result<(), String> {
+    if let Some(virtual_list) = &node.extra().virtual_list {
+        if node.kind != "scroll"
+            || !virtual_list.estimated_item_height.is_finite()
+            || virtual_list.estimated_item_height <= 0.0
+            || virtual_list.window_start > virtual_list.window_end
+            || virtual_list.window_end > virtual_list.item_count
+            || virtual_list.rendered_keys.len()
+                != virtual_list.window_end - virtual_list.window_start
+            || virtual_list.rendered_keys.iter().any(String::is_empty)
+            || virtual_list
+                .retained_key
+                .as_ref()
+                .is_some_and(|key| key.is_empty() || virtual_list.rendered_keys.contains(key))
+            || !matches!(virtual_list.alignment.as_str(), "top" | "bottom")
+            || virtual_list
+                .scroll_request
+                .as_ref()
+                .is_some_and(|request| request.generation == 0 || !request.offset.is_finite())
+        {
+            return Err("Invalid virtual list layout metadata".into());
+        }
+        let mut seen = HashSet::with_capacity(virtual_list.rendered_keys.len());
+        if virtual_list
+            .rendered_keys
+            .iter()
+            .any(|key| !seen.insert(key))
+        {
+            return Err("Virtual list rendered keys must be unique".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_range(node: &Node) -> Result<(), String> {
+    if matches!(node.kind.as_str(), "slider" | "splitter") {
+        let control = node
+            .extra()
+            .control
+            .as_ref()
+            .ok_or("Range control requires range properties")?;
+        if ![control.value, control.min, control.max, control.step]
+            .iter()
+            .all(|n| n.is_finite())
+            || control.max <= control.min
+            || control.step <= 0.0
+        {
+            return Err("Range control requires finite values, max > min and step > 0".into());
         }
     }
     Ok(())
@@ -3178,9 +3435,7 @@ fn validate_slider_style(id: &str, style: &Value) -> Result<(), String> {
 /// What a node of its kind must hold; the style's checks are skipped where the style is known
 /// to pass them (`style_known`).
 fn validate_control(node: &Node, style_known: bool) -> Result<(), String> {
-    if matches!(node.kind.as_str(), "markdown" | "code" | "diff") && !node.children.is_empty() {
-        return Err(format!("{} must be a leaf node", node.kind));
-    }
+    validate_leaf(node)?;
     if node.kind == "diff" {
         // `old_text`/`new_text` default to empty strings so the protocol can
         // carry them unconditionally, so their presence cannot be the test.
@@ -3213,36 +3468,7 @@ fn validate_control(node: &Node, style_known: bool) -> Result<(), String> {
             node.scroll_orientation_name()
         ));
     }
-    if let Some(virtual_list) = &node.extra().virtual_list {
-        if node.kind != "scroll"
-            || !virtual_list.estimated_item_height.is_finite()
-            || virtual_list.estimated_item_height <= 0.0
-            || virtual_list.window_start > virtual_list.window_end
-            || virtual_list.window_end > virtual_list.item_count
-            || virtual_list.rendered_keys.len()
-                != virtual_list.window_end - virtual_list.window_start
-            || virtual_list.rendered_keys.iter().any(String::is_empty)
-            || virtual_list
-                .retained_key
-                .as_ref()
-                .is_some_and(|key| key.is_empty() || virtual_list.rendered_keys.contains(key))
-            || !matches!(virtual_list.alignment.as_str(), "top" | "bottom")
-            || virtual_list
-                .scroll_request
-                .as_ref()
-                .is_some_and(|request| request.generation == 0 || !request.offset.is_finite())
-        {
-            return Err("Invalid virtual list layout metadata".into());
-        }
-        let mut seen = HashSet::with_capacity(virtual_list.rendered_keys.len());
-        if virtual_list
-            .rendered_keys
-            .iter()
-            .any(|key| !seen.insert(key))
-        {
-            return Err("Virtual list rendered keys must be unique".into());
-        }
-    }
+    validate_virtual_list(node)?;
     if node.kind == "input" && node.input_type == InputType::Unknown {
         return Err(format!(
             "Unsupported input type: {}",
@@ -3252,35 +3478,29 @@ fn validate_control(node: &Node, style_known: bool) -> Result<(), String> {
     if !style_known {
         validate_control_style(node)?;
     }
-    if matches!(node.kind.as_str(), "slider" | "splitter") {
-        let control = node
-            .extra()
-            .control
-            .as_ref()
-            .ok_or("Range control requires range properties")?;
-        if ![control.value, control.min, control.max, control.step]
-            .iter()
-            .all(|n| n.is_finite())
-            || control.max <= control.min
-            || control.step <= 0.0
-        {
-            return Err("Range control requires finite values, max > min and step > 0".into());
-        }
-    }
-    Ok(())
+    validate_range(node)
 }
 
 /// The checks of `validate_control` that read the style (and its state styles) alone.
 fn validate_control_style(node: &Node) -> Result<(), String> {
-    let state_styles = STATE_STYLE_KEYS
+    // On the stack: a style seen the first time is checked here, often in a first mount.
+    let mut styles = [&node.style; 1 + STATE_STYLE_KEYS.len()];
+    let mut count = 1;
+    for state in STATE_STYLE_KEYS {
+        if let Some(style) = node.style.get(state).and_then(StyleValue::as_style) {
+            styles[count] = style;
+            count += 1;
+        }
+    }
+    let styles = &styles[..count];
+    for transform in styles
         .iter()
-        .filter_map(|state| node.style.get_key(*state));
-    let styles: Vec<&Value> = std::iter::once(&*node.style).chain(state_styles).collect();
-    for transform in styles.iter().filter_map(|style| style.get("transform")) {
-        let valid = transform.as_object().is_some_and(|transform| {
-            transform.iter().all(|(key, value)| {
+        .filter_map(|style| style.field_of(StyleKey::Transform))
+    {
+        let valid = transform.entries().is_some_and(|mut transform| {
+            transform.all(|(key, value)| {
                 let number = value.as_f64().filter(|value| value.is_finite());
-                match key.as_str() {
+                match key {
                     "x" | "y" | "xPercent" | "yPercent" | "rotate" | "skewX" | "skewY" => {
                         number.is_some()
                     }
@@ -3297,7 +3517,10 @@ fn validate_control_style(node: &Node) -> Result<(), String> {
             ));
         }
     }
-    for shadow in styles.iter().filter_map(|style| style.get("boxShadow")) {
+    for shadow in styles
+        .iter()
+        .filter_map(|style| style.field_of(StyleKey::BoxShadow))
+    {
         if !valid_box_shadow(shadow) {
             return Err(format!(
                 "Invalid boxShadow on {}: expected {{ x?, y?, blur?, spread?, color, inset? }} or a list of up to {MAX_BOX_SHADOWS} (blur must be >= 0)",
@@ -3305,7 +3528,10 @@ fn validate_control_style(node: &Node) -> Result<(), String> {
             ));
         }
     }
-    for shadow in styles.iter().filter_map(|style| style.get("thumbShadow")) {
+    for shadow in styles
+        .iter()
+        .filter_map(|style| style.field_of(StyleKey::ThumbShadow))
+    {
         if !valid_box_shadow(shadow) {
             return Err(format!(
                 "Invalid thumbShadow on {}: expected {{ x?, y?, blur?, spread?, color, inset? }} or a list of up to {MAX_BOX_SHADOWS} (blur must be >= 0)",
@@ -3313,26 +3539,28 @@ fn validate_control_style(node: &Node) -> Result<(), String> {
             ));
         }
     }
-    for style in &styles {
+    for style in styles {
         validate_slider_style(&node.id, style)?;
     }
-    for shadow in styles.iter().filter_map(|style| style.get("textShadow")) {
-        let valid = shadow.as_object().is_some_and(|shadow| {
-            shadow.get("color").is_some_and(Value::is_string)
-                && ["x", "y"].iter().all(|key| {
-                    shadow
-                        .get(*key)
-                        .is_none_or(|value| value.as_f64().is_some_and(f64::is_finite))
-                })
-                && shadow.get("blur").is_none_or(|value| {
-                    value
-                        .as_f64()
-                        .is_some_and(|blur| blur.is_finite() && (0.0..=200.0).contains(&blur))
-                })
-                && shadow
-                    .keys()
-                    .all(|key| matches!(key.as_str(), "x" | "y" | "blur" | "color"))
-        });
+    for shadow in styles
+        .iter()
+        .filter_map(|style| style.field_of(StyleKey::TextShadow))
+    {
+        let valid = shadow.is_object()
+            && shadow.field("color").is_some_and(View::is_string)
+            && ["x", "y"].iter().all(|key| {
+                shadow
+                    .field(key)
+                    .is_none_or(|value| value.as_f64().is_some_and(f64::is_finite))
+            })
+            && shadow.field("blur").is_none_or(|value| {
+                value
+                    .as_f64()
+                    .is_some_and(|blur| blur.is_finite() && (0.0..=200.0).contains(&blur))
+            })
+            && shadow.entries().is_some_and(|mut keys| {
+                keys.all(|(key, _)| matches!(key, "x" | "y" | "blur" | "color"))
+            });
         if !valid {
             return Err(format!(
                 "Invalid textShadow on {}: expected {{ x?, y?, blur?, color }} (blur 0..=200)",

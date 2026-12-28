@@ -218,6 +218,33 @@ fn explorer_running() -> bool {
     !unsafe { FindWindowW(tray.as_ptr(), std::ptr::null()) }.is_null()
 }
 
+/// A `Shell_TrayWnd` of a process other than this one and the shell's: another taskbar
+/// replacement on the machine, whose tray can take an AppBar message before this process's own.
+fn another_process_tray() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetShellWindow, GetWindowThreadProcessId,
+    };
+    let owner = |hwnd: HWND| {
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+        process
+    };
+    let shell = owner(unsafe { GetShellWindow() });
+    let class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+    let mut tray = std::ptr::null_mut();
+    loop {
+        tray =
+            unsafe { FindWindowExW(std::ptr::null_mut(), tray, class.as_ptr(), std::ptr::null()) };
+        if tray.is_null() {
+            return false;
+        }
+        let process = owner(tray);
+        if process != std::process::id() && process != shell {
+            return true;
+        }
+    }
+}
+
 fn per_monitor_dpi() {
     unsafe {
         windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
@@ -332,6 +359,9 @@ impl Drop for OwnTray {
 #[test]
 fn hand_built_message_matches_sh_app_bar_message() {
     let _shell = system_shell_lock();
+    if another_process_tray() {
+        return;
+    }
     let tray = OwnTray::new();
     let tray_class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
     assert_eq!(
@@ -612,7 +642,12 @@ struct Heard(std::sync::Arc<Mutex<Vec<serde_json::Value>>>);
 impl Heard {
     fn listener(&self) -> AppBarListener {
         let heard = self.0.clone();
-        std::sync::Arc::new(move |event: serde_json::Value| heard.lock().unwrap().push(event))
+        std::sync::Arc::new(move |event: crate::event::Event| {
+            heard
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(event).unwrap())
+        })
     }
     /// The events taken since the last call.
     fn take(&self) -> Vec<serde_json::Value> {
@@ -1040,6 +1075,9 @@ fn taskbar_state_without_the_shell_is_not_asked_of_an_own_tray() {
         unsafe { answer_past(None, message, data) }
     }
     let _shell = system_shell_lock();
+    if another_process_tray() {
+        return;
+    }
     let tray = OwnTray::new();
     let class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
     assert_eq!(

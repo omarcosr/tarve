@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -183,4 +184,43 @@ describe("tarve doctor", () => {
     writeFileSync(join(noVersion, "package.json"), JSON.stringify({ name: "x", tarve: {} }));
     expect(find(run({ cwd: noVersion }), "Project", "version")!.status).toBe("warn");
   });
+
+  test("Rust: the toolchain is only information outside a Rust project", () => {
+    expect(find(run({ cwd: project("js-app", {}) }), "Toolchains", "Rust")).toMatchObject({ status: "info", detail: "rustc and cargo not found" });
+    const old = run({ cwd: project("js-app", {}), exec: tools({ "rustc --version": { stdout: "rustc 1.80.0 (abc 2024-07-21)" }, "cargo --version": { stdout: "cargo 1.80.0" } }) });
+    expect(find(old, "Toolchains", "Rust")).toMatchObject({ status: "warn", detail: "rustc 1.80.0: Rust apps need 1.88.0+" });
+  });
+
+  // Runs the real `cargo metadata`, which waits for Cargo's locks while other builds hold them.
+  test.skipIf(spawnSync("cargo", ["--version"], { stdio: "ignore" }).status !== 0)("Rust: a crate's toolchain, targets, Cargo.toml metadata and tarve dependency", () => {
+    const crate = join(root, "rust-app");
+    mkdirSync(join(crate, "src"), { recursive: true });
+    mkdirSync(join(root, "tarve-crate", "src"), { recursive: true });
+    writeFileSync(join(root, "tarve-crate", "Cargo.toml"), '[package]\nname = "tarve"\nversion = "0.1.0"\nedition = "2024"\n[features]\nmarkdown = []\n');
+    writeFileSync(join(root, "tarve-crate", "src", "lib.rs"), "");
+    writeFileSync(join(crate, "src", "main.rs"), "fn main() {}\n");
+    writeFileSync(join(crate, "Cargo.toml"), '[package]\nname = "counter"\nversion = "0.3.0"\nedition = "2024"\n[package.metadata.tarve]\nname = "Counter"\n[dependencies]\ntarve = { path = "../tarve-crate", features = ["markdown"] }\n[workspace]\n');
+    const rustTools = tools({
+      "rustc --version": { stdout: "rustc 1.98.1 (48a229cea 2026-09-01)" }, "cargo --version": { stdout: "cargo 1.98.1 (797e8a9bc 2026-08-05)" },
+      "rustup target": { stdout: "x86_64-pc-windows-msvc\naarch64-linux-android\n" },
+    });
+    const checks = run({ cwd: crate, exec: rustTools, targets: ["windows-x64", "linux-x64", "android"] });
+    expect(find(checks, "Toolchains", "Rust")).toMatchObject({ status: "ok", detail: "rustc 1.98.1, cargo 1.98.1" });
+    expect(find(checks, "Toolchains", "Rust windows-x64")).toBeUndefined();
+    expect(find(checks, "Toolchains", "Rust linux-x64")).toMatchObject({ status: "error", fix: "rustup target add x86_64-unknown-linux-gnu; cross builds also need a linker for it" });
+    // An Android build links the app's binary for each ABI: each needs its Rust standard library.
+    expect(find(checks, "Toolchains", "Rust arm64-v8a")).toMatchObject({ status: "ok", detail: "aarch64-linux-android installed" });
+    expect(find(checks, "Toolchains", "Rust x86_64")).toMatchObject({ status: "error", fix: "rustup target add x86_64-linux-android" });
+    expect(find(checks, "Android", "runtimes")).toMatchObject({ status: "info", detail: "not used: a Rust app's APK carries its own library, the app and the runtime linked by Cargo" });
+    expect(find(checks, "Project", "Cargo.toml")).toMatchObject({ status: "ok", detail: join(crate, "Cargo.toml") });
+    expect(find(checks, "Project", "app metadata")).toMatchObject({ status: "ok", detail: "Counter 0.3.0" });
+    expect(find(checks, "Project", "tarve crate")).toMatchObject({ status: "ok", detail: "Native features: markdown (Cargo.toml: markdown)" });
+    expect(find(checks, "Project", "app id")!.fix).toContain("[package.metadata.tarve] in Cargo.toml");
+    expect(find(checks, "Project", "package.json")).toBeUndefined();
+    // The shared library is JavaScript apps' runtime: a Rust app has it linked in.
+    const noLibrary = run({ cwd: crate, exec: rustTools, nativeLibrary: () => { throw new Error("Tarve native library missing for win32-x64."); } });
+    expect(noLibrary.filter(check => check.area === "Native").map(check => [check.name, check.status])).toEqual([["library", "info"], ["WebView", "info"]]);
+    const missing = run({ cwd: crate, exec: tools({}) });
+    expect(find(missing, "Toolchains", "Rust")).toMatchObject({ status: "error", fix: "install Rust from https://rustup.rs" });
+  }, 60_000);
 });

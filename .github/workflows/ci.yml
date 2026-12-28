@@ -409,7 +409,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: native
+          workspaces: |
+            native
+            rust
           prefix-key: v1-rust
           shared-key: ${{ matrix.cache }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -429,6 +431,11 @@ jobs:
         if: runner.os == 'Linux'
         run: bun run lint:plugin:lottie
 
+      # The Rust app crates (rust/). Their parity crate builds without its generated modules, which
+      # are not checked in: its tests are ignored here.
+      - name: Lint the Rust app crates
+        run: cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
+
       # With no GPU here the Vello GPU tests render on WARP, and the WARP built into this
       # image (10.0.26100) crashes in Vello's coarse shader. D3D12 loads d3d10warp.dll from the
       # test executable's directory first, so a newer one goes next to each native test binary;
@@ -445,7 +452,9 @@ jobs:
           if ($hash -ne '700769C2BEEEA43561F0A0E4337532FBD712BE37DB8A005AB72F17823F34F3F5') { throw "unexpected WARP package hash $hash" }
           Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\warp"
           $warp = "$env:RUNNER_TEMP\warp\build\native\bin\x64\d3d10warp.dll"
-          $built = cargo test --manifest-path native/Cargo.toml --no-run --message-format=json
+          $built = @(cargo test --manifest-path native/Cargo.toml --workspace --exclude tarve-native-cdylib --no-run --message-format=json)
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $built += @(cargo test --manifest-path native/Cargo.toml -p tarve_native --lib --features rust-host --no-run --message-format=json)
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
           if (-not $tests) { throw "no native test executables" }
@@ -465,6 +474,25 @@ jobs:
           TARVE_SMOKE_FORCED_WGPU: "0"
         run: bun run test:native
 
+      # The same unit tests in the build Rust apps load (`rust-host`), whose code differs from the
+      # TS and Go hosts' build: edits typed ahead of the app's answer, for one.
+      - name: Native unit tests (Rust apps)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bun run test:native:rust-host
+
+      - name: Native unit tests (Rust apps)
+        if: ${{ !cancelled() && steps.warp.outcome == 'success' }}
+        env:
+          TARVE_BACKGROUND: "0"
+          TARVE_GPU_DAMAGE_CHECK: "1"
+          TARVE_REDUCED_MOTION: "0"
+          TARVE_SMOKE_FORCED_WGPU: "0"
+        run: bun run test:native:rust-host
+
+      - name: Rust app crate tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path rust/Cargo.toml --locked --workspace
+
       # Beside that WARP, DXC for the 3D scenes: this
       # image has no dxcompiler.dll on its PATH, and without it wgpu compiles every new Bevy app's
       # shaders with FXC, unoptimized in a test build, about 40 s per app on WARP. DXC 1.9 or
@@ -481,7 +509,7 @@ jobs:
           if ($hash -ne '73CFA082245918C2CC1EC6740250EB7377E83A757B3B3A3E16E0D71535BFBFC3') { throw "unexpected DXC package hash $hash" }
           Expand-Archive $package -DestinationPath "$env:RUNNER_TEMP\dxc"
           $dxc = "$env:RUNNER_TEMP\dxc\build\native\bin\x64\dxcompiler.dll", "$env:RUNNER_TEMP\dxc\build\native\bin\x64\dxil.dll"
-          $built = cargo test --manifest-path native/Cargo.toml --lib --no-run --message-format=json
+          $built = cargo test --manifest-path native/Cargo.toml -p tarve_native --lib --no-run --message-format=json
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $tests = $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | ForEach-Object { $_.executable }
           if (-not $tests) { throw "no native test executables" }
@@ -498,7 +526,7 @@ jobs:
       # manager the app's exit hands writes to.
       - name: X11 clipboard tests
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: xvfb-run -a cargo test --manifest-path native/Cargo.toml --lib runtime::clipboard::tests::x11 -- --ignored
+        run: xvfb-run -a cargo test --manifest-path native/Cargo.toml -p tarve_native --lib runtime::clipboard::tests::x11 -- --ignored
 
       # Real X11 global hotkey grabs on an Xvfb server of their own, pressed through XTEST.
       - name: X11 global hotkey tests

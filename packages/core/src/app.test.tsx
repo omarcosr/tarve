@@ -63,6 +63,40 @@ describe("controlled native reconciliation", () => {
     app.close();
   });
 
+  test("the colour native clears the window with follows its background as it changes", async () => {
+    // Native clears the window with its root's colour, else with the window's as it opened (no
+    // command changes that one): under a gradient the root holds the colour a fresh open has.
+    const GRADIENT = "bg-gradient-to-b from-red-500/50 to-transparent";
+    type Phase = [className: string, selected: typeof lightTheme];
+    const view = ([className, selected]: Phase) => <Window theme={selected} className={className}><Text>x</Text></Window>;
+    const opened = async (phase: Phase) => {
+      const bridge = new FakeBridge();
+      const app = createApp(() => view(phase), { bridge });
+      await app.ready;
+      app.close();
+      return bridge.document!.window.background;
+    };
+    const bridge = new FakeBridge();
+    let phase: Phase = ["bg-red-500", lightTheme];
+    const app = createApp(() => view(phase), { bridge });
+    await app.ready;
+    const root = bridge.document!.root.id;
+    let held = bridge.document!.root.style;
+    for (const next of [[GRADIENT, lightTheme], ["bg-blue-500", lightTheme], [GRADIENT, lightTheme], [GRADIENT, darkTheme], [GRADIENT, lightTheme]] as Phase[]) {
+      phase = next;
+      bridge.commands.length = 0;
+      app.update();
+      await Promise.resolve();
+      for (const command of bridge.commands) {
+        if (command.type === "patch") held = command.nodes.find(node => node.id === root)?.style ?? held;
+        if (command.type === "update" && command.root.id === root) held = command.root.style;
+      }
+      expect(held.background, next[0]).toBe(await opened(next));
+    }
+    expect(held.backgroundLayers).toEqual([{ type: "linear", to: "bottom", stops: [{ color: "#fb2c3680", offset: 0 }, { color: "#00000000", offset: 1 }] }]);
+    app.close();
+  });
+
   test("a backdrop changed by a render reaches the open window", async () => {
     const bridge = new FakeBridge();
     let backdrop: WindowProps["backdrop"] = "blur";

@@ -4,6 +4,7 @@ import { jsx } from "./jsx-runtime";
 import { compileTree } from "./reconciler";
 import { Window, View } from "./components";
 import { darkTheme, lightTheme, theme } from "./theme";
+import type { GradientSide, Style } from "./protocol";
 
 describe("tailwind classes", () => {
   test("extendTailwind adds an app's @theme colours to every colour utility", () => {
@@ -97,6 +98,85 @@ describe("tailwind classes", () => {
       boxShadow: "0 4px 6px -1px #fb2c3680, 0 2px 4px -2px #fb2c3680", glass: { blur: 8, saturate: 1.5 }, spin: 1000,
     });
     expect(tw("bg-gradient-to-r")).toEqual({});
+  });
+
+  test("gradient classes paint a Window's root as they paint a div, over the window's own colour", () => {
+    // Native clears the window with the root's colour: under a gradient, the colour the Window has without one.
+    const both = (className: string, selected = lightTheme, style?: Style) => {
+      const { window, root } = compileTree(<Window theme={selected} className={className} style={style}><div /></Window>).document;
+      const div = compileTree(<Window theme={selected}><div id="box" className={className} style={style} /></Window>).nodes.get("box")!.style.background;
+      return { window: window.background, root: root.style.background, gradient: root.style.backgroundLayers?.at(-1), div };
+    };
+    const sides: Record<string, GradientSide> = { t: "top", tr: "top right", r: "right", br: "bottom right", b: "bottom", bl: "bottom left", l: "left", tl: "top left" };
+    for (const [side, to] of Object.entries(sides)) {
+      const { window, root, gradient, div } = both(`bg-gradient-to-${side} from-blue-500 via-green-500 to-red-500`);
+      expect(gradient).toEqual({ type: "linear", to, stops: [{ color: "#2b7fff", offset: 0 }, { color: "#00c951", offset: 0.5 }, { color: "#fb2c36", offset: 1 }] });
+      expect(div).toEqual(gradient);
+      expect([window, root]).toEqual([lightTheme.colors.background, lightTheme.colors.background]);
+    }
+    expect(both("from-red-500").gradient).toEqual({ type: "linear", to: "bottom", stops: [{ color: "#fb2c36", offset: 0 }, { color: "#00000000", offset: 1 }] });
+    for (const className of ["from-red-500", "via-red-500", "to-red-500", "bg-linear-45 from-red-500/50 to-blue-500/25", "bg-radial from-primary to-background/50", "bg-conic-90 from-primary via-20% via-black"]) {
+      for (const selected of [lightTheme, darkTheme]) {
+        const { window, root, gradient, div } = both(className, selected);
+        expect(typeof gradient).toBe("object");
+        expect(div).toEqual(gradient);
+        expect([window, root]).toEqual([selected.colors.background, selected.colors.background]);
+      }
+    }
+    // Theme tokens resolve against the Window's theme.
+    expect(both("from-primary", lightTheme).gradient).not.toEqual(both("from-primary", darkTheme).gradient);
+    const dark = "dark:bg-gradient-to-r dark:from-red-500 dark:to-blue-500";
+    expect(both(dark, darkTheme)).toMatchObject({ root: darkTheme.colors.background, gradient: { type: "linear", to: "right", stops: [{ color: "#fb2c36", offset: 0 }, { color: "#2b7fff", offset: 1 }] } });
+    expect(both(dark, darkTheme).div).toEqual(both(dark, darkTheme).gradient);
+    expect(both(dark, lightTheme)).toEqual({ window: lightTheme.colors.background, root: lightTheme.colors.background, gradient: undefined, div: undefined });
+    // An explicit `style.background` wins over the classes, dark: ones too, as inline CSS does; a gradient one over a colour class.
+    for (const className of ["bg-gradient-to-r from-red-500 to-blue-500", "dark:from-red-500"]) {
+      expect(both(className, darkTheme, { background: "#123456" })).toEqual({ window: "#123456", root: "#123456", gradient: undefined, div: "#123456" });
+    }
+    const styled = both("bg-red-500", lightTheme, { background: { type: "linear", to: "left", stops: ["#ff0000", "#0000ff"] } });
+    expect(typeof styled.gradient).toBe("object");
+    expect(styled.div).toEqual(styled.gradient);
+    expect([styled.window, styled.root]).toEqual([lightTheme.colors.background, lightTheme.colors.background]);
+    // A colour class still colours the window.
+    expect(both("bg-red-500")).toEqual({ window: "#fb2c36", root: "#fb2c36", gradient: undefined, div: "#fb2c36" });
+  });
+
+  test("a gradient on a see-through Window, or one written as CSS, paints over the colour the Window has without one", () => {
+    const paint = (props: Record<string, unknown>) => {
+      const { window, root } = compileTree(<Window theme={lightTheme} {...props}><div /></Window>).document;
+      return { window: window.background, root: root.style.background, layers: root.style.backgroundLayers };
+    };
+    for (const backdrop of ["transparent", "mica", "blur", { material: "acrylic" }]) {
+      const own = paint({ backdrop });
+      expect(own).toEqual({ window: "#fafafa00", root: "#fafafa00", layers: undefined });
+      expect(paint({ backdrop, className: "bg-gradient-to-b from-black/60 to-transparent" }))
+        .toEqual({ ...own, layers: [{ type: "linear", to: "bottom", stops: [{ color: "#00000099", offset: 0 }, { color: "#00000000", offset: 1 }] }] });
+    }
+    const css: Style["backgroundLayers"] = [{ type: "linear", to: "right", stops: [{ color: "#ff0000" }, { color: "#0000ff" }] }];
+    expect(paint({ className: "bg-[linear-gradient(to_right,red,blue)]" })).toEqual({ window: "#fafafa", root: "#fafafa", layers: css });
+    expect(paint({ style: { background: "linear-gradient(to right, red, blue)" } })).toEqual({ window: "#fafafa", root: "#fafafa", layers: css });
+    expect(paint({ backdrop: "blur", style: { background: "linear-gradient(to right, red, blue)" } })).toEqual({ window: "#fafafa00", root: "#fafafa00", layers: css });
+    // CSS layers over a colour: that colour is the window's.
+    expect(paint({ style: { background: "linear-gradient(to right, red, blue), #00ff00" } })).toEqual({ window: "#00ff00", root: "#00ff00", layers: css });
+  });
+
+  test("a state's background takes the place of a Window's gradient, as on a div", () => {
+    const G = "bg-gradient-to-b from-blue-500 to-blue-500";
+    const blue: NonNullable<Style["backgroundLayers"]>[number] = { type: "linear", to: "bottom", stops: [{ color: "#2b7fff", offset: 0 }, { color: "#2b7fff", offset: 1 }] };
+    const root = (className: string, style?: Style) => compileTree(<Window theme={lightTheme} className={className} style={style}><div /></Window>).document.root.style;
+    // A gradient state paints over the window's own colour, as the base does.
+    expect(root(`${G} hover:from-red-500`).hover)
+      .toEqual({ background: "#fafafa", backgroundLayers: [{ type: "linear", to: "bottom", stops: [{ color: "#fb2c36", offset: 0 }, { color: "#00000000", offset: 1 }] }] });
+    // A colour state hides the gradient with an empty list, and keeps the layers above it.
+    expect(root(`${G} hover:bg-red-500`).hover).toEqual({ background: "#fb2c36", backgroundLayers: [] });
+    expect(root(`${G} inactive:bg-red-500`).inactive).toEqual({ background: "#fb2c36", backgroundLayers: [] });
+    expect(root(G, { backgroundLayers: ["#00ff0080"], hover: { background: "#ff0000" } }).hover).toEqual({ background: "#ff0000", backgroundLayers: ["#00ff0080"] });
+    // Layers alone lie over the gradient.
+    expect(root(G, { active: { backgroundLayers: ["#ff000080"] } }).active).toEqual({ backgroundLayers: ["#ff000080", blue] });
+    // The class's cached state style is not the Window's.
+    expect(compileTree(<Window theme={lightTheme}><div id="box" className={`${G} hover:bg-red-500`} /></Window>).nodes.get("box")!.style.hover).toEqual({ background: "#fb2c36" });
+    // A Window of one colour keeps its states as written.
+    expect(root("bg-red-500 hover:bg-blue-500").hover).toEqual({ background: "#2b7fff" });
   });
 
   test("a variant's filter functions add to the element's, as Tailwind's filter variables do", () => {

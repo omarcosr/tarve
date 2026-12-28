@@ -6,6 +6,10 @@ import { NodeSetsCommand } from "./node-sets";
 /** The committed tree plus the individual node values changed by native input. */
 export interface ShadowTree extends Pick<CompiledTree, "document" | "nodes"> {
   edits?: Map<string, NativeNode>;
+  /** Each field's count of the user's edits at the last `change` the app saw (`NativeNode.seenEdits`), and the `gen` of the shadow it reached. */
+  counts?: Map<string, { edits: number; gen: number | undefined }>;
+  /** Tells a shadow from the one it replaced (`nativeShadow`). */
+  gen?: number;
 }
 
 export function shadowNode(shadow: ShadowTree, id: string): NativeNode | undefined {
@@ -21,9 +25,29 @@ export function editShadowNode(shadow: ShadowTree, id: string, changes: Pick<Nat
   (shadow.edits ??= new Map()).set(id, { ...node, ...changes });
 }
 
+/** A field's `change` with native's count of the user's edits reached the app: what it sends next answers it. */
+export function answerEdit(shadow: ShadowTree, id: string, edits: number): void {
+  const counts = shadow.counts ??= new Map();
+  const count = counts.get(id);
+  if (count) {
+    count.edits = edits;
+    count.gen = shadow.gen;
+  } else counts.set(id, { edits, gen: shadow.gen });
+}
+
 export function nativeShadow(tree: CompiledTree, previous?: ShadowTree): ShadowTree {
   const shadow: ShadowTree = { document: tree.document, nodes: tree.nodes };
   if (!previous) return shadow;
+  shadow.gen = (previous.gen ?? 0) + 1;
+  // The counts go on to the shadow that replaces previous, less the fields that went.
+  const counts = previous.counts;
+  if (counts) {
+    shadow.counts = counts;
+    for (const id of counts.keys()) {
+      const kind = tree.nodes.get(id)?.kind;
+      if (kind !== "input" && kind !== "textarea") counts.delete(id);
+    }
+  }
   const carry = (id: string, node: NativeNode) => {
     // An uncontrolled field (no `value` prop) keeps the text native has.
     if ((node.kind === "input" || node.kind === "textarea") && node.value === undefined) {
@@ -43,7 +67,7 @@ export function nativeShadow(tree: CompiledTree, previous?: ShadowTree): ShadowT
 /** The smallest native command that turns `previous` into `next`; undefined when nothing changed. */
 export function reconciliationCommand(previous: ShadowTree, next: CompiledTree): NativeCommand | undefined {
   const diff = diffTree(previous, next, carried, undefined, previous.edits);
-  return diff === null ? { type: "update", root: next.document.root } : commandOf(diff);
+  return diff === null ? updateOf(previous, next) : commandOf(diff, previous);
 }
 
 /** The `setNodes` of the texts a diff sets in place, made at the first one. */
@@ -62,17 +86,47 @@ class TextSets implements TextSink {
 export function reconciliationCommands(previous: ShadowTree, next: CompiledTree): { command: NativeCommand | undefined; texts: NodeSetsCommand | undefined } {
   const texts = new TextSets();
   const diff = diffTree(previous, next, carried, texts, previous.edits);
-  if (diff === null) return { command: { type: "update", root: next.document.root }, texts: undefined };
-  return { command: commandOf(diff), texts: texts.command };
+  if (diff === null) return { command: updateOf(previous, next), texts: undefined };
+  return { command: commandOf(diff, previous), texts: texts.command };
 }
 
 const carried = (old: NativeNode, node: NativeNode): boolean => carriedFrom.get(old) === node;
 
-function commandOf(diff: TreeDiff): NativeCommand | undefined {
+function commandOf(diff: TreeDiff, previous: ShadowTree): NativeCommand | undefined {
+  const patches = diff.patches;
+  if (previous.counts) for (let index = 0; index < patches.length; index++) patches[index] = seen(previous, patches[index]!);
   if (diff.creates.length === 0 && diff.children.length === 0 && diff.removes.length === 0) {
-    return diff.patches.length === 0 ? undefined : { type: "patch", nodes: diff.patches };
+    return patches.length === 0 ? undefined : { type: "patch", nodes: patches };
   }
   return { type: "mutate", mutations: treeMutations(diff) };
+}
+
+/**
+ * A field's node as it goes to native: with the count of the user's edits the app saw when its value
+ * answers a `change`, or is the one native shows sent again, so that native keeps what the user
+ * typed since (native/src/tree.rs `reconcile_node`). A value of the app's own goes without it and wins.
+ */
+function seen(previous: ShadowTree, node: NativeNode): NativeNode {
+  const count = previous.counts!.get(node.id);
+  return count !== undefined && goesWith(previous, node, count.gen) ? { ...node, seenEdits: count.edits } : node;
+}
+
+/** Whether `node` goes with the count of a change that reached the shadow numbered `gen`. */
+function goesWith(previous: ShadowTree, node: NativeNode, gen: number | undefined): boolean {
+  return node.value !== undefined && (gen === previous.gen || node.value === shadowNode(previous, node.id)?.value);
+}
+
+/** A full `update`: the tree as compiled, and `seen`'s counts of its fields by id, looked up field by field. */
+function updateOf(previous: ShadowTree, next: CompiledTree): NativeCommand {
+  const root = next.document.root;
+  let seenEditsById: Record<string, number> | undefined;
+  if (previous.counts) {
+    for (const [id, count] of previous.counts) {
+      const node = next.nodes.get(id);
+      if (node !== undefined && goesWith(previous, node, count.gen)) (seenEditsById ??= {})[id] = count.edits;
+    }
+  }
+  return seenEditsById ? { type: "update", root, seenEditsById } : { type: "update", root };
 }
 
 /** The window options a render changed that native takes as commands (it set them at creation). */

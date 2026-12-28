@@ -89,16 +89,16 @@ impl Tree {
         let ends = focused.and_then(|id| self.accessibility_text_selection(id));
         let (anchor, focus) = ends.unwrap_or((0, 0));
         let target = focused.filter(|_| ends.is_some());
-        let mut answer = json!({
-            "type":"selection", "requestId":request_id, "target":target, "anchor":anchor, "focus":focus
-        });
-        if let Some((start, end, direction)) = focused.and_then(|id| self.text_selection(id)) {
-            let fields = answer.as_object_mut().expect("an object");
-            fields.insert("start".into(), start.into());
-            fields.insert("end".into(), end.into());
-            fields.insert("direction".into(), json!(direction));
-        }
-        Event::Json(answer)
+        let selection = focused.and_then(|id| self.text_selection(id));
+        Event::Selection(crate::event::SelectionAnswer {
+            anchor,
+            direction: selection.map(|(_, _, direction)| direction),
+            end: selection.map(|(_, end, _)| end),
+            focus,
+            request_id: request_id.to_string(),
+            start: selection.map(|(start, _, _)| start),
+            target: target.map(str::to_string),
+        })
     }
 
     /// DOM `setSelectionRange`: selects `start..end` (UTF-16 offsets, clamped; a start past the
@@ -366,9 +366,14 @@ impl Tree {
         }
         let id = id.to_string();
         if let Some((start, end, direction)) = self.text_selection(&id) {
-            self.pending_interaction_events.push(json_event!({
-                "type":"selectionChange", "id":id, "start":start, "end":end, "direction":direction
-            }));
+            self.pending_interaction_events.push(Event::SelectionChange(
+                crate::event::SelectionChange {
+                    direction,
+                    end,
+                    id: id.to_string(),
+                    start,
+                },
+            ));
         }
     }
 

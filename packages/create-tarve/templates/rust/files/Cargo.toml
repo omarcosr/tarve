@@ -1,0 +1,46 @@
+[package]
+name = "__CRATE_NAME__"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# What tarve build, package and release read (no package.json needed): the keys of package.json's
+# "tarve" field (name, appId, icon, publisher, copyright, protocols, fileTypes, installer, linux,
+# windows); version, description and authors come from [package] above.
+[package.metadata.tarve]
+name = "__APP_TITLE__"
+# appId = "Company.App"
+# icon = "assets/icon.png"
+# publisher = "Company"
+
+# Uncomment for a Windows setup (tarve package --format setup); all Windows builds then carry it.
+# [package.metadata.tarve.installer]
+
+[dependencies]
+# Tarve's crates are not on crates.io. Heavy subsystems and tarve::updates are off unless turned on here:
+# features = ["syntax", "markdown", "net", "media", "scene3d", "updates"]
+tarve = __TARVE_DEPENDENCY__
+
+# The app is a workspace of its own: Cargo reads [patch] only from the workspace it builds.
+[workspace]
+
+# Tarve's native runtime builds on patched copies of these crates (its native/Cargo.toml
+# [patch.crates-io]); Cargo applies a dependency's patches only from the app's workspace.
+[patch.crates-io]
+__TARVE_PATCHES__
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+# One executable: fat LTO across the app and the runtime, stripped.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# TARVE_NATIVE_PROFILE=release-dev tarve build: thin LTO, a faster optimized build (for local runs).
+[profile.release-dev]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

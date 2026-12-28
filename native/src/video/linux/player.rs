@@ -252,29 +252,30 @@ impl Player {
         true
     }
 
-    pub(super) fn event(&self, id: &str, name: &str) -> Value {
+    pub(super) fn event(&self, id: &str, name: &str) -> Event {
+        Event::Media(self.state(id, name))
+    }
+
+    pub(super) fn state(&self, id: &str, name: &str) -> MediaState {
         let duration = self.query(true);
-        let mut event = json!({
-            "type": "media",
-            "id": id,
-            "event": name,
-            "time": self.query(false).unwrap_or(0.0),
-            "duration": duration,
-            "paused": !self.playing,
-            "videoWidth": self.size.0,
-            "videoHeight": self.size.1,
-        });
-        if let Some(buffered) = duration.and_then(|duration| self.buffered(duration)) {
-            event["buffered"] = json!(buffered);
-        }
+        let mut state = MediaState::new(
+            id,
+            name,
+            self.query(false).unwrap_or(0.0),
+            duration,
+            !self.playing,
+        );
+        state.video_width = Some(self.size.0);
+        state.video_height = Some(self.size.1);
+        state.buffered = duration.and_then(|duration| self.buffered(duration));
         if name == "loadedmetadata" {
-            event["filename"] = json!(self.filename());
+            state.filename = Some(self.filename());
         }
-        event
+        state
     }
 
     /// playbin's audio streams (`n-audio`), the playing one (`current-audio`) enabled.
-    pub(super) fn audio_tracks(&self) -> Value {
+    pub(super) fn audio_tracks(&self) -> Vec<MediaTrack> {
         let (mut count, mut current): (c_int, c_int) = (0, -1);
         unsafe {
             (self.gst.g_object_get)(
@@ -290,15 +291,17 @@ impl Player {
             .audio_track
             .filter(|index| *index < count)
             .unwrap_or(current);
-        Value::Array(
-            (0..count.max(0))
-                .map(|index| {
-                    let (title, language) = self.stream_tags(c"get-audio-tags", index);
-                    let label = if title.is_empty() { format!("Audio {}", index + 1) } else { title };
-                    json!({"id": index, "label": label, "language": language, "enabled": index == current.max(0)})
-                })
-                .collect(),
-        )
+        (0..count.max(0))
+            .map(|index| {
+                let (title, language) = self.stream_tags(c"get-audio-tags", index);
+                let label = if title.is_empty() {
+                    format!("Audio {}", index + 1)
+                } else {
+                    title
+                };
+                track(index, label, language, index == current.max(0))
+            })
+            .collect()
     }
 
     /// The title and language code playbin read from stream `index` (`get-audio-tags`,
@@ -335,7 +338,7 @@ impl Player {
     }
 
     /// playbin's text streams (`n-text`), the one shown enabled while the text flag is on.
-    pub(super) fn text_tracks(&self) -> Value {
+    pub(super) fn text_tracks(&self) -> Vec<MediaTrack> {
         let (mut count, mut current, mut flags): (c_int, c_int, c_int) = (0, -1, 0);
         unsafe {
             (self.gst.g_object_get)(
@@ -350,15 +353,17 @@ impl Player {
             );
         }
         let showing = flags & PLAY_FLAG_TEXT != 0;
-        Value::Array(
-            (0..count.max(0))
-                .map(|index| {
-                    let (title, language) = self.stream_tags(c"get-text-tags", index);
-                    let label = if title.is_empty() { format!("Subtitles {}", index + 1) } else { title };
-                    json!({"id": index, "label": label, "language": language, "enabled": showing && index == current})
-                })
-                .collect(),
-        )
+        (0..count.max(0))
+            .map(|index| {
+                let (title, language) = self.stream_tags(c"get-text-tags", index);
+                let label = if title.is_empty() {
+                    format!("Subtitles {}", index + 1)
+                } else {
+                    title
+                };
+                track(index, label, language, showing && index == current)
+            })
+            .collect()
     }
 
     /// Shows text stream `index` (playbin draws it over the picture) or none.
@@ -438,7 +443,7 @@ impl Player {
     }
 
     /// Bus messages since the last call, as media events.
-    pub(super) fn messages(&mut self, id: &str, out: &mut Vec<Value>) -> Result<(), String> {
+    pub(super) fn messages(&mut self, id: &str, out: &mut Vec<Event>) -> Result<(), String> {
         if !self.signal.message.swap(false, Ordering::AcqRel) {
             return Ok(());
         }

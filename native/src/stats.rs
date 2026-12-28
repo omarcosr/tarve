@@ -2,7 +2,7 @@
 //! (percentiles over the recent frames) and the process memory at each
 //! startup stage. Always on: a sample is two clock reads and an `f32`.
 
-use serde_json::{Value, json};
+use crate::event::{FramePhases, MemoryReading, MemoryReport, MemoryStage, SampleSummary};
 use std::collections::VecDeque;
 
 /// Samples kept per phase: ten seconds of frames at 60 Hz.
@@ -19,7 +19,7 @@ impl Samples {
         self.0.push_back(ms as f32);
     }
 
-    pub(crate) fn summary(&self) -> Value {
+    pub(crate) fn summary(&self) -> SampleSummary {
         let mut sorted: Vec<f32> = self.0.iter().copied().collect();
         sorted.sort_by(f32::total_cmp);
         let at = |q: f64| -> f64 {
@@ -29,13 +29,13 @@ impl Samples {
             let index = ((sorted.len() as f64 * q).ceil() as usize).clamp(1, sorted.len()) - 1;
             round(f64::from(sorted[index]))
         };
-        json!({
-            "count": sorted.len(),
-            "p50": at(0.50),
-            "p95": at(0.95),
-            "p99": at(0.99),
-            "max": sorted.last().map_or(0.0, |max| round(f64::from(*max))),
-        })
+        SampleSummary {
+            count: sorted.len(),
+            max: sorted.last().map_or(0.0, |max| round(f64::from(*max))),
+            p50: at(0.50),
+            p95: at(0.95),
+            p99: at(0.99),
+        }
     }
 }
 
@@ -64,17 +64,20 @@ pub(crate) struct FrameStats {
 }
 
 impl FrameStats {
-    pub(crate) fn summary(&self) -> Value {
-        json!({
-            "apply": self.apply.summary(),
-            "layout": self.layout.summary(),
-            "scene": self.scene.summary(),
-            "paint": self.paint.summary(),
-            "present": self.present.summary(),
-            "frame": self.frame.summary(),
-            "gpu": self.gpu.summary(),
-            "eventWait": EVENT_WAIT.lock().unwrap_or_else(|p| p.into_inner()).summary(),
-        })
+    pub(crate) fn summary(&self) -> FramePhases {
+        FramePhases {
+            apply: self.apply.summary(),
+            event_wait: EVENT_WAIT
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .summary(),
+            frame: self.frame.summary(),
+            gpu: self.gpu.summary(),
+            layout: self.layout.summary(),
+            paint: self.paint.summary(),
+            present: self.present.summary(),
+            scene: self.scene.summary(),
+        }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -160,48 +163,55 @@ impl MemoryStages {
     }
 
     /// The stages and a current reading without the video memory (`with_video_memory` adds it).
-    pub(crate) fn summary(&self) -> Value {
-        json!({
-            "stages": self.0.iter().filter_map(|(label, memory, ms)| {
-                let mut stage = memory.as_ref()?.json();
-                stage["label"] = json!(label);
-                stage["ms"] = json!((ms * 100.0).round() / 100.0);
-                Some(stage)
-            }).collect::<Vec<_>>(),
-            "current": process_memory().map(|memory| {
-                let mut current = memory.json();
+    pub(crate) fn summary(&self) -> MemoryReport {
+        MemoryReport {
+            current: process_memory().map(|memory| MemoryReading {
                 // The native heap's live bytes, while TARVE_ALLOC_TRACE counts them.
                 #[cfg(feature = "mimalloc")]
-                if let Some(live) = crate::alloc_trace::live() {
-                    current["nativeLiveMb"] = json!((live as f64 / 1048576.0 * 10.0).round() / 10.0);
-                }
-                current
+                native_live_mb: crate::alloc_trace::live().map(|live| megabytes(live as f64)),
+                ..memory.reading()
             }),
-        })
+            stages: self
+                .0
+                .iter()
+                .filter_map(|(label, memory, ms)| {
+                    let reading = memory.as_ref()?.reading();
+                    Some(MemoryStage {
+                        label,
+                        ms: (ms * 100.0).round() / 100.0,
+                        private_mb: reading.private_mb,
+                        working_set_mb: reading.working_set_mb,
+                    })
+                })
+                .collect(),
+        }
     }
+}
+
+/// `bytes` in MB, to a tenth.
+fn megabytes(bytes: f64) -> f64 {
+    (bytes / 1048576.0 * 10.0).round() / 10.0
 }
 
 /// Hands `answer` a `MemoryStages::summary` with the video memory (`gpuMb`) in its current
 /// reading. The query (`process_video_memory`) blocks its caller for tens of milliseconds
 /// while the GPU is busy, so it runs on a thread of its own and the window's frames go on.
-pub(crate) fn with_video_memory<Q, A>(memory: Value, video_memory: Q, answer: A)
+pub(crate) fn with_video_memory<Q, A>(memory: MemoryReport, video_memory: Q, answer: A)
 where
     Q: FnOnce() -> Option<f64> + Send + 'static,
-    A: FnOnce(Value) + Send + 'static,
+    A: FnOnce(MemoryReport) + Send + 'static,
 {
-    let (start, started) = std::sync::mpsc::channel::<(Value, Q, A)>();
+    let (start, started) = std::sync::mpsc::channel::<(MemoryReport, Q, A)>();
     let spawned = std::thread::Builder::new()
         .name("tarve-stats".into())
         .spawn(move || {
             let Ok((mut memory, video_memory, answer)) = started.recv() else {
                 return;
             };
-            if let Some(current) = memory
-                .get_mut("current")
-                .filter(|current| current.is_object())
+            if let Some(current) = memory.current.as_mut()
                 && let Some(gpu) = video_memory()
             {
-                current["gpuMb"] = json!((gpu / 1048576.0 * 10.0).round() / 10.0);
+                current.gpu_mb = Some(megabytes(gpu));
             }
             answer(memory);
         });
@@ -223,11 +233,13 @@ pub(crate) struct ProcessMemory {
 }
 
 impl ProcessMemory {
-    fn json(self) -> Value {
-        json!({
-            "workingSetMb": (self.working_set / 1048576.0 * 10.0).round() / 10.0,
-            "privateMb": (self.private / 1048576.0 * 10.0).round() / 10.0,
-        })
+    fn reading(self) -> MemoryReading {
+        MemoryReading {
+            gpu_mb: None,
+            native_live_mb: None,
+            private_mb: megabytes(self.private),
+            working_set_mb: megabytes(self.working_set),
+        }
     }
 }
 
@@ -269,13 +281,12 @@ pub(crate) fn process_memory() -> Option<ProcessMemory> {
 #[cfg(target_os = "windows")]
 pub(crate) fn process_video_memory() -> Option<f64> {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-        IDXGIAdapter3, IDXGIFactory1,
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, IDXGIAdapter3,
     };
     use windows::core::Interface;
+    let factory = crate::system_dll::create_dxgi_factory().ok()?.ok()?;
     // SAFETY: plain DXGI factory/adapter queries; every COM object is released on drop.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let mut total = 0.0;
         let mut index = 0;
         while let Ok(adapter) = factory.EnumAdapters1(index) {
@@ -333,25 +344,20 @@ mod tests {
     #[test]
     fn samples_report_nearest_rank_percentiles_over_the_recent_window() {
         let mut samples = Samples::default();
-        assert_eq!(samples.summary()["count"], 0);
+        assert_eq!(samples.summary().count, 0);
         for ms in 1..=100 {
             samples.push(f64::from(ms));
         }
         let summary = samples.summary();
         assert_eq!(
-            (
-                summary["p50"].as_f64(),
-                summary["p95"].as_f64(),
-                summary["p99"].as_f64(),
-                summary["max"].as_f64()
-            ),
-            (Some(50.0), Some(95.0), Some(99.0), Some(100.0))
+            (summary.p50, summary.p95, summary.p99, summary.max),
+            (50.0, 95.0, 99.0, 100.0)
         );
         for _ in 0..CAPACITY {
             samples.push(1.0);
         }
-        assert_eq!(samples.summary()["max"].as_f64(), Some(1.0));
-        assert_eq!(samples.summary()["count"], CAPACITY);
+        assert_eq!(samples.summary().max, 1.0);
+        assert_eq!(samples.summary().count, CAPACITY);
     }
 
     #[test]
@@ -364,7 +370,15 @@ mod tests {
         // The window's thread: its request must return while the query still waits.
         std::thread::spawn(move || {
             with_video_memory(
-                json!({"stages": [], "current": {"workingSetMb": 12.5}}),
+                MemoryReport {
+                    current: Some(MemoryReading {
+                        gpu_mb: None,
+                        native_live_mb: None,
+                        private_mb: 10.0,
+                        working_set_mb: 12.5,
+                    }),
+                    stages: Vec::new(),
+                },
                 move || {
                     held.recv().ok()?;
                     Some(64.0 * 1048576.0)
@@ -386,8 +400,13 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("the answer once the query returns");
         assert_eq!(
-            memory["current"],
-            json!({"workingSetMb": 12.5, "gpuMb": 64.0})
+            memory.current,
+            Some(MemoryReading {
+                gpu_mb: Some(64.0),
+                native_live_mb: None,
+                private_mb: 10.0,
+                working_set_mb: 12.5,
+            })
         );
     }
 
@@ -401,8 +420,8 @@ mod tests {
             target_os = "linux",
             target_os = "android"
         )) {
-            assert!(summary["current"]["workingSetMb"].as_f64().unwrap() > 1.0);
-            assert_eq!(summary["stages"][0]["label"], "start");
+            assert!(summary.current.unwrap().working_set_mb > 1.0);
+            assert_eq!(summary.stages[0].label, "start");
         }
     }
 }

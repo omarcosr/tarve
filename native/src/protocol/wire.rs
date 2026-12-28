@@ -25,11 +25,17 @@
 //!
 //! Native still reads JSON (a frame never starts with `{`): the JSON fallback for debugging,
 //! devtools and hosts that write JSON (Go, the threadsafe bridge).
-use super::schema::{STYLE_SCHEMA, StyleKey};
-use super::{Command, Document, Node, NodeSet, NodeStyle, StyleSet, TreeMutation};
+use super::schema::{STYLE_SCHEMA, StyleKey, StyleValueKind};
+use super::{
+    Command, Document, Node, NodeSet, NodeStyle, StyleSet, StyleValue, TreeMutation,
+    value_from_json,
+};
+use field::{Field, de};
 use serde_json::{Map, Value};
-use std::borrow::Cow;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
+use tarve_style::Rgba;
+
+mod field;
 
 pub const MAGIC: [u8; 4] = *b"TVWB";
 pub const WIRE_VERSION: u16 = 2;
@@ -84,6 +90,12 @@ pub mod mutation {
 
 /// A node field outside `NODE_PROPS`: its name (string index) and value follow.
 pub const UNKNOWN_PROP: u8 = 255;
+/// `NodeExtra::seen_edits`, a node field outside `NODE_PROPS`: encoders send it by name, which a
+/// reader older than it skips (an id past its table would fail the frame).
+pub const SEEN_EDITS: &str = "seenEdits";
+/// An `UPDATE`'s `seenEdits` of fields in its tree, by id (`Node::set_seen_edits`): an object after
+/// the tree, sent only to a reader that counts edits (an older one refuses bytes past its tree).
+pub const SEEN_EDITS_BY_ID: &str = "seenEditsById";
 /// Flags of a `SET_NODES` record: style values follow, text follows.
 pub const SET_STYLE: u8 = 1;
 pub const SET_TEXT: u8 = 2;
@@ -100,11 +112,7 @@ const MAX_SHAPE: usize = 8;
 #[derive(Default)]
 pub struct NodeHandles(Vec<Arc<str>>);
 
-fn de<T: serde::de::DeserializeOwned>(value: Value, name: &str) -> Result<T, String> {
-    T::deserialize(value).map_err(|error| format!("Invalid {name}: {error}"))
-}
-
-/// Sets a node field from its JSON value: one of the node's own (`node`), of its
+/// Sets a node field from its value in the frame: one of the node's own (`node`), of its
 /// `NodeExtra` (`extra`), or through its setter of the name (`named`).
 macro_rules! set_field {
     (node, $node:ident . $field:ident = $value:ident as $name:literal) => {
@@ -129,7 +137,7 @@ macro_rules! node_props {
         pub const NODE_PROPS: &[&str] = &[$($name),*];
 
         /// Sets the field of id `prop` as JSON would (`serde` checks the value's type).
-        fn set_prop(node: &mut Node, prop: u8, value: Value) -> Result<(), String> {
+        fn set_prop(node: &mut Node, prop: u8, value: Field<'_, '_>) -> Result<(), String> {
             let mut index = 0u8;
             $(
                 if prop == index {
@@ -195,7 +203,7 @@ node_props! {
     "keepFocus" => node keep_focus,
     "focusTarget" => node focus_target,
     "reportKeys" => node report_keys,
-    "scene3d" => extra scene3d,
+    "scene3d" => named set_scene3d,
     "canvas" => extra canvas,
     "pointerHandlers" => node pointer_handlers,
     "inert" => node inert,
@@ -285,6 +293,31 @@ fn number(value: f64) -> Value {
         Value::from(value as i64)
     } else {
         serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
+    }
+}
+
+/// A number as its JSON reads (`number`): one not finite is null, a whole one has no sign of zero.
+fn number_value(value: f64) -> StyleValue {
+    match number(value) {
+        Value::Number(number) => StyleValue::Number(number.as_f64().unwrap_or(f64::NAN)),
+        _ => StyleValue::Null,
+    }
+}
+
+/// A colour tag's `#rrggbb` / `#rrggbbaa` as `key` reads that text: a colour where the key types
+/// one exactly (an opaque `#rrggbbaa` stays text, as its typed form would write `#rrggbb`).
+fn colour_value(key: StyleKey, bytes: &[u8]) -> StyleValue {
+    let rgba = match *bytes {
+        [r, g, b] => Rgba::rgb(r, g, b),
+        [r, g, b, a] => Rgba::new(r, g, b, a),
+        _ => Rgba::TRANSPARENT,
+    };
+    if matches!(key.kind(), StyleValueKind::Color | StyleValueKind::Paint)
+        && (bytes.len() == 3 || rgba.a != 255)
+    {
+        StyleValue::Color(rgba)
+    } else {
+        value_from_json(key, &Value::String(hex_colour(bytes)))
     }
 }
 
@@ -500,6 +533,77 @@ impl<'a> Reader<'a> {
         Ok(map)
     }
 
+    /// A node's style in a style table: an object (keys outside the schema read and left out),
+    /// interned; any other value is no style, as JSON reads it.
+    fn node_style(&mut self) -> Result<NodeStyle, String> {
+        let start = self.at;
+        if self.u8()? == tag::OBJECT {
+            return Ok(super::style_table::from_entries(self.style_entries(0)?));
+        }
+        self.at = start;
+        self.value(None, 0)?;
+        Ok(NodeStyle::EMPTY)
+    }
+
+    /// A style object's entries after its tag, keys outside the schema read and left out.
+    fn style_entries(&mut self, depth: u32) -> Result<Vec<(StyleKey, StyleValue)>, String> {
+        let count = self.count(2)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            match self.key()? {
+                (_, Some(key)) => entries.push((key, self.style_value(key, depth + 1)?)),
+                (_, None) => {
+                    self.value(None, depth + 1)?;
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// `key`'s value as its JSON text reads (`value_from_json`): numbers, strings, colours, keywords
+    /// and nested styles straight from their tags; other objects and arrays through their JSON.
+    fn style_value(&mut self, key: StyleKey, depth: u32) -> Result<StyleValue, String> {
+        if depth > MAX_DEPTH {
+            return Err("Wire value exceeds the nesting limit".into());
+        }
+        let start = self.at;
+        Ok(match self.u8()? {
+            tag::NULL => StyleValue::Null,
+            tag::FALSE => StyleValue::Bool(false),
+            tag::TRUE => StyleValue::Bool(true),
+            tag::INT => {
+                let zigzag = self.varint()?;
+                StyleValue::Number(f64::from((zigzag >> 1) as i32 ^ -((zigzag & 1) as i32)))
+            }
+            tag::F32 => number_value(f64::from(f32::from_le_bytes(
+                self.take(4)?.try_into().map_err(|_| truncated())?,
+            ))),
+            tag::F64 => number_value(f64::from_le_bytes(
+                self.take(8)?.try_into().map_err(|_| truncated())?,
+            )),
+            tag::STRING => StyleValue::from_json_text(key, self.str()?),
+            tag::RGB => colour_value(key, self.take(3)?),
+            tag::RGBA => colour_value(key, self.take(4)?),
+            tag::ENUM => {
+                let index = self.u8()?;
+                if usize::from(index) >= key.values().len() {
+                    return Err(format!(
+                        "Wire enum value {index} is outside its key's values"
+                    ));
+                }
+                StyleValue::Keyword(index)
+            }
+            tag::OBJECT if key.is_nested() => {
+                StyleValue::Style(NodeStyle::from_typed(self.style_entries(depth)?))
+            }
+            tag::ARRAY | tag::OBJECT => {
+                self.at = start;
+                value_from_json(key, &self.value(Some(key), depth)?)
+            }
+            other => return Err(format!("Unknown wire value tag {other}")),
+        })
+    }
+
     /// An op's code and where its payload ends.
     fn op_header(&mut self) -> Result<(u8, usize), String> {
         let code = self.u8()?;
@@ -518,11 +622,21 @@ impl<'a> Reader<'a> {
         }
         let (code, end) = self.op_header()?;
         let command = match code {
-            op::UPDATE => self.tree(|reader, styles| {
-                Ok(Command::Update {
-                    root: Box::new(reader.node(styles, 0)?),
-                })
-            })?,
+            op::UPDATE => {
+                let mut root = self.tree(|reader, styles| reader.node(styles, 0))?;
+                // `seenEditsById` after the tree: what a reader older than it never gets.
+                if self.at < end {
+                    let field = Field {
+                        reader: self,
+                        key: None,
+                        depth: 0,
+                    };
+                    root.set_seen_edits(&de::<HashMap<String, u32>>(field, SEEN_EDITS_BY_ID)?);
+                }
+                Command::Update {
+                    root: Box::new(root),
+                }
+            }
             op::PATCH => self.tree(|reader, styles| {
                 let count = reader.count(4)?;
                 let mut nodes = Vec::with_capacity(count);
@@ -596,7 +710,7 @@ impl<'a> Reader<'a> {
         let count = self.count(1)?;
         let mut styles = Vec::with_capacity(count);
         for _ in 0..count {
-            styles.push(NodeStyle::new(self.value(None, 0)?));
+            styles.push(self.node_style()?);
         }
         let after = self.at;
         self.at = content;
@@ -625,18 +739,30 @@ impl<'a> Reader<'a> {
         };
         let mut node = Node::blank(id, kind, style);
         for _ in 0..self.u8()? {
-            let prop = self.u8()?;
+            let mut prop = self.u8()?;
             if prop == UNKNOWN_PROP {
                 // A field this reader knows, from an encoder whose key table predates it.
                 let name = self.str()?;
-                let known = NODE_PROPS.iter().position(|known| *known == name);
-                let value = self.value(None, depth)?;
-                if let Some(prop) = known {
-                    set_prop(&mut node, prop as u8, value)?;
+                if name == SEEN_EDITS {
+                    let value = Field {
+                        reader: self,
+                        key: None,
+                        depth,
+                    };
+                    node.extra_mut().seen_edits = de(value, SEEN_EDITS)?;
+                    continue;
                 }
-                continue;
+                let Some(known) = NODE_PROPS.iter().position(|known| *known == name) else {
+                    self.value(None, depth)?;
+                    continue;
+                };
+                prop = known as u8;
             }
-            let value = self.value(None, depth)?;
+            let value = Field {
+                reader: self,
+                key: None,
+                depth,
+            };
             set_prop(&mut node, prop, value)?;
         }
         node.shrink_extra();
@@ -652,12 +778,19 @@ impl<'a> Reader<'a> {
         let Value::Object(mut meta) = self.value(None, 0)? else {
             return Err("A wire document starts with its fields".into());
         };
-        // `root` comes after, in binary: a placeholder lets serde read the rest as JSON does.
+        // `root` comes after, in binary: a placeholder lets the rest read as a JSON document's
+        // does, through its text: the one reader of documents (and so of nodes) serde compiles.
         meta.insert(
             "root".into(),
             serde_json::json!({ "id": "", "kind": "view" }),
         );
-        let mut document = de::<Document>(Value::Object(meta), "document")?;
+        let text = serde_json::to_vec(&meta).map_err(|error| error.to_string())?;
+        let mut document: Document = serde_json::from_slice(&text).map_err(|error| {
+            format!(
+                "Invalid document: {}",
+                super::decode::without_position(&error)
+            )
+        })?;
         document.root = self.tree(|reader, styles| reader.node(styles, 0))?;
         Ok(document)
     }
@@ -687,12 +820,10 @@ impl<'a> Reader<'a> {
             if shape_len > MAX_SHAPE {
                 return Err("A wire node set shape has too many keys".into());
             }
-            let mut shape = [""; MAX_SHAPE];
-            for name in &mut shape[..shape_len] {
-                *name = STYLE_SCHEMA
-                    .get(usize::from(self.u8()?).wrapping_sub(1))
-                    .ok_or("Unknown style key in a wire node set shape")?
-                    .name;
+            let mut shape = [StyleKey::Glass; MAX_SHAPE];
+            for key in &mut shape[..shape_len] {
+                *key = StyleKey::from_index(usize::from(self.u8()?).wrapping_sub(1))
+                    .ok_or("Unknown style key in a wire node set shape")?;
             }
             // Ids this frame declares join the table once it has read through.
             let known: &[Arc<str>] = if mode & SETS_RESET != 0 {
@@ -723,10 +854,10 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 let mut style = StyleSet::default();
-                for &name in &shape[..shape_len] {
+                for &key in &shape[..shape_len] {
                     let value =
                         f64::from_le_bytes(self.take(8)?.try_into().map_err(|_| truncated())?);
-                    style.insert(Cow::Borrowed(name), number(value));
+                    style.insert(key, number_value(value));
                 }
                 nodes.push(NodeSet {
                     id,
@@ -760,13 +891,16 @@ impl<'a> Reader<'a> {
             let entries = self.count(2)?;
             let mut style = StyleSet::default();
             for _ in 0..entries {
-                let (name, key) = self.key()?;
-                let value = self.value(key, 0)?;
-                let name = match key {
-                    Some(key) => Cow::Borrowed(key.name()),
-                    None => Cow::Owned(name.to_owned()),
-                };
-                style.insert(name, value);
+                match self.key()? {
+                    (_, Some(key)) => {
+                        let value = self.style_value(key, 0)?;
+                        style.insert(key, value);
+                    }
+                    // A key outside the schema: nothing native reads.
+                    (_, None) => {
+                        self.value(None, 0)?;
+                    }
+                }
             }
             set.style = Some(style);
         }

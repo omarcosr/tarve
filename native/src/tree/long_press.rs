@@ -39,7 +39,7 @@ impl Tree {
             return vec![];
         }
         self.long_press.pressed = Some(id.clone());
-        vec![json!({"type":"longPress", "id":id}).into()]
+        vec![Event::LongPress(Target::new(id))]
     }
     /// A new press (`pressed` is set): it may become a long press.
     pub(super) fn long_press_down(&mut self) {
@@ -105,7 +105,7 @@ impl Tree {
                 self.pressed = None;
                 self.dirty.paint = true;
                 self.dirty.full_paint = true;
-                vec![json!({"type":"dragCancel", "id":drag.id}).into()]
+                vec![Event::DragCancel(Target::new(drag.id))]
             }
             _ => vec![],
         }

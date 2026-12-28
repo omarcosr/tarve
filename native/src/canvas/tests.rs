@@ -848,6 +848,39 @@ fn a_bitmap_handle_draws_the_pixels_held_under_it_when_the_payload_was_read() {
 }
 
 #[test]
+fn a_canvas_snapshot_fills_the_image_reserved_for_it_after_the_canvas_s_lists_so_far() {
+    use crate::tree::offscreen;
+    // A Rust app's snapshot of a `<canvas>` (a pattern of it): an image it reserved, which the
+    // window fills in command order.
+    let mut red = List::new(60, 40);
+    red.fill_rect(rgba(255, 0, 0, 255), 0.0, 0.0, 60.0, 40.0);
+    let mut tree = tree_with(&red);
+    let image = offscreen::reserve();
+    let mut list = List::new(4, 4);
+    list.image(0, 0.0, 0.0, 4.0, 4.0);
+    let images = format!(r#"[{{"bitmap":{image}}}]"#);
+    let bitmap = offscreen::create(4, 4).unwrap();
+    // Never filled (its window closed first): it draws nothing.
+    offscreen::draw(bitmap, &list.0, images.as_bytes()).unwrap();
+    assert_eq!(offscreen::read(bitmap, 1, 1, 1, 1).unwrap(), [0, 0, 0, 0]);
+    tree.snapshot_canvas("c", image).unwrap();
+    offscreen::draw(bitmap, &list.0, images.as_bytes()).unwrap();
+    assert_eq!(
+        offscreen::read(bitmap, 1, 1, 1, 1).unwrap(),
+        [255, 0, 0, 255]
+    );
+    let missing = offscreen::reserve();
+    assert!(tree.snapshot_canvas("nope", missing).is_err());
+    assert!(offscreen::release(missing) && offscreen::release(image));
+    let error = offscreen::draw(bitmap, &list.0, images.as_bytes()).unwrap_err();
+    assert!(
+        error.contains(&format!("No canvas bitmap {image}")),
+        "{error}"
+    );
+    assert!(offscreen::release(bitmap));
+}
+
+#[test]
 fn an_offscreen_bitmap_drawn_on_itself_each_step_draws_itself_as_it_was_before_the_step() {
     use crate::tree::offscreen;
     // A 20×1 shift register: each step draws the bitmap 1 px right of itself, then the step's
@@ -1147,7 +1180,7 @@ fn an_op_reaching_from_the_bitmap_to_its_far_shadow_costs_what_of_each_reaches_i
     let mut list = List::new(60, 40);
     shadow(&mut list, rgba(255, 0, 0, 255), 8.0, 1.0e6, 0.0);
     list.fill_rect(rgba(0, 0, 255, 255), 5.0 - 1.0e6, 5.0, 1.0e6 + 15.0, 30.0);
-    let Ok(Op::Shadow(cast)) = CanvasList::new(list.bytes()).unwrap().ops().op() else {
+    let Ok(Op::Shadow(cast)) = CanvasList::new(list.bytes()).unwrap().words().op() else {
         panic!("the list starts with its shadow");
     };
     let effects = effects::Effects {

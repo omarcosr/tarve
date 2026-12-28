@@ -1,8 +1,9 @@
-//! What native tells the app: an event as JSON, or one of the frequent input and layout events
-//! (`Frequent`) as its fields, built without a `serde_json::Value`. Every event goes out as the
-//! JSON it always was, byte for byte (the Go and C hosts read it); a host that asks for records
-//! (`binaryEvents` in the start document: the JS bridge, packages/core/src/bridge/events.ts)
-//! gets the frequent ones as binary records instead.
+//! What native tells the app, as Rust values: a Rust app (`crate::host`) gets them as they are;
+//! every other host gets each as the JSON it always was, byte for byte (the Go and C hosts read
+//! it), written straight from its fields without a `serde_json::Value` (`json`). A host that asks
+//! for records (`binaryEvents` in the start document: the JS bridge,
+//! packages/core/src/bridge/events.ts) gets the frequent input and layout events (`Frequent`) as
+//! binary records instead.
 //!
 //! A record, little-endian, told from JSON by its first byte (JSON's is `{`):
 //!
@@ -19,26 +20,264 @@
 //! A reference names a slot of the reader's string table (`SLOTS`): `NONE` is null (or the main
 //! window), and `DEFINE` added says the string follows and goes into the slot. Ids repeat from
 //! event to event, so a record seldom carries one.
-use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::ser::{Serialize, SerializeStruct, Serializer};
+#[cfg(test)]
 use serde_json::Value;
 use std::sync::Arc;
 
+mod app;
+mod input;
+pub(crate) mod json;
+mod services;
+
+pub use app::*;
+pub use input::*;
+pub(crate) use json::Envelope;
+pub use services::*;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod services_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod typed_tests;
 
 /// `json!` for an event that is JSON.
+#[cfg(test)]
 macro_rules! json_event {
     ($($json:tt)+) => {
         $crate::event::Event::Json(serde_json::json!($($json)+))
     };
 }
+#[cfg(test)]
 pub(crate) use json_event;
 
+/// The typed events: those that say nothing but their `type`, then each variant's payload and the
+/// `type` its JSON has.
+macro_rules! events {
+    (
+        $($(#[$unit_meta:meta])* $unit:ident = $unit_kind:literal,)*
+        ;
+        $($(#[$meta:meta])* $variant:ident($payload:ty) = $kind:literal,)*
+    ) => {
+        /// An event of a window or of the app.
+        #[derive(Clone, Debug)]
+        #[non_exhaustive]
+        pub enum Event {
+            /// Input and layout events frequent enough to go out as records.
+            Frequent(Frequent),
+            $($(#[$unit_meta])* $unit,)*
+            $($(#[$meta])* $variant($payload),)*
+            /// Tests only: the JSON object an event is expected to be (`json_event!`).
+            #[cfg(test)]
+            Json(Value),
+        }
+
+        impl Event {
+            /// Its `type`.
+            pub fn kind(&self) -> &str {
+                match self {
+                    Self::Frequent(event) => event.kind(),
+                    $(Self::$unit => $unit_kind,)*
+                    $(Self::$variant(_) => $kind,)*
+                    #[cfg(test)]
+                    Self::Json(value) => value["type"].as_str().unwrap_or_default(),
+                }
+            }
+
+            /// Writes its JSON object with what `envelope` adds.
+            pub(crate) fn serialize_with<S: Serializer>(
+                &self,
+                envelope: Envelope<'_>,
+                serializer: S,
+            ) -> Result<S::Ok, S::Error> {
+                match self {
+                    Self::Frequent(event) => event.serialize_json(envelope, serializer),
+                    $(Self::$unit => json::Fields {
+                        serializer,
+                        kind: $unit_kind,
+                        envelope,
+                    }
+                    .serialize_unit_struct($unit_kind),)*
+                    $(Self::$variant(payload) => payload.serialize(json::Fields {
+                        serializer,
+                        kind: $kind,
+                        envelope,
+                    }),)*
+                    #[cfg(test)]
+                    Self::Json(Value::Object(fields)) => {
+                        let mut object =
+                            json::Object::new(serializer.serialize_map(None)?, None, envelope);
+                        for (key, value) in fields {
+                            object.entry(key, value)?;
+                        }
+                        object.end()
+                    }
+                    #[cfg(test)]
+                    Self::Json(value) => value.serialize(serializer),
+                }
+            }
+        }
+    };
+}
+
+events! {
+    /// The window closed (the main one: the app is done; `Host::join` next).
+    Closed = "closed",
+    /// Under `keepRunning`: no window of the app is open any more.
+    LastWindowClosed = "lastWindowClosed",
+    /// The user asked to close a window that intercepts it (`closeIntercept`).
+    CloseRequest = "closeRequest",
+    /// Nothing of the app shows: a good time to free what it holds (`Command::ReleaseMemory`).
+    Background = "background",
+    /// The session's end held for `sessionEndReady` ran out: the app is quit next.
+    SessionEndExpired = "sessionEndExpired",
+    ;
+    Click(Click) = "click",
+    PointerDown(PointerEvent) = "pointerDown",
+    PointerUp(PointerEvent) = "pointerUp",
+    PointerCancel(PointerEvent) = "pointerCancel",
+    DoubleClick(PointerEvent) = "doubleClick",
+    Wheel(WheelEvent) = "wheel",
+    Blur(Target) = "blur",
+    Focus(Target) = "focus",
+    PointerLeave(Target) = "pointerLeave",
+    Outside(Target) = "outside",
+    LongPress(Target) = "longPress",
+    DragCancel(Target) = "dragCancel",
+    Key(Key) = "key",
+    Hover(Hover) = "hover",
+    ValueChange(ValueChange) = "valueChange",
+    Change(TextValue) = "change",
+    Submit(TextValue) = "submit",
+    DragStart(DragStart) = "dragStart",
+    Drop(DragDrop) = "drop",
+    Escape(Escape) = "escape",
+    Context(Context) = "context",
+    MarkdownLink(MarkdownLink) = "markdownLink",
+    DiffToggleFile(DiffToggleFile) = "diffToggleFile",
+    DiffShowMore(DiffShowMore) = "diffShowMore",
+    DiffLineClick(DiffLineClick) = "diffLineClick",
+    Paste(Paste) = "paste",
+    TextInput(TextEntry) = "textInput",
+    FileDragEnter(FileDragEnter) = "fileDragEnter",
+    FileDragLeave(Target) = "fileDragLeave",
+    FileDrop(FileDrop) = "fileDrop",
+    DataDragEnter(DataDragEnter) = "dataDragEnter",
+    DataDragOver(DataDragOver) = "dataDragOver",
+    DataDragLeave(Target) = "dataDragLeave",
+    DataDrop(DataDrop) = "dataDrop",
+    TypeAhead(TypeAhead) = "typeAhead",
+    FocusEnter(FocusWithin) = "focusEnter",
+    FocusLeave(FocusWithin) = "focusLeave",
+    SelectionChange(SelectionChange) = "selectionChange",
+    TextCommand(TextCommand) = "textCommand",
+    Composition(Composition) = "composition",
+    MotionComplete(MotionComplete) = "motionComplete",
+    MotionSettled(MotionSettled) = "motionSettled",
+    ImageError(ImageError) = "imageError",
+    ImageLoad(ImageLoad) = "imageLoad",
+    VirtualListFocus(VirtualListFocus) = "virtualListFocus",
+    VirtualListLayout(VirtualListRows) = "virtualListLayout",
+    VirtualListScrollToItem(VirtualListScrollToItem) = "virtualListScrollToItem",
+    Highlight(Highlight) = "highlight",
+    AccessibleAction(AccessibleAction) = "accessibleAction",
+    Error(ErrorReport) = "error",
+    Ready(Ready) = "ready",
+    Frame(Frame) = "frame",
+    Fullscreen(Fullscreen) = "fullscreen",
+    WindowState(WindowState) = "windowState",
+    Zoom(Zoom) = "zoom",
+    WindowChange(WindowChange) = "windowChange",
+    WindowFocus(WindowFocus) = "windowFocus",
+    TransparencyEffects(TransparencyEffects) = "transparencyEffects",
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "Windows sends it"))]
+    Menu(MenuChoice) = "menu",
+    Keyboard(Keyboard) = "keyboard",
+    TextKey(TextKey) = "textKey",
+    Shortcut(Shortcut) = "shortcut",
+    SystemAppearance(SystemAppearance) = "systemAppearance",
+    SystemMedia(SystemMediaAction) = "systemMedia",
+    PopupMenu(PopupMenuAnswer) = "popupMenu",
+    CanvasPixels(CanvasPixels) = "canvasPixels",
+    Captured(Captured) = "captured",
+    MotionAdvanced(MotionAdvanced) = "motionAdvanced",
+    Selection(SelectionAnswer) = "selection",
+    DragOut(DragOut) = "dragOut",
+    Environment(Environment) = "environment",
+    Clipboard(ClipboardAnswer) = "clipboard",
+    ClipboardChange(ClipboardChange) = "clipboardChange",
+    FileDialog(FileDialogAnswer) = "fileDialog",
+    Share(ShareAnswer) = "share",
+    Screens(ScreensAnswer) = "screens",
+    ScreensChange(ScreensChange) = "screensChange",
+    ThumbnailButton(Target) = "thumbnailButton",
+    Location(LocationAnswer) = "location",
+    Position(PositionUpdate) = "position",
+    Authenticate(AuthenticateAnswer) = "authenticate",
+    Speech(SpeechEvent) = "speech",
+    Vibrate(RequestAnswer) = "vibrate",
+    HapticFeedback(HapticAnswer) = "hapticFeedback",
+    Orientation(RequestAnswer) = "orientation",
+    SystemBars(RequestAnswer) = "systemBars",
+    PickMedia(PickMediaAnswer) = "pickMedia",
+    ReadContent(BytesAnswer) = "readContent",
+    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "Android sends it"))]
+    SafeArea(SafeArea) = "safeArea",
+    KeepAlive(RequestAnswer) = "keepAlive",
+    SecureStore(BytesAnswer) = "secureStore",
+    ShowInFolder(RequestAnswer) = "showInFolder",
+    MoveToTrash(RequestAnswer) = "moveToTrash",
+    FileIcon(FileIconAnswer) = "fileIcon",
+    StandardDirectories(Box<DirectoriesAnswer>) = "standardDirectories",
+    GlobalHotkey(GlobalHotkeyAnswer) = "globalHotkey",
+    GlobalHotkeyPress(GlobalHotkeyPress) = "globalHotkeyPress",
+    JumpList(JumpListAnswer) = "jumpList",
+    MessageBox(MessageBoxAnswer) = "messageBox",
+    NotificationClick(NotificationClick) = "notificationClick",
+    TrayAvailability(TrayAvailability) = "trayAvailability",
+    Tray(TrayInput) = "tray",
+    TrayMenu(TrayMenuChoice) = "trayMenu",
+    TrayRect(TrayRectAnswer) = "trayRect",
+    TaskbarState(TaskbarStateAnswer) = "taskbarState",
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "Windows sends it"))]
+    AppBarChange(AppBarNotice) = "appBarChange",
+    Power(PowerState) = "power",
+    Battery(BatteryState) = "battery",
+    Network(NetworkState) = "network",
+    MemoryPressure(MemoryPressure) = "memoryPressure",
+    Locale(Box<LocaleState>) = "locale",
+    KeepAwake(RequestAnswer) = "keepAwake",
+    StartAtLogin(StartAtLoginAnswer) = "startAtLogin",
+    SessionEnd(SessionEnd) = "sessionEnd",
+    WebSignIn(WebSignInAnswer) = "webSignIn",
+    Permissions(PermissionsAnswer) = "permissions",
+    Media(MediaState) = "media",
+    MediaError(MediaError) = "media",
+    Scene(SceneEvent) = "scene",
+    Surface(SurfaceEvent) = "surface",
+    PluginEvent(PluginEvent) = "pluginEvent",
+    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "Android sends it"))]
+    Lifecycle(LifecycleChange) = "lifecycle",
+    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "Android sends it"))]
+    Open(OpenRequest) = "open",
+    #[cfg_attr(not(target_os = "android"), allow(dead_code, reason = "Android sends it"))]
+    ShareReceived(ShareReceived) = "shareReceived",
+    Layout(LayoutAnswer) = "layout",
+    Inspect(Box<InspectAnswer>) = "inspect",
+    Stats(Box<StatsAnswer>) = "stats",
+}
+
+/// An event as a Rust app gets it (`crate::host::start`'s handler).
 #[derive(Clone, Debug)]
-pub enum Event {
-    Json(Value),
-    /// With the window it comes from, unless that is the main one.
-    Frequent(Frequent, Option<Arc<str>>),
+#[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+pub struct HostEvent {
+    pub event: Event,
+    /// The window it comes from: `None` for the main one.
+    pub window: Option<Arc<str>>,
+    /// A release or key whose frame native holds until the app answers: with the update its
+    /// handlers made, or an empty `Command::Patch` when they changed nothing.
+    pub held: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,7 +329,7 @@ pub enum Frequent {
     },
 }
 
-/// A `pointer` event's modifier keys.
+/// A pointer event's modifier keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
     pub ctrl: bool,
@@ -106,6 +345,7 @@ pub enum PointerExtra {
     Wheel { delta_x: f64, delta_y: f64 },
 }
 
+#[cfg(test)]
 impl From<Value> for Event {
     fn from(value: Value) -> Self {
         Self::Json(value)
@@ -114,60 +354,46 @@ impl From<Value> for Event {
 
 impl From<Frequent> for Event {
     fn from(event: Frequent) -> Self {
-        Self::Frequent(event, None)
+        Self::Frequent(event)
+    }
+}
+
+/// An event with what its JSON adds to it.
+struct Enveloped<'a> {
+    event: &'a Event,
+    envelope: Envelope<'a>,
+}
+
+impl Serialize for Enveloped<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.event.serialize_with(self.envelope, serializer)
     }
 }
 
 impl Event {
-    /// Its `type`.
-    pub fn kind(&self) -> &str {
-        match self {
-            Self::Json(value) => value["type"].as_str().unwrap_or_default(),
-            Self::Frequent(event, _) => event.kind(),
-        }
-    }
-
-    /// Its fields, for an event that is JSON.
-    pub const fn json(&self) -> Option<&Value> {
-        match self {
-            Self::Json(value) => Some(value),
-            Self::Frequent(..) => None,
-        }
-    }
-
-    /// Its JSON object, to add fields to: a frequent event becomes JSON first.
-    pub fn as_object_mut(&mut self) -> Option<&mut serde_json::Map<String, Value>> {
-        if let Self::Frequent(..) = self {
-            *self = Self::Json(serde_json::to_value(&*self).expect("an event is JSON"));
-        }
-        match self {
-            Self::Json(value) => value.as_object_mut(),
-            Self::Frequent(..) => None,
-        }
-    }
-
-    /// Names the window it comes from (`"window"`).
-    pub fn set_window(&mut self, window: &Arc<str>) {
-        match self {
-            Self::Json(value) => {
-                if let Some(object) = value.as_object_mut() {
-                    object.insert("window".into(), Value::from(window.as_ref()));
-                }
-            }
-            Self::Frequent(_, slot) => *slot = Some(window.clone()),
-        }
-    }
-
     /// Relabels a `scroll` event's `source`.
     pub fn set_scroll_source(&mut self, to: &'static str) {
-        if let Self::Frequent(Frequent::Scroll { source, .. }, _) = self {
+        if let Self::Frequent(Frequent::Scroll { source, .. }) = self {
             *source = to;
         }
     }
 
-    /// The JSON a host gets: what `json!` and `to_string` gave for a frequent event too.
-    pub fn to_json(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("an event is JSON")
+    /// The JSON a host gets, with what `envelope` adds; bytes as handles for a host that takes
+    /// them so (`byte_handles`), else base64.
+    pub(crate) fn json_bytes(&self, envelope: Envelope<'_>, byte_handles: bool) -> Vec<u8> {
+        json::with_byte_handles(byte_handles, || {
+            serde_json::to_vec(&Enveloped {
+                event: self,
+                envelope,
+            })
+            .expect("an event is JSON")
+        })
+    }
+
+    /// The JSON a host gets for it from the main window.
+    #[cfg(test)]
+    pub(crate) fn to_json(&self) -> Vec<u8> {
+        self.json_bytes(Envelope::default(), false)
     }
 }
 
@@ -186,29 +412,22 @@ impl Frequent {
     /// Its JSON object, keys in the order a `json!` object writes them (sorted).
     fn serialize_json<S: Serializer>(
         &self,
-        window: Option<&str>,
+        envelope: Envelope<'_>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        let tag_window = |map: &mut S::SerializeMap| match window {
-            Some(window) => map.serialize_entry("window", window),
-            None => Ok(()),
-        };
+        let map = serializer.serialize_map(None)?;
+        let mut map = json::Object::new(map, Some(self.kind()), envelope);
         match self {
             Self::PointerMove { id, x, y } => {
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("type", "pointerMove")?;
-                tag_window(&mut map)?;
-                map.serialize_entry("x", x)?;
-                map.serialize_entry("y", y)?;
+                map.serialize_field("id", id)?;
+                map.serialize_field("x", x)?;
+                map.serialize_field("y", y)?;
             }
             Self::DragMove { id, x, y, over } => {
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("over", over)?;
-                map.serialize_entry("type", "dragMove")?;
-                tag_window(&mut map)?;
-                map.serialize_entry("x", x)?;
-                map.serialize_entry("y", y)?;
+                map.serialize_field("id", id)?;
+                map.serialize_field("over", over)?;
+                map.serialize_field("x", x)?;
+                map.serialize_field("y", y)?;
             }
             Self::Pointer {
                 phase,
@@ -218,23 +437,21 @@ impl Frequent {
                 keys,
                 extra,
             } => {
-                map.serialize_entry("altKey", &keys.alt)?;
+                map.serialize_field("altKey", &keys.alt)?;
                 if let PointerExtra::Button(button) = extra {
-                    map.serialize_entry("button", button)?;
+                    map.serialize_field("button", button)?;
                 }
-                map.serialize_entry("ctrlKey", &keys.ctrl)?;
+                map.serialize_field("ctrlKey", &keys.ctrl)?;
                 if let PointerExtra::Wheel { delta_x, delta_y } = extra {
-                    map.serialize_entry("deltaX", delta_x)?;
-                    map.serialize_entry("deltaY", delta_y)?;
+                    map.serialize_field("deltaX", delta_x)?;
+                    map.serialize_field("deltaY", delta_y)?;
                 }
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("metaKey", &keys.meta)?;
-                map.serialize_entry("phase", phase)?;
-                map.serialize_entry("shiftKey", &keys.shift)?;
-                map.serialize_entry("type", "pointer")?;
-                tag_window(&mut map)?;
-                map.serialize_entry("x", x)?;
-                map.serialize_entry("y", y)?;
+                map.serialize_field("id", id)?;
+                map.serialize_field("metaKey", &keys.meta)?;
+                map.serialize_field("phase", phase)?;
+                map.serialize_field("shiftKey", &keys.shift)?;
+                map.serialize_field("x", x)?;
+                map.serialize_field("y", y)?;
             }
             Self::Pinch {
                 id,
@@ -243,13 +460,11 @@ impl Frequent {
                 x,
                 y,
             } => {
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("phase", phase)?;
-                map.serialize_entry("scale", scale)?;
-                map.serialize_entry("type", "pinch")?;
-                tag_window(&mut map)?;
-                map.serialize_entry("x", x)?;
-                map.serialize_entry("y", y)?;
+                map.serialize_field("id", id)?;
+                map.serialize_field("phase", phase)?;
+                map.serialize_field("scale", scale)?;
+                map.serialize_field("x", x)?;
+                map.serialize_field("y", y)?;
             }
             Self::Scroll {
                 id,
@@ -261,16 +476,14 @@ impl Frequent {
                 max_y,
                 source,
             } => {
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("max", max)?;
-                map.serialize_entry("maxX", max_x)?;
-                map.serialize_entry("maxY", max_y)?;
-                map.serialize_entry("offset", offset)?;
-                map.serialize_entry("offsetX", offset_x)?;
-                map.serialize_entry("offsetY", offset_y)?;
-                map.serialize_entry("source", source)?;
-                map.serialize_entry("type", "scroll")?;
-                tag_window(&mut map)?;
+                map.serialize_field("id", id)?;
+                map.serialize_field("max", max)?;
+                map.serialize_field("maxX", max_x)?;
+                map.serialize_field("maxY", max_y)?;
+                map.serialize_field("offset", offset)?;
+                map.serialize_field("offsetX", offset_x)?;
+                map.serialize_field("offsetY", offset_y)?;
+                map.serialize_field("source", source)?;
             }
             Self::Size {
                 id,
@@ -281,39 +494,42 @@ impl Frequent {
                 border_width,
                 border_height,
             } => {
-                map.serialize_entry("borderHeight", border_height)?;
-                map.serialize_entry("borderWidth", border_width)?;
-                map.serialize_entry("height", height)?;
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("type", "size")?;
-                map.serialize_entry("width", width)?;
-                tag_window(&mut map)?;
-                map.serialize_entry("x", x)?;
-                map.serialize_entry("y", y)?;
+                map.serialize_field("borderHeight", border_height)?;
+                map.serialize_field("borderWidth", border_width)?;
+                map.serialize_field("height", height)?;
+                map.serialize_field("id", id)?;
+                map.serialize_field("width", width)?;
+                map.serialize_field("x", x)?;
+                map.serialize_field("y", y)?;
             }
         }
-        map.end()
+        SerializeStruct::end(map)
     }
 }
 
 impl Serialize for Event {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Json(value) => value.serialize(serializer),
-            Self::Frequent(event, window) => event.serialize_json(window.as_deref(), serializer),
-        }
+        self.serialize_with(Envelope::default(), serializer)
     }
 }
 
-/// Tests read an event's fields as they read a `Value`'s: a frequent event's from its JSON.
+/// Tests read an event's fields as they read a `Value`'s: a typed event's from its JSON.
 #[cfg(test)]
 impl std::ops::Index<&str> for Event {
     type Output = Value;
     fn index(&self, key: &str) -> &Value {
         match self {
             Self::Json(value) => &value[key],
-            Self::Frequent(..) => &Box::leak(Box::new(serde_json::to_value(self).unwrap()))[key],
+            _ => &Box::leak(Box::new(serde_json::to_value(self).unwrap()))[key],
         }
+    }
+}
+
+/// Tests print an event as its JSON.
+#[cfg(test)]
+impl std::fmt::Display for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&String::from_utf8_lossy(&self.to_json()))
     }
 }
 
@@ -324,6 +540,7 @@ impl PartialEq<Value> for Event {
     }
 }
 
+/// Tests compare events by their JSON: a typed event equals the `json_event!` it was.
 #[cfg(test)]
 impl PartialEq for Event {
     fn eq(&self, other: &Self) -> bool {

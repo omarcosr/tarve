@@ -225,7 +225,7 @@ fn list(items: Vec<Node>) -> Node {
 }
 
 fn animated_box(tree: &Tree, id: &str) -> Option<serde_json::Value> {
-    tree.snapshots()
+    tree.snapshots_json()
         .into_iter()
         .find(|node| node["id"] == id)
         .and_then(|node| node.get("animatedBox").cloned())
@@ -617,7 +617,7 @@ fn a_layout_node_moved_out_of_a_transformed_area_starts_where_it_showed() {
 }
 
 fn visible_y(tree: &Tree) -> f64 {
-    tree.snapshots()
+    tree.snapshots_json()
         .into_iter()
         .find(|node| node["id"] == "card")
         .unwrap()["y"]

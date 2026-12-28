@@ -165,7 +165,7 @@ pub(crate) enum Job {
 #[derive(Debug)]
 pub(crate) enum Data {
     Content(Content),
-    Image(Box<crate::protocol::ImageSource>),
+    Image(crate::protocol::SystemImage),
 }
 
 impl Job {
@@ -276,30 +276,36 @@ pub(crate) fn run(backend: &mut impl Backend, job: Job) -> Result<Option<Content
     backend.write(content, sensitive).map(|()| None)
 }
 
-/// The `clipboard` event answering `request_id`: what a read found (no field when nothing), the
-/// image's pixels as `bytes` makes them.
-pub(crate) fn answer(
-    request_id: &str,
-    result: Result<Option<Content>, Failure>,
-    bytes: &dyn Fn(&[u8]) -> serde_json::Value,
-) -> serde_json::Value {
-    let mut event = json!({"type":"clipboard", "requestId":request_id, "supported":true});
+/// The `clipboard` event answering `request_id`: what a read found (no field when nothing).
+pub(crate) fn answer(request_id: &str, result: Result<Option<Content>, Failure>) -> Event {
+    let mut answer = crate::event::ClipboardAnswer {
+        error: None,
+        files: None,
+        html: None,
+        image: None,
+        request_id: request_id.to_string(),
+        supported: true,
+        text: None,
+    };
     match result {
         Ok(None) => {}
-        Ok(Some(Content::Text(text))) => event["text"] = json!(text),
-        Ok(Some(Content::Html { html, .. })) => event["html"] = json!(html),
+        Ok(Some(Content::Text(text))) => answer.text = Some(text),
+        Ok(Some(Content::Html { html, .. })) => answer.html = Some(html),
         Ok(Some(Content::Image(image))) => {
-            event["image"] =
-                json!({"width":image.width, "height":image.height, "rgba":bytes(&image.rgba)});
+            answer.image = Some(crate::event::ImagePixels {
+                height: image.height,
+                rgba: image.rgba.into(),
+                width: image.width,
+            });
         }
-        Ok(Some(Content::Files(files))) => event["files"] = json!(files),
+        Ok(Some(Content::Files(files))) => answer.files = Some(files),
         Err(Failure::Unsupported(error)) => {
-            event["supported"] = json!(false);
-            event["error"] = json!(error);
+            answer.supported = false;
+            answer.error = Some(error);
         }
-        Err(Failure::Error(error)) => event["error"] = json!(error),
+        Err(Failure::Error(error)) => answer.error = Some(error),
     }
-    event
+    Event::Clipboard(answer)
 }
 
 /// Answers a request once it ran.
@@ -390,15 +396,19 @@ impl Backend for Arboard {
             Format::Text => found(self.0.get_text()).map(|text| text.map(Content::Text)),
             Format::Html => found(self.0.get().html())
                 .map(|html| html.map(|html| Content::Html { html, text: None })),
-            Format::Image => found(self.0.get_image()).map(|image| {
-                image.map(|image| {
-                    Content::Image(Image {
-                        width: image.width,
-                        height: image.height,
-                        rgba: image.bytes.into_owned(),
+            Format::Image => {
+                found((crate::image_codecs::full("clipboard image read")?
+                    .clipboard_image)(&mut self.0))
+                .map(|image| {
+                    image.map(|image| {
+                        Content::Image(Image {
+                            width: image.width,
+                            height: image.height,
+                            rgba: image.bytes.into_owned(),
+                        })
                     })
                 })
-            }),
+            }
             Format::Files => found(self.0.get().file_list())
                 .and_then(|paths| file_list(paths.unwrap_or_default())),
         }
@@ -412,11 +422,16 @@ impl Backend for Arboard {
         match content {
             Content::Text(text) => set.text(text),
             Content::Html { html, text } => set.html(html, text),
-            Content::Image(image) => set.image(arboard::ImageData {
-                width: image.width,
-                height: image.height,
-                bytes: image.rgba.into(),
-            }),
+            // A `SystemImage` installed the codecs.
+            Content::Image(image) => (crate::image_codecs::full("clipboard image write")?
+                .set_clipboard_image)(
+                set,
+                arboard::ImageData {
+                    width: image.width,
+                    height: image.height,
+                    bytes: image.rgba.into(),
+                },
+            ),
             Content::Files(files) => set.file_list(&files),
         }
         .map_err(|error| error.to_string())
@@ -605,8 +620,7 @@ impl App {
         let events = self.events.clone();
         let request_id = request.request_id.clone();
         let reply: Reply = Box::new(move |result| {
-            let event = answer(&request_id, result, &|bytes| events.bytes_value(bytes));
-            events.push(event);
+            events.push(answer(&request_id, result));
         });
         let job = match job(request) {
             Ok(job) => job,
@@ -634,16 +648,19 @@ impl App {
         }
         let events = self.events.clone();
         let notify = Box::new(move |change: Result<(), &str>| {
-            events.push(match change {
-                Ok(()) => json!({"type":"clipboardChange", "supported":true}),
-                Err(error) => json!({"type":"clipboardChange", "supported":false, "error":error}),
-            });
+            events.push(Event::ClipboardChange(crate::event::ClipboardChange {
+                error: change.err().map(str::to_string),
+                supported: change.is_ok(),
+            }));
         });
         match watch::watch(notify) {
             Ok(watch) => self.clipboard_watch = Some(watch),
             Err(error) => self
                 .events
-                .push(json!({"type":"clipboardChange", "supported":false, "error":error})),
+                .push(Event::ClipboardChange(crate::event::ClipboardChange {
+                    error: Some(error),
+                    supported: false,
+                })),
         }
     }
 }
@@ -670,11 +687,7 @@ impl App {
             };
             match self.tree.clipboard_edit(action, &mut clipboard) {
                 Some(events) => events,
-                None => self
-                    .rich_paste(&mut clipboard)
-                    .into_iter()
-                    .map(Event::from)
-                    .collect(),
+                None => self.rich_paste(&mut clipboard).into_iter().collect(),
             }
         }
     }
@@ -695,17 +708,25 @@ impl App {
     /// Clipboard payloads without text (file lists, bitmaps) are forwarded to
     /// the focused node as a `paste` event instead of being dropped.
     #[cfg(not(target_os = "android"))]
-    fn rich_paste(&self, clipboard: &mut arboard::Clipboard) -> Vec<serde_json::Value> {
-        let Some(id) = self.tree.focused.clone() else {
-            return vec![];
+    fn rich_paste(&self, clipboard: &mut arboard::Clipboard) -> Option<Event> {
+        let id = self.tree.focused.clone()?;
+        let paste = |files, image| {
+            Some(Event::Paste(crate::event::Paste {
+                files,
+                id,
+                image,
+                text: None,
+            }))
         };
         if let Ok(files) = clipboard.get().file_list() {
             let files = paste_files(files);
             if !files.is_empty() {
-                return vec![json!({"type":"paste", "id":id, "files":files})];
+                return paste(Some(files), None);
             }
         }
-        if let Ok(image) = clipboard.get_image()
+        // Only an app that hears pastes installed the codecs (`onPaste`): no other sees the image.
+        if let Some(codecs) = crate::image_codecs::filled_full()
+            && let Ok(image) = (codecs.clipboard_image)(clipboard)
             && image.width > 0
             && image.height > 0
             && image.width <= MAX_PASTE_IMAGE_DIMENSION
@@ -716,14 +737,16 @@ impl App {
                 .and_then(|pixels| pixels.checked_mul(4))
                 .is_some_and(|bytes| bytes == image.bytes.len() && bytes <= MAX_PASTE_IMAGE_BYTES)
         {
-            let rgba = self.events.bytes_value(&image.bytes);
-            return vec![json!({
-                "type":"paste",
-                "id":id,
-                "image":{"width":image.width, "height":image.height, "rgba":rgba}
-            })];
+            return paste(
+                None,
+                Some(crate::event::ImagePixels {
+                    height: image.height,
+                    rgba: image.bytes.into_owned().into(),
+                    width: image.width,
+                }),
+            );
         }
-        vec![]
+        None
     }
 }
 
@@ -867,7 +890,7 @@ mod tests {
         }))
         .unwrap();
         let image = Job::Write {
-            data: Data::Image(Box::new(source)),
+            data: Data::Image(crate::protocol::SystemImage::new(source)),
             sensitive: false,
         };
         assert_eq!(run(&mut fake, image), Ok(None));
@@ -877,6 +900,111 @@ mod tests {
             rgba: vec![1, 2, 3, 4],
         });
         assert_eq!(fake.written.last(), Some(&(pixels, false)));
+    }
+
+    /// An encoded image write as JSON gives it, past `SystemImage::new`: `data` is the file.
+    fn encoded_write(file: &[u8]) -> Job {
+        use base64::Engine;
+        request(
+            json!({"type":"clipboard", "requestId":"r", "action":"write", "format":"image",
+            "image":{"kind":"encoded", "key":"k",
+                "data": base64::engine::general_purpose::STANDARD.encode(file)}}),
+        )
+        .unwrap()
+    }
+
+    fn png_2x1() -> Vec<u8> {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[1, 2, 3, 255, 4, 5, 6, 128])
+            .unwrap();
+        writer.finish().unwrap();
+        file
+    }
+
+    /// `tests/fixtures/exif-orientation-1.jpg`: 32×16, red at the top left.
+    const JPEG_32X16: &[u8] = include_bytes!("../../../tests/fixtures/exif-orientation-1.jpg");
+
+    /// What turns an image written to the clipboard into the pixels the system clipboard takes,
+    /// on a clipboard in memory: JPEG and PNG files decode through the full slot.
+    #[test]
+    fn an_image_write_turns_jpeg_and_png_files_into_pixels() {
+        let mut fake = Fake::default();
+        assert_eq!(run(&mut fake, encoded_write(&png_2x1())), Ok(None));
+        let png = Content::Image(Image {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 2, 3, 255, 4, 5, 6, 128],
+        });
+        assert_eq!(fake.written.last(), Some(&(png, false)));
+        assert_eq!(run(&mut fake, encoded_write(JPEG_32X16)), Ok(None));
+        let Some((Content::Image(jpeg), false)) = fake.written.last() else {
+            panic!("no image written: {:?}", fake.written)
+        };
+        assert_eq!(
+            (jpeg.width, jpeg.height, jpeg.rgba.len()),
+            (32, 16, 32 * 16 * 4)
+        );
+        let red = [220, 38, 38, 255];
+        let close = jpeg.rgba[..4]
+            .iter()
+            .zip(red)
+            .all(|(&got, want)| got.abs_diff(want) <= 12);
+        assert!(close, "top left {:?}, not red", &jpeg.rgba[..4]);
+    }
+
+    /// Runs in the process `with_the_full_slot_empty_an_image_write_fails_and_writes_nothing`
+    /// starts with the slots kept empty.
+    #[test]
+    fn an_image_write_with_the_slots_empty() {
+        if std::env::var_os(crate::image_codecs::EMPTY_IN_TESTS).is_none() {
+            return;
+        }
+        assert_eq!(crate::image_codecs::installed(), (false, false));
+        for file in [png_2x1(), JPEG_32X16.to_vec()] {
+            let mut fake = Fake::default();
+            let job = encoded_write(&file);
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut fake, job)));
+            // A debug build stops at the value made past its constructor; a release build fails
+            // the write with the same words.
+            let message = match result {
+                Err(panic) => panic
+                    .downcast::<String>()
+                    .map(|text| *text)
+                    .unwrap_or_default(),
+                Ok(result) => result.unwrap_err(),
+            };
+            assert!(
+                message.contains("image decoders not registered: image decode"),
+                "{message}"
+            );
+            assert!(fake.written.is_empty(), "{:?}", fake.written);
+        }
+    }
+
+    #[test]
+    fn with_the_full_slot_empty_an_image_write_fails_and_writes_nothing() {
+        let name = "runtime::clipboard::tests::an_image_write_with_the_slots_empty";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads", "1"])
+            .env(crate::image_codecs::EMPTY_IN_TESTS, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "the case did not run: {stdout}"
+        );
     }
 
     #[test]
@@ -904,8 +1032,7 @@ mod tests {
 
     #[test]
     fn answers_carry_what_a_read_found_or_why_it_failed() {
-        let bytes = |rgba: &[u8]| json!(format!("{} bytes", rgba.len()));
-        let answer = |result| answer("r", result, &bytes);
+        let answer = |result| answer("r", result);
         let base = json!({"type":"clipboard", "requestId":"r", "supported":true});
         assert_eq!(answer(Ok(None)), base);
         let with = |field: &str, value: serde_json::Value| {
@@ -929,7 +1056,10 @@ mod tests {
         });
         assert_eq!(
             answer(Ok(Some(image))),
-            with("image", json!({"width":2, "height":1, "rgba":"8 bytes"}))
+            with(
+                "image",
+                json!({"width":2, "height":1, "rgba":"AAAAAAAAAAA="})
+            )
         );
         assert_eq!(
             answer(Ok(Some(Content::Files(vec!["/a".into()])))),

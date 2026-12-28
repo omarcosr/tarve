@@ -55,20 +55,20 @@ fn open(tree: &mut Tree, menu: &[TrayMenuItem], at: Option<(f64, f64)>) {
 
 /// Level `level`'s box: x, y, width, height.
 fn frame(tree: &mut Tree, level: usize) -> (f64, f64, f64, f64) {
-    let level = tree.popup_menu_snapshot()["levels"][level].clone();
+    let level = tree.popup_menu_snapshot_json()["levels"][level].clone();
     let at = |key: &str| level[key].as_f64().unwrap();
     (at("x"), at("y"), at("width"), at("height"))
 }
 
 fn levels(tree: &mut Tree) -> usize {
-    tree.popup_menu_snapshot()["levels"]
+    tree.popup_menu_snapshot_json()["levels"]
         .as_array()
         .map_or(0, Vec::len)
 }
 
 /// The centre of item `index` of open level `level`.
 fn centre(tree: &mut Tree, level: usize, index: usize) -> (f64, f64) {
-    let item = tree.popup_menu_snapshot()["levels"][level]["items"][index].clone();
+    let item = tree.popup_menu_snapshot_json()["levels"][level]["items"][index].clone();
     let at = |key: &str| item[key].as_f64().unwrap();
     (at("x") + at("width") / 2.0, at("y") + at("height") / 2.0)
 }
@@ -82,7 +82,7 @@ fn click(tree: &mut Tree, (x, y): (f64, f64)) -> Vec<Event> {
 }
 
 fn highlighted(tree: &mut Tree, level: usize) -> Option<String> {
-    let snapshot = tree.popup_menu_snapshot();
+    let snapshot = tree.popup_menu_snapshot_json();
     snapshot["levels"][level]["items"]
         .as_array()?
         .iter()
@@ -94,7 +94,7 @@ fn highlighted(tree: &mut Tree, level: usize) -> Option<String> {
 fn a_drawn_popup_menu_opens_where_asked_and_a_click_chooses_an_item() {
     let mut tree = page();
     open(&mut tree, &items(), Some((50.0, 60.0)));
-    let snapshot = tree.popup_menu_snapshot();
+    let snapshot = tree.popup_menu_snapshot_json();
     let level = &snapshot["levels"][0];
     assert_eq!(
         (level["x"].as_f64(), level["y"].as_f64()),
@@ -145,15 +145,15 @@ fn hovering_a_submenu_opens_it_and_a_disabled_item_does_nothing() {
     );
     let more = centre(&mut tree, 0, 2);
     tree.pointer_move(more.0, more.1);
-    let levels = tree.popup_menu_snapshot()["levels"]
+    let levels = tree.popup_menu_snapshot_json()["levels"]
         .as_array()
         .unwrap()
         .len();
     assert_eq!(levels, 2, "the submenu opened beside its row");
-    let sub = &tree.popup_menu_snapshot()["levels"][1];
+    let sub = &tree.popup_menu_snapshot_json()["levels"][1];
     assert!(
         sub["x"].as_f64().unwrap()
-            >= tree.popup_menu_snapshot()["levels"][0]["x"]
+            >= tree.popup_menu_snapshot_json()["levels"][0]["x"]
                 .as_f64()
                 .unwrap()
                 + 100.0,
@@ -181,7 +181,7 @@ fn the_keyboard_moves_through_the_menu_and_its_submenus() {
     );
     tree.key("ArrowUp");
     assert_eq!(
-        tree.popup_menu_snapshot()["levels"][0]["items"][2]["highlighted"],
+        tree.popup_menu_snapshot_json()["levels"][0]["items"][2]["highlighted"],
         true,
         "the disabled item and the separator are skipped"
     );
@@ -193,7 +193,7 @@ fn the_keyboard_moves_through_the_menu_and_its_submenus() {
     );
     tree.key("ArrowLeft");
     assert_eq!(
-        tree.popup_menu_snapshot()["levels"]
+        tree.popup_menu_snapshot_json()["levels"]
             .as_array()
             .unwrap()
             .len(),
@@ -381,7 +381,7 @@ fn a_menu_taller_than_the_window_scrolls_and_the_page_under_any_menu_holds_still
     let (_, y, _, height) = frame(&mut tree, 0);
     assert_eq!((y, height), (0.0, 480.0), "cut to the window");
     let last = |tree: &mut Tree| {
-        let item = tree.popup_menu_snapshot()["levels"][0]["items"][39].clone();
+        let item = tree.popup_menu_snapshot_json()["levels"][0]["items"][39].clone();
         item["y"].as_f64().unwrap() + item["height"].as_f64().unwrap()
     };
     assert!(last(&mut tree) > 480.0, "the last items are past its end");
@@ -395,7 +395,7 @@ fn a_menu_taller_than_the_window_scrolls_and_the_page_under_any_menu_holds_still
         480.0 - 4.0,
         "its last item shows above its padding"
     );
-    let first = tree.popup_menu_snapshot()["levels"][0]["items"][0]["y"]
+    let first = tree.popup_menu_snapshot_json()["levels"][0]["items"][0]["y"]
         .as_f64()
         .unwrap();
     assert!(first < 0.0, "its first items went up past the window");
@@ -403,7 +403,7 @@ fn a_menu_taller_than_the_window_scrolls_and_the_page_under_any_menu_holds_still
     // The keys bring the item they move to into view.
     tree.key("Home");
     assert_eq!(highlighted(&mut tree, 0).as_deref(), Some("i0"));
-    let first = tree.popup_menu_snapshot()["levels"][0]["items"][0]["y"]
+    let first = tree.popup_menu_snapshot_json()["levels"][0]["items"][0]["y"]
         .as_f64()
         .unwrap();
     assert_eq!(first, 4.0);
@@ -510,7 +510,7 @@ fn radio_checkbox_and_edit_items_show_and_report_what_they_do() {
         &[radio("s", false), radio("l", true), mute, save, edit],
         Some((10.0, 10.0)),
     );
-    let level = tree.popup_menu_snapshot()["levels"][0].clone();
+    let level = tree.popup_menu_snapshot_json()["levels"][0].clone();
     assert_eq!(level["items"][1]["checked"], true);
     assert_eq!(level["items"][1]["radio"], "size");
     assert_eq!(level["items"][2]["checked"], true);

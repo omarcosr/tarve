@@ -1,7 +1,7 @@
 //! Jump lists (crate::jump_list) and thumbnail toolbar buttons (crate::thumb_bar), Windows only:
 //! `jumpList` is answered by a `jumpList` event with the same `requestId`; `thumbnailButtons` is
 //! not answered, and a click on a button raises `thumbnailButton` with its id (`button`).
-use crate::protocol::Payload;
+use crate::protocol::IconImage;
 use serde::Deserialize;
 
 /// The most buttons a thumbnail toolbar has (`ITaskbarList3::ThumbBarAddButtons`).
@@ -114,9 +114,9 @@ pub struct ThumbnailButton {
     pub id: String,
     #[serde(default)]
     pub tooltip: String,
-    /// PNG/JPEG/WebP/ICO bytes.
+    /// PNG/JPEG/WebP/ICO bytes, or pixels.
     #[serde(default)]
-    pub icon_data: Option<Payload>,
+    pub icon_data: Option<IconImage>,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]

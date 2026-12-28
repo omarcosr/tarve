@@ -517,6 +517,13 @@ export interface NativeNode {
   canvas?: NativeCanvasList;
   svg?: string;
   value?: string; placeholder?: string;
+  /**
+   * With `value`: the count of the user's edits of the field from the last `change` the app saw
+   * (its `edits`). Native keeps what the user typed after that edit instead of `value`, and the
+   * change of the latest edit takes it to the app. Left out, `value` shows as it comes (a value of
+   * the app's own). Sent by name, so that a library older than it skips it.
+   */
+  seenEdits?: number;
   inputType?: "text" | "password" | "email" | "number" | "search" | "tel" | "url";
   submitOnEnter?: boolean;
   /** An `input`/`textarea` the user can focus, select and copy but not edit. */
@@ -1001,7 +1008,11 @@ export type NativeCommand =
   /** Signal updates: new values of a few fields of existing nodes (their other fields stay). */
   | { type: "setNodes"; nodes: NativeNodeSet[] }
   | { type: "mutate"; mutations: TreeMutation[] }
-  | { type: "update"; root: NativeNode }
+  /**
+   * The whole tree. `seenEditsById`: the `NativeNode.seenEdits` of fields in it, by id, beside the
+   * tree instead of in copies of their paths; only a library that counts edits gets it.
+   */
+  | { type: "update"; root: NativeNode; seenEditsById?: Record<string, number> }
   | { type: "close" }
   /** Ends the app and closes every window, also under `keepRunning`. */
   | { type: "quit" }
@@ -1493,7 +1504,8 @@ type NativeEventBody =
   /** A two-finger pinch: `scale` is cumulative (1 at "start"); `x`, `y` the fingers' midpoint. */
   | { type: "pinch"; id: string; phase: "start" | "move" | "end"; scale: number; x: number; y: number }
   | { type: "outside"; id: string }
-  | { type: "change"; id: string; value: string }
+  /** `edits`: the user's edits of the field so far, this one counted (`NativeNode.seenEdits`); absent from older libraries. */
+  | { type: "change"; id: string; value: string; edits?: number }
   | { type: "submit"; id: string; value: string }
   /** Files or a bitmap pasted into the focused node; or text pasted into a `reportPaste` field, which took none of it. */
   | { type: "paste"; id: string; files?: string[]; image?: { width: number; height: number; rgba: NativeEventBytes }; text?: string }

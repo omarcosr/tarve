@@ -729,7 +729,7 @@ fn selectable_text(content: &str, runs: Value) -> Tree {
         vec![],
     );
     text.text = content.into();
-    text.extra_mut().runs = runs;
+    text.extra_mut().runs = crate::protocol::runs_from_json(runs);
     let below = node("below", "view", json!({"width":260,"height":120}), vec![]);
     let mut tree = Tree::new(root(vec![text, below]));
     tree.compute(300.0, 240.0).unwrap();

@@ -968,15 +968,45 @@ fn with_context<T>(f: impl FnOnce(&mut Context) -> Result<T, String>) -> Result<
     })
 }
 
-fn report(result: Result<i32, String>) -> i32 {
-    match result {
-        Ok(code) => code,
-        #[expect(clippy::print_stderr, reason = "failure notice to the app's console")]
-        Err(message) => {
-            eprintln!("[tarve] surface GL: {message}");
-            -3
+/// Why a `<surface>` GL call drew nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SurfaceGlError {
+    /// The surface is gone.
+    Gone,
+    /// Begin: no image is free yet (all in flight, or the surface has none yet): try again in a
+    /// few milliseconds. End: no picture was begun, or the surface changed size meanwhile (that
+    /// picture is dropped).
+    NotReady,
+    /// GL failed, or no GL context can be made.
+    Gl(String),
+}
+
+impl SurfaceGlError {
+    /// The C ABI's code: -1, -4 or -3 (a GL failure, told on the app's console).
+    fn code(&self) -> i32 {
+        match self {
+            Self::Gone => -1,
+            Self::NotReady => -4,
+            #[expect(clippy::print_stderr, reason = "failure notice to the app's console")]
+            Self::Gl(message) => {
+                eprintln!("[tarve] surface GL: {message}");
+                -3
+            }
         }
     }
+}
+
+/// The surface's FBO a picture renders into, and its size: render the whole of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlFrame {
+    pub fbo: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Makes Tarve's OpenGL context current on this thread, creating it the first time.
+pub(crate) fn make_current() -> Result<(), String> {
+    with_context(|_| Ok(()))
 }
 
 /// Makes Tarve's OpenGL context current on this thread (creating it the first time): create
@@ -984,7 +1014,17 @@ fn report(result: Result<i32, String>) -> i32 {
 /// 0 on success, -3 when no GL context can be made.
 #[unsafe(no_mangle)]
 pub extern "C" fn tarve_surface_gl_make_current() -> i32 {
-    report(with_context(|_| Ok(0)))
+    make_current().map_or_else(|message| SurfaceGlError::Gl(message).code(), |()| 0)
+}
+
+/// `eglGetProcAddress`: the GL function `name`, null when there is none.
+pub(crate) fn proc_address(name: &str) -> *mut c_void {
+    let Ok(egl) = egl() else {
+        return std::ptr::null_mut();
+    };
+    egl.instance
+        .get_proc_address(name)
+        .map_or(std::ptr::null_mut(), |f| f as *mut c_void)
 }
 
 /// `eglGetProcAddress`, in the shape libmpv's `get_proc_address` takes (`ctx` is ignored).
@@ -996,16 +1036,11 @@ pub extern "C" fn tarve_surface_gl_get_proc_address(
     if name.is_null() {
         return std::ptr::null_mut();
     }
-    let Ok(egl) = egl() else {
-        return std::ptr::null_mut();
-    };
     // SAFETY: a NUL-terminated name from the caller.
     let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else {
         return std::ptr::null_mut();
     };
-    egl.instance
-        .get_proc_address(name)
-        .map_or(std::ptr::null_mut(), |f| f as *mut c_void)
+    proc_address(name)
 }
 
 /// The address of `tarve_surface_gl_get_proc_address`, for FFI callers that cannot take one.
@@ -1034,10 +1069,24 @@ pub unsafe extern "C" fn tarve_surface_gl_begin(
     if fbo.is_null() || width.is_null() || height.is_null() {
         return -2;
     }
-    let Some(slot) = slot(handle) else {
-        return -1;
-    };
-    report(with_context(|context| {
+    match begin(handle) {
+        Ok(frame) => {
+            // SAFETY: the caller's writable outputs.
+            unsafe {
+                *fbo = frame.fbo;
+                *width = frame.width;
+                *height = frame.height;
+            }
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+/// Starts a picture of `TarveGL` surface `handle` on this thread (as `tarve_surface_gl_begin`).
+pub(crate) fn begin(handle: u64) -> Result<GlFrame, SurfaceGlError> {
+    let slot = slot(handle).ok_or(SurfaceGlError::Gone)?;
+    with_context(|context| {
         let (index, image) = {
             let mut state = slot.state();
             // A begin without an end abandons that picture; one the UI has not taken yet is
@@ -1054,7 +1103,7 @@ pub unsafe extern "C" fn tarve_surface_gl_begin(
                 // Every image is still in use: the UI's loop releases them once the GPU is done.
                 drop(state);
                 (slot.wake)();
-                return Ok(-4);
+                return Ok(None);
             };
             state.writing = Some(image.id);
             drop(state);
@@ -1090,14 +1139,15 @@ pub unsafe extern "C" fn tarve_surface_gl_begin(
         context
             .drawing
             .insert(handle, (canvas, target, image.width, image.height));
-        unsafe {
-            (context.gl.glViewport)(0, 0, image.width as i32, image.height as i32);
-            *fbo = canvas;
-            *width = image.width;
-            *height = image.height;
-        }
-        Ok(0)
-    }))
+        unsafe { (context.gl.glViewport)(0, 0, image.width as i32, image.height as i32) };
+        Ok(Some(GlFrame {
+            fbo: canvas,
+            width: image.width,
+            height: image.height,
+        }))
+    })
+    .map_err(SurfaceGlError::Gl)?
+    .ok_or(SurfaceGlError::NotReady)
 }
 
 /// Ends the picture `tarve_surface_gl_begin` started: copies it into the shared image on the GPU,
@@ -1106,15 +1156,18 @@ pub unsafe extern "C" fn tarve_surface_gl_begin(
 /// picture is dropped).
 #[unsafe(no_mangle)]
 pub extern "C" fn tarve_surface_gl_end(handle: u64) -> i32 {
-    let Some(slot) = slot(handle) else {
-        return -1;
-    };
-    report(with_context(|context| {
+    end(handle).map_or_else(|error| error.code(), |()| 0)
+}
+
+/// Ends the picture [`begin`] started (as `tarve_surface_gl_end`).
+pub(crate) fn end(handle: u64) -> Result<(), SurfaceGlError> {
+    let slot = slot(handle).ok_or(SurfaceGlError::Gone)?;
+    with_context(|context| {
         let drawing = context.drawing.remove(&handle);
         let id = {
             let mut state = slot.state();
             let Some(id) = state.writing.take() else {
-                return Ok(-4);
+                return Ok(false);
             };
             state.fenced = Some(id);
             id
@@ -1150,8 +1203,11 @@ pub extern "C" fn tarve_surface_gl_end(handle: u64) -> i32 {
                 slot.finished(id);
             }
         }
-        Ok(0)
-    }))
+        Ok(true)
+    })
+    .map_err(SurfaceGlError::Gl)?
+    .then_some(())
+    .ok_or(SurfaceGlError::NotReady)
 }
 
 #[cfg(test)]

@@ -23,6 +23,17 @@ pub(crate) fn encode(
     mime: &str,
     quality: f64,
 ) -> Result<Vec<u8>, String> {
+    (crate::image_codecs::full("image encode")?.encode)(rgba, width, height, mime, quality)
+}
+
+/// `encode` behind the codec slot.
+pub(crate) fn encode_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    mime: &str,
+    quality: f64,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 || rgba.len() != row_bytes(width, height)? {
         return Err(format!(
             "{} bytes are not RGBA rows of {width}x{height}",
@@ -68,9 +79,9 @@ pub(crate) fn encode(
 }
 
 /// How createImageBitmap scales (`resizeQuality`).
-#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Quality {
+pub enum ImageBitmapQuality {
     Pixelated,
     #[default]
     Low,
@@ -78,39 +89,43 @@ enum Quality {
     High,
 }
 
-/// What createImageBitmap asks for (packages/core/src/canvas.ts writes it).
-#[derive(serde::Deserialize)]
+use ImageBitmapQuality as Quality;
+
+/// What createImageBitmap asks for (packages/core/src/canvas.ts writes it; a Rust app makes it).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Request {
+pub struct ImageBitmapRequest {
     /// An ImageBitmap by handle (`super::offscreen`).
     #[serde(default)]
-    bitmap: Option<u32>,
+    pub bitmap: Option<u32>,
     /// An image by path, or by its bytes as an image node carries them.
     #[serde(default)]
-    source: Option<CanvasImageSource>,
+    pub source: Option<CanvasImageSource>,
     /// Without either, the bytes that come with the request are the image: RGBA rows of this
     /// width and height (premultiplied with `premultiplied`), else an image file (a Blob's).
     #[serde(default)]
-    pixels: Option<(u32, u32)>,
+    pub pixels: Option<(u32, u32)>,
     #[serde(default)]
-    premultiplied: bool,
+    pub premultiplied: bool,
     /// The source rect: x, y, width and height, a negative width or height reaching left or up.
     #[serde(default)]
-    rect: Option<[i64; 4]>,
+    pub rect: Option<[i64; 4]>,
     /// `resizeWidth` and `resizeHeight`.
     #[serde(default)]
-    width: Option<u32>,
+    pub width: Option<u32>,
     #[serde(default)]
-    height: Option<u32>,
+    pub height: Option<u32>,
     #[serde(default)]
-    quality: Quality,
+    pub quality: Quality,
     /// `imageOrientation: "flipY"`: flipped once turned as any EXIF orientation says.
     #[serde(default)]
-    flip_y: bool,
+    pub flip_y: bool,
     /// `premultiplyAlpha: "none"`: scaled with straight alpha.
     #[serde(default)]
-    straight: bool,
+    pub straight: bool,
 }
+
+use ImageBitmapRequest as Request;
 
 impl Request {
     /// It asks for an image of `width`×`height` as it is.
@@ -151,6 +166,11 @@ impl Rows {
 pub(crate) fn image_bitmap(request: &[u8], bytes: &[u8]) -> Result<[u32; 3], String> {
     let request: Request = serde_json::from_slice(request)
         .map_err(|error| format!("invalid createImageBitmap request: {error}"))?;
+    image_bitmap_request(&request, bytes)
+}
+
+/// createImageBitmap of a Rust app: `request` as `image_bitmap` reads it.
+pub(crate) fn image_bitmap_request(request: &Request, bytes: &[u8]) -> Result<[u32; 3], String> {
     let rows = if let Some(handle) = request.bitmap {
         let (picture, width, height) = offscreen::image(handle)?;
         if request.keeps(width, height) {
@@ -167,9 +187,9 @@ pub(crate) fn image_bitmap(request: &[u8], bytes: &[u8]) -> Result<[u32; 3], Str
             },
         }
     } else {
-        source_rows(&request, bytes)?
+        source_rows(request, bytes)?
     };
-    let image = format(rows, &request)?;
+    let image = format(rows, request)?;
     let (width, height) = (image.width, image.height);
     Ok([offscreen::hold(Some(image), width, height)?, width, height])
 }
@@ -437,6 +457,7 @@ mod ffi {
         mime_len: u32,
         quality: f64,
     ) -> i32 {
+        crate::image_codecs::install_full();
         guard(|| {
             let (rgba, mime) = unsafe { (input_bytes(rgba, len)?, input_bytes(mime, mime_len)?) };
             let mime = std::str::from_utf8(mime).map_err(|_| "the type is not UTF-8")?;
@@ -480,6 +501,7 @@ mod ffi {
         bytes_len: u32,
         size: *mut u8,
     ) -> i32 {
+        crate::image_codecs::install_full();
         guard(|| {
             let request = unsafe { input_bytes(request, request_len)? };
             let bytes = if bytes_len == 0 {

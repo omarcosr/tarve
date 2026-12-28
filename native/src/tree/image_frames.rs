@@ -587,6 +587,49 @@ impl<B: AsRef<[u8]> + Clone> Frames<B> {
     }
 }
 
+/// The next frame of an opened image decoded into the rows; the last argument is the frames of
+/// this play already drawn.
+type NextFrame<B> = fn(&mut Frames<B>, &B, &mut Vec<u8>, u32) -> Result<Option<Drawn>, String>;
+
+/// How a `FrameDecoder` opens its image and decodes its frames: straight for `first_frame`
+/// (behind the codec slot already), through the full slot for an animation (`FrameBytes`).
+pub(crate) struct FrameReader<B: AsRef<[u8]>> {
+    open: fn(&B, &mut Vec<u8>) -> Result<Frames<B>, String>,
+    next: NextFrame<B>,
+}
+
+impl<B: AsRef<[u8]>> Clone for FrameReader<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: AsRef<[u8]>> Copy for FrameReader<B> {}
+
+impl<B: AsRef<[u8]> + Clone> FrameReader<B> {
+    pub(crate) const DIRECT: Self = Self {
+        open: Frames::open,
+        next: Frames::next,
+    };
+}
+
+/// The bytes a `FrameDecoder` reads, and where its `FrameReader` comes from.
+pub(super) trait FrameBytes: AsRef<[u8]> + Clone {
+    fn reader() -> Result<FrameReader<Self>, String>;
+}
+
+impl FrameBytes for Arc<[u8]> {
+    fn reader() -> Result<FrameReader<Self>, String> {
+        crate::image_codecs::full("animated image").map(|codecs| codecs.frames)
+    }
+}
+
+impl FrameBytes for &[u8] {
+    fn reader() -> Result<FrameReader<Self>, String> {
+        Ok(FrameReader::DIRECT)
+    }
+}
+
 /// The frames of an animated image, one play after another, each composited onto a canvas of the
 /// image's size. Its buffers, each at most the whole image in straight-alpha RGBA: the frame
 /// shown, the next one drawn (a copy of the shown one, so a renderer still holding that one's
@@ -595,6 +638,7 @@ impl<B: AsRef<[u8]> + Clone> Frames<B> {
 /// (`image-webp`) also allocates its own working buffers for each frame.
 pub(super) struct FrameDecoder<B: AsRef<[u8]> = Arc<[u8]>> {
     bytes: B,
+    reader: FrameReader<B>,
     frames: Frames<B>,
     size: (u32, u32),
     canvases: [Arc<Vec<u8>>; 2],
@@ -611,15 +655,17 @@ pub(super) struct FrameDecoder<B: AsRef<[u8]> = Arc<[u8]>> {
     plays: Option<u32>,
 }
 
-impl<B: AsRef<[u8]> + Clone> FrameDecoder<B> {
+impl<B: FrameBytes> FrameDecoder<B> {
     pub(super) fn new(bytes: B) -> Result<Self, String> {
+        let reader = B::reader()?;
         let mut rows = Vec::new();
-        let frames = Frames::open(&bytes, &mut rows)?;
+        let frames = (reader.open)(&bytes, &mut rows)?;
         let size = frames.size();
         validate_dimensions(size)?;
         Ok(Self {
             plays: frames.plays(),
             bytes,
+            reader,
             frames,
             size,
             canvases: Default::default(),
@@ -649,7 +695,7 @@ impl<B: AsRef<[u8]> + Clone> FrameDecoder<B> {
     pub(super) fn restart(&mut self) -> Result<(), String> {
         match &mut self.frames {
             Frames::Webp(frames) => frames.at = frames.first,
-            frames => *frames = Frames::open(&self.bytes, &mut self.rows)?,
+            frames => *frames = (self.reader.open)(&self.bytes, &mut self.rows)?,
         }
         self.dispose = None;
         self.played = 0;
@@ -659,7 +705,9 @@ impl<B: AsRef<[u8]> + Clone> FrameDecoder<B> {
     /// Draws the next frame of this play (`frame` gives it): how long it shows in ms, `None`
     /// once the play is over.
     pub(super) fn next_frame(&mut self) -> Result<Option<f64>, String> {
-        let Some(drawn) = self.frames.next(&self.bytes, &mut self.rows, self.played)? else {
+        let Some(drawn) =
+            (self.reader.next)(&mut self.frames, &self.bytes, &mut self.rows, self.played)?
+        else {
             return Ok(None);
         };
         let width = self.size.0;

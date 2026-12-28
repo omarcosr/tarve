@@ -4,7 +4,11 @@
 //! accessibility stay desktop-only.
 
 use crate::{
-    event::{Event, json_event},
+    event::{
+        CanvasPixels, DragOut, Escape, Event, InspectAnswer, InspectSnapshot, LayoutAnswer,
+        MotionAdvanced, PopupMenuAnswer, Stats, StatsAnswer, Target, TaskbarStateAnswer,
+        TrayRectAnswer,
+    },
     paint::{CpuCachedImage, CpuPaintTarget},
     protocol::{Command, Document},
     text::web_fonts,
@@ -267,17 +271,17 @@ impl WebTree {
         match command {
             Command::Patch { nodes } => {
                 if let Err(error) = self.tree.patch(nodes) {
-                    self.events.push(crate::protocol::error(error).into());
+                    self.events.push(crate::protocol::refused(error).into());
                 }
             }
             Command::SetNodes { nodes } => {
                 if let Err(error) = self.tree.set_nodes(nodes) {
-                    self.events.push(crate::protocol::error(error).into());
+                    self.events.push(crate::protocol::refused(error).into());
                 }
             }
             Command::Mutate { mutations } => {
                 if let Err(error) = self.tree.mutate(mutations) {
-                    self.events.push(crate::protocol::error(error).into());
+                    self.events.push(crate::protocol::refused(error).into());
                 }
             }
             Command::Update { root } => self.tree.update(*root),
@@ -297,26 +301,31 @@ impl WebTree {
                 width,
                 height,
             } => {
-                self.events
-                    .push(match self.tree.read_canvas(&id, x, y, width, height) {
-                        Ok(rgba) => {
-                            json_event!({"type":"canvasPixels", "requestId":request_id, "rgba":crate::byte_handles::event_value(&rgba, false)})
-                        }
-                        Err(message) => {
-                            json_event!({"type":"canvasPixels", "requestId":request_id, "error":message})
-                        }
-                    });
+                self.events.push(Event::CanvasPixels(
+                    match self.tree.read_canvas(&id, x, y, width, height) {
+                        Ok(rgba) => CanvasPixels {
+                            error: None,
+                            request_id,
+                            rgba: Some(rgba.into()),
+                        },
+                        Err(message) => CanvasPixels {
+                            error: Some(message),
+                            request_id,
+                            rgba: None,
+                        },
+                    },
+                ));
             }
             Command::Focus { id, prevent_scroll } => {
                 if let Some(blurred) = self.tree.focus_with_scroll(&id, prevent_scroll) {
-                    self.events.push(json_event!({"type":"blur", "id":blurred}));
+                    self.events.push(Event::Blur(Target::new(blurred)));
                 }
             }
             Command::Blur { id } => {
                 if (id.is_none() || self.tree.focused == id)
                     && let Some(blurred) = self.tree.release_focus()
                 {
-                    self.events.push(json_event!({"type":"blur", "id":blurred}));
+                    self.events.push(Event::Blur(Target::new(blurred)));
                 }
             }
             Command::NavigateFocus { action } => {
@@ -394,29 +403,41 @@ impl WebTree {
             }
             // No system menus or tray here: answered at once.
             Command::PopupMenu { request_id, .. } => {
-                self.events.push(json_event!({
-                    "type":"popupMenu", "requestId":request_id, "id":null, "supported":false,
-                    "error":"popup menus need a desktop window"
+                self.events.push(Event::PopupMenu(PopupMenuAnswer {
+                    error: Some("popup menus need a desktop window".into()),
+                    id: None,
+                    request_id,
+                    supported: false,
                 }));
             }
             Command::TrayRect { request_id, id } => {
-                self.events.push(json_event!({
-                    "type":"trayRect", "requestId":request_id,
-                    "tray":id.unwrap_or_else(|| "tray".into()), "supported":false,
-                    "error":"no system tray in a browser"
+                self.events.push(Event::TrayRect(TrayRectAnswer {
+                    error: Some("no system tray in a browser".into()),
+                    height: None,
+                    request_id,
+                    supported: false,
+                    tray: id.unwrap_or_else(|| "tray".into()),
+                    width: None,
+                    x: None,
+                    y: None,
                 }));
             }
             Command::TaskbarState { request_id, .. } => {
-                self.events.push(json_event!({
-                    "type":"taskbarState", "requestId":request_id, "supported":false,
-                    "autoHide":false, "alwaysOnTop":false, "error":"no taskbar in a browser"
+                self.events.push(Event::TaskbarState(TaskbarStateAnswer {
+                    always_on_top: false,
+                    auto_hide: false,
+                    error: Some("no taskbar in a browser".into()),
+                    request_id,
+                    supported: false,
                 }));
             }
             // No system to drag out to: answered at once.
             Command::StartDrag { request_id, .. } => {
-                self.events.push(json_event!({
-                    "type":"dragOut", "requestId":request_id, "effect":"none", "supported":false,
-                    "error":"dragging out to other apps needs a desktop window"
+                self.events.push(Event::DragOut(DragOut {
+                    effect: "none",
+                    error: Some("dragging out to other apps needs a desktop window".into()),
+                    request_id,
+                    supported: false,
                 }));
             }
             Command::Resize { width, height } => {
@@ -424,7 +445,15 @@ impl WebTree {
             }
             // No window, renderer or process to measure in the browser build.
             Command::Stats { request_id, .. } => {
-                self.events.push(json_event!({"type":"stats", "requestId":request_id, "stats": {"phases": null, "memory": null}}));
+                self.events.push(Event::Stats(Box::new(StatsAnswer {
+                    request_id,
+                    stats: Stats {
+                        images: None,
+                        input: None,
+                        memory: None,
+                        phases: None,
+                    },
+                })));
             }
             Command::Inspect { request_id } => {
                 self.tree
@@ -435,15 +464,41 @@ impl WebTree {
                 self.trim_frame_times();
                 let edit_menu = self.tree.edit_menu_snapshot();
                 let touch_selection = self.tree.touch_selection_snapshot();
-                self.events.push(json_event!({"type":"inspect", "requestId":request_id, "snapshot": {
-                    "editMenu":edit_menu, "touchSelection":touch_selection,
-                    "frames":self.frames, "fps":self.frame_times.len(), "layouts":self.tree.layouts, "shapes":self.tree.text.shapes,
-                    "paints":self.tree.paints, "hovered":self.tree.hovered, "focused":self.tree.focused,
-                    "nodes":self.tree.snapshots(), "width":self.width, "height":self.height, "scale":self.scale,
-                    "layoutNodes":self.tree.layout_node_count(), "layoutNodesCreated":self.tree.layout_nodes_created,
-                    "measureCalls":self.tree.measure_calls, "paintedNodes":self.tree.painted_nodes,
-                    "activeMotions":self.tree.active_motion_count(), "glyphRasterizations":null
-                }}));
+                let snapshot = InspectSnapshot {
+                    active_motions: self.tree.active_motion_count(),
+                    composed_spins: None,
+                    edit_menu,
+                    focused: self.tree.focused.clone(),
+                    fps: self.frame_times.len(),
+                    frames: self.frames,
+                    glyph_rasterizations: None,
+                    height: f64::from(self.height),
+                    hovered: self.tree.hovered.clone(),
+                    ime: None,
+                    layout_nodes: self.tree.layout_node_count(),
+                    layout_nodes_created: self.tree.layout_nodes_created,
+                    layouts: self.tree.layouts,
+                    measure_calls: self.tree.measure_calls,
+                    nodes: self.tree.snapshots(),
+                    painted_nodes: self.tree.painted_nodes,
+                    paints: self.tree.paints,
+                    popup_menu: None,
+                    renderer: None,
+                    scale: f64::from(self.scale),
+                    shapes: self.tree.text.shapes,
+                    touch_selection,
+                    transparency_effects: None,
+                    turning_spins: None,
+                    video_layer_error: None,
+                    video_layers: None,
+                    width: f64::from(self.width),
+                    window_alpha: None,
+                    zoom: None,
+                };
+                self.events.push(Event::Inspect(Box::new(InspectAnswer {
+                    request_id,
+                    snapshot,
+                })));
             }
             Command::Layout {
                 ids,
@@ -461,7 +516,7 @@ impl WebTree {
                     self.tree.layout_boxes(&ids)
                 };
                 self.events
-                    .push(json_event!({"type":"layout", "requestId":request_id, "boxes":boxes}));
+                    .push(Event::Layout(LayoutAnswer { boxes, request_id }));
             }
             Command::Input {
                 action,
@@ -487,13 +542,10 @@ impl WebTree {
                 }
                 if matches!(action.as_str(), "dragOver" | "drop" | "dragLeave") {
                     let point = (x.unwrap_or(0.0), y.unwrap_or(0.0));
-                    match self.tree.scripted_system_drag(
-                        &action,
-                        point,
-                        data.as_deref(),
-                        &effects,
-                        |rgba| crate::byte_handles::event_value(rgba, false),
-                    ) {
+                    match self
+                        .tree
+                        .scripted_system_drag(&action, point, data.as_deref(), &effects)
+                    {
                         Ok(events) => self.events.extend(events),
                         Err(message) => self.events.push(crate::protocol::error(message).into()),
                     }
@@ -561,18 +613,23 @@ impl WebTree {
                 request_id,
             } => {
                 if !milliseconds.is_finite() || !(0.0..=60_000.0).contains(&milliseconds) {
-                    self.events.push(json_event!({
-                        "type":"motionAdvanced", "requestId":request_id, "milliseconds":milliseconds,
-                        "activeMotions":self.tree.active_motion_count(),
-                        "error":"motionAdvance milliseconds must be finite and between 0 and 60000"
+                    self.events.push(Event::MotionAdvanced(MotionAdvanced {
+                        active_motions: self.tree.active_motion_count(),
+                        error: Some(
+                            "motionAdvance milliseconds must be finite and between 0 and 60000",
+                        ),
+                        milliseconds,
+                        request_id,
                     }));
                 } else {
                     let next = self.tree.motion_time_ms() + milliseconds;
                     self.tree.advance_motion(next);
                     self.events.extend(self.tree.take_motion_events());
-                    self.events.push(json_event!({
-                        "type":"motionAdvanced", "requestId":request_id, "milliseconds":milliseconds,
-                        "activeMotions":self.tree.active_motion_count()
+                    self.events.push(Event::MotionAdvanced(MotionAdvanced {
+                        active_motions: self.tree.active_motion_count(),
+                        error: None,
+                        milliseconds,
+                        request_id,
                     }));
                 }
             }
@@ -629,16 +686,14 @@ impl WebTree {
             .tree
             .entries
             .get(&self.tree.root)
-            .map(|entry| {
-                entry
-                    .node
-                    .string("background", &self.background)
-                    .to_string()
+            .and_then(|entry| {
+                let key = crate::protocol::StyleKey::Background;
+                crate::tree::string_color(crate::protocol::View::of(entry.node.style.get(key), key))
             })
-            .unwrap_or_else(|| self.background.clone());
+            .unwrap_or_else(|| color(&self.background));
         self.context.reset_and_resize(device_width, device_height);
         // An opaque base keeps the frame ready for the canvas as-is: no per-pixel compositing.
-        self.context.set_paint(color(&background));
+        self.context.set_paint(background);
         self.context.fill_rect(&Rect::new(
             0.0,
             0.0,
@@ -778,8 +833,9 @@ impl WebTree {
         let events = self.tree.key(name);
         let handled = menu || !events.is_empty();
         if name == "Escape" && !handled {
-            self.events
-                .push(json_event!({"type":"escape", "target":self.tree.focused}));
+            self.events.push(Event::Escape(Escape {
+                target: self.tree.focused.clone(),
+            }));
         }
         self.events.extend(events);
         handled
@@ -793,7 +849,7 @@ impl WebTree {
 
     pub fn blur(&mut self) {
         if let Some(blurred) = self.tree.blur() {
-            self.events.push(json_event!({"type":"blur", "id":blurred}));
+            self.events.push(Event::Blur(Target::new(blurred)));
         }
     }
 

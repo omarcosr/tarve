@@ -39,7 +39,7 @@ Tarve is a framework, not an end-user application, so the Tarve release does **n
 
 ## Release procedure
 
-1. `bun run version:set -- <semver>` and rename the `## Unreleased` section of `CHANGELOG.md` to `## <semver> — <date>` (`release:policy` rejects a version without its own section). Commit and push to `main`; wait for CI to pass. Run the checks CI fails fastest on before pushing: `cargo fmt --manifest-path native/Cargo.toml -- --check`, `bun run check` and `bun run lint`.
+1. `bun run version:set -- <semver>` and rename the `## Unreleased` section of `CHANGELOG.md` to `## <semver> — <date>` (`release:policy` rejects a version without its own section). On Windows x64, `bun scripts/link-order.ts` makes the link-order keys again (`native/link-order.keys`, `packages/core/rust-app-link-order.keys`: the functions an app runs up to its first frame, which the Windows x64 release library and `tarve build` of Rust apps put first through rust-lld; Linux, macOS and Windows arm64 link as before); `bun run package:native` warns when under 70% of them still match. Commit and push to `main`; wait for CI to pass. Run the checks CI fails fastest on before pushing: `cargo fmt --manifest-path native/Cargo.toml -- --check`, `bun run check` and `bun run lint`.
 2. Tag that commit with exactly `v<semver>` and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 3. `.github/workflows/release.yml` then, without further input:
    - checks that the tag matches the product version and points to a commit on `main`;

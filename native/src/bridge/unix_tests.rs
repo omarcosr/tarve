@@ -8,7 +8,7 @@ use std::{
 #[test]
 fn unix_socket_wakes_once_per_empty_to_nonempty_queue_transition() {
     let events = Events::new(false).expect("wake socket");
-    let name = events.wake_pipe_name();
+    let name = events.wake_pipe_name().unwrap();
     let mut client = UnixStream::connect(&name).expect("connect wake socket client");
     client
         .set_nonblocking(true)

@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
+#[cfg(feature = "rust-host")]
+use crate::canvas::typed::CanvasDrawing;
 use crate::canvas::{Bitmap, CanvasImage, CanvasList, MAX_SIDE, Rasterizer, Shaper};
 use crate::protocol::CanvasImageSource;
 use swash::scale::ScaleContext;
@@ -30,11 +32,18 @@ struct Pixels {
     height: u32,
 }
 
-static IMAGES: Mutex<BTreeMap<u32, Pixels>> = Mutex::new(BTreeMap::new());
+/// The images held by handle; `None` under a handle reserved for pixels still to come
+/// (`reserve`, `fill`).
+static IMAGES: Mutex<BTreeMap<u32, Option<Pixels>>> = Mutex::new(BTreeMap::new());
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 
-fn images() -> std::sync::MutexGuard<'static, BTreeMap<u32, Pixels>> {
+fn images() -> std::sync::MutexGuard<'static, BTreeMap<u32, Option<Pixels>>> {
     IMAGES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The pixels the store holds under `handle`, if any.
+fn held_pixels(handle: u32) -> Option<Pixels> {
+    images().get(&handle).cloned().flatten()
 }
 
 /// A handle that is not `live`: never 0, nor `u32::MAX` (the C ABI's -1).
@@ -51,8 +60,24 @@ fn missing(handle: u32) -> String {
     format!("No canvas bitmap {handle}: never made, or released")
 }
 
+/// The pixels the store holds under `handle`, or a transparent image of no size while it is
+/// reserved for pixels that never came (their window closed first); an error when it holds
+/// nothing under it.
+fn stored_pixels(handle: u32) -> Result<Pixels, String> {
+    match images().get(&handle) {
+        Some(Some(pixels)) => Ok(pixels.clone()),
+        Some(None) => Ok(Pixels {
+            picture: None,
+            width: 0,
+            height: 0,
+        }),
+        None => Err(missing(handle)),
+    }
+}
+
 /// An image a list names by handle (`{"bitmap": handle}`): its pixels as the store held them
-/// when the command or call naming it was read, `None` when it held nothing under it.
+/// when the command or call naming it was read, `None` when it held nothing under it (yet: a
+/// reserved handle's pixels are read when the list is).
 #[derive(Clone)]
 pub struct BitmapImage {
     handle: u32,
@@ -60,9 +85,37 @@ pub struct BitmapImage {
 }
 
 impl BitmapImage {
+    /// The image `handle` names, its pixels as the store holds them now: what a Rust app's drawing
+    /// names (`CanvasImageSource::Bitmap`).
+    #[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+    pub fn new(handle: u32) -> Self {
+        Self {
+            handle,
+            pixels: held_pixels(handle),
+        }
+    }
+
+    /// Itself with its pixels, read from the store now if it had none, or why it names nothing.
+    pub(crate) fn resolved(&self) -> Result<Self, String> {
+        Ok(match &self.pixels {
+            Some(_) => self.clone(),
+            None => Self {
+                handle: self.handle,
+                pixels: Some(stored_pixels(self.handle)?),
+            },
+        })
+    }
+
     /// What a list draws for it (`None`: nothing, it is transparent), or why it names nothing.
     pub(crate) fn image(&self) -> Result<Option<CanvasImage>, String> {
-        let pixels = self.pixels.as_ref().ok_or_else(|| missing(self.handle))?;
+        let resolved;
+        let pixels = match &self.pixels {
+            Some(pixels) => pixels,
+            None => {
+                resolved = stored_pixels(self.handle)?;
+                &resolved
+            }
+        };
         Ok(pixels.picture.clone().map(|image| CanvasImage {
             key: format!("bitmap:{}", self.handle),
             image,
@@ -94,8 +147,37 @@ impl<'de> serde::Deserialize<'de> for BitmapImage {
         let handle = u32::deserialize(deserializer)?;
         Ok(Self {
             handle,
-            pixels: images().get(&handle).cloned(),
+            pixels: held_pixels(handle),
         })
+    }
+}
+
+/// A handle for an image whose pixels come later (`fill`): lists may name it meanwhile, and read
+/// its pixels when they are drawn. A Rust app's snapshot of a `<canvas>`, which its window takes.
+#[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+pub(crate) fn reserve() -> u32 {
+    let mut held = images();
+    let handle = new_handle(|handle| {
+        held.contains_key(&handle)
+            || ENGINE.with_borrow(|slot| {
+                slot.as_ref()
+                    .is_some_and(|engine| engine.bitmaps.contains_key(&handle))
+            })
+    });
+    held.insert(handle, None);
+    handle
+}
+
+/// The pixels of the reserved image `handle` (`picture` premultiplied; `None`: transparent all
+/// over); nothing when it was released meanwhile.
+#[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+pub(crate) fn fill(handle: u32, picture: Option<ImageData>, width: u32, height: u32) {
+    if let Some(slot) = images().get_mut(&handle) {
+        *slot = Some(Pixels {
+            picture,
+            width,
+            height,
+        });
     }
 }
 
@@ -163,6 +245,21 @@ pub(crate) fn draw(handle: u32, list: &[u8], images: &[u8]) -> Result<String, St
     let list = CanvasList::new(Arc::from(list))?;
     let sources: Vec<CanvasImageSource> = serde_json::from_slice(images)
         .map_err(|error| format!("invalid canvas images: {error}"))?;
+    draw_list(handle, &list, &sources)
+}
+
+/// A Rust app's drawing on the bitmap `handle`, as `draw` draws a list.
+#[cfg(feature = "rust-host")]
+pub(crate) fn draw_drawing(handle: u32, drawing: CanvasDrawing) -> Result<String, String> {
+    let (list, sources) = CanvasList::typed(drawing)?;
+    draw_list(handle, &list, &sources)
+}
+
+fn draw_list(
+    handle: u32,
+    list: &CanvasList,
+    sources: &[CanvasImageSource],
+) -> Result<String, String> {
     if list.image_count > sources.len() {
         return Err("its list draws an image it does not name".into());
     }
@@ -194,7 +291,7 @@ pub(crate) fn draw(handle: u32, list: &[u8], images: &[u8]) -> Result<String, St
             layouts,
             outlines,
         };
-        offscreen.bitmap.draw(&list, &images, raster, &mut shaper)?;
+        offscreen.bitmap.draw(list, &images, raster, &mut shaper)?;
         offscreen.images = keys;
         decoded.retain(|key, _| {
             bitmaps
@@ -295,11 +392,11 @@ fn take_image(handle: u32, clear: bool) -> Result<u32, String> {
             new_handle(|handle| held.contains_key(&handle) || engine.bitmaps.contains_key(&handle));
         held.insert(
             image,
-            Pixels {
+            Some(Pixels {
                 picture,
                 width,
                 height,
-            },
+            }),
         );
         drop(held);
         Ok(image)
@@ -308,10 +405,7 @@ fn take_image(handle: u32, clear: bool) -> Result<u32, String> {
 
 /// The image `handle`'s premultiplied RGBA rows.
 pub(crate) fn pixels(handle: u32) -> Result<Vec<u8>, String> {
-    let pixels = images()
-        .get(&handle)
-        .cloned()
-        .ok_or_else(|| missing(handle))?;
+    let pixels = held_pixels(handle).ok_or_else(|| missing(handle))?;
     if let Some(picture) = pixels.picture {
         return Ok(picture.data.data().to_vec());
     }
@@ -328,10 +422,7 @@ pub(crate) fn pixels(handle: u32) -> Result<Vec<u8>, String> {
 /// The image `handle`'s picture (premultiplied; `None`: transparent all over) and size, as
 /// createImageBitmap takes an ImageBitmap (`crate::tree::image_bitmaps`).
 pub(crate) fn image(handle: u32) -> Result<(Option<ImageData>, u32, u32), String> {
-    let pixels = images()
-        .get(&handle)
-        .cloned()
-        .ok_or_else(|| missing(handle))?;
+    let pixels = held_pixels(handle).ok_or_else(|| missing(handle))?;
     Ok((pixels.picture, pixels.width, pixels.height))
 }
 
@@ -344,11 +435,11 @@ pub(crate) fn hold(picture: Option<ImageData>, width: u32, height: u32) -> Resul
             new_handle(|handle| held.contains_key(&handle) || engine.bitmaps.contains_key(&handle));
         held.insert(
             image,
-            Pixels {
+            Some(Pixels {
                 picture,
                 width,
                 height,
-            },
+            }),
         );
         drop(held);
         Ok(image)
@@ -385,6 +476,7 @@ pub(crate) fn stats() -> [f64; 3] {
         let held = images();
         let bytes: usize = held
             .values()
+            .flatten()
             .map(|pixels| picture_bytes(pixels.picture.as_ref()))
             .sum();
         (held.len(), bytes)
@@ -447,6 +539,7 @@ mod ffi {
         warnings: *mut u8,
         capacity: u32,
     ) -> i32 {
+        crate::image_codecs::install_full();
         guard(|| {
             let (list, sources) = unsafe {
                 (

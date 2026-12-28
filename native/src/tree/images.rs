@@ -117,7 +117,7 @@ impl Tree {
             } else if self.images.deferred(key) && !self.failed_images.contains(key) {
                 match node.extra().image.as_deref() {
                     Some(ImageSource::Encoded { .. }) => Source::Encoded(id.clone()),
-                    _ => Source::Path(node.extra().src.clone()),
+                    _ => Source::Path(node.extra().src.as_str().to_owned()),
                 }
             } else {
                 continue;
@@ -362,7 +362,7 @@ impl Tree {
             Some(ImageSource::Encoded { .. }) => {
                 self.encoded_source(key, &node.id).map(LocalSource::Bytes)
             }
-            _ => Some(LocalSource::Path(node.extra().src.clone())),
+            _ => Some(LocalSource::Path(node.extra().src.as_str().to_owned())),
         }
     }
 
@@ -571,15 +571,23 @@ impl Tree {
             .entries
             .values()
             .filter(|entry| entry.node.kind == "image" && image_cache_key(&entry.node) == Some(key))
-            .map(|entry| (entry.node.id.clone(), entry.node.extra().src.clone()))
+            .map(|entry| {
+                (
+                    entry.node.id.clone(),
+                    entry.node.extra().src.as_str().to_owned(),
+                )
+            })
             .collect();
         if nodes.is_empty() {
             self.warnings.push(format!("Image '{key}': {message}"));
         }
         for (id, src) in nodes {
-            self.pending_layout_events.push(json_event!({
-                "type":"imageError", "id":id, "src":src, "message":message
-            }));
+            self.pending_layout_events
+                .push(Event::ImageError(crate::event::ImageError {
+                    id,
+                    message: message.to_string(),
+                    src,
+                }));
         }
     }
 
@@ -598,9 +606,13 @@ impl Tree {
             return;
         };
         self.image_loads.insert(node.id.clone(), key.to_string());
-        self.pending_layout_events.push(json_event!({
-            "type":"imageLoad", "id":node.id, "src":node.extra().src, "width":width, "height":height
-        }));
+        self.pending_layout_events
+            .push(Event::ImageLoad(crate::event::ImageLoad {
+                height,
+                id: node.id.clone(),
+                src: node.extra().src.as_str().to_owned(),
+                width,
+            }));
     }
 
     /// Stores a fetched remote image and lays out the nodes showing it again.

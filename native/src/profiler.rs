@@ -14,6 +14,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::system_dll::{
+    StackWalk64, SymAddrIncludeInlineTrace, SymFromAddrW, SymFromInlineContextW,
+    SymFunctionTableAccess64, SymGetModuleBase64, SymInitializeW, SymQueryInlineTrace,
+    SymSetOptions,
+};
+
 #[repr(C, align(16))]
 struct Context([u8; 1232]);
 
@@ -26,49 +32,13 @@ unsafe extern "system" {
     fn ResumeThread(thread: isize) -> u32;
     fn GetThreadContext(thread: isize, context: *mut Context) -> i32;
 }
-#[link(name = "dbghelp")]
-unsafe extern "system" {
-    fn SymSetOptions(options: u32) -> u32;
-    fn SymInitializeW(process: isize, path: *const u16, invade: i32) -> i32;
-    fn SymFunctionTableAccess64(process: isize, base: u64) -> *mut u8;
-    fn SymGetModuleBase64(process: isize, address: u64) -> u64;
-    fn StackWalk64(
-        machine: u32,
-        process: isize,
-        thread: isize,
-        frame: *mut u8,
-        context: *mut Context,
-        read: *const u8,
-        table: unsafe extern "system" fn(isize, u64) -> *mut u8,
-        base: unsafe extern "system" fn(isize, u64) -> u64,
-        translate: *const u8,
-    ) -> i32;
-    fn SymFromAddrW(process: isize, address: u64, displacement: *mut u64, info: *mut u8) -> i32;
-    fn SymAddrIncludeInlineTrace(process: isize, address: u64) -> u32;
-    fn SymQueryInlineTrace(
-        process: isize,
-        start: u64,
-        start_context: u32,
-        start_return: u64,
-        current: u64,
-        context: *mut u32,
-        index: *mut u32,
-    ) -> i32;
-    fn SymFromInlineContextW(
-        process: isize,
-        address: u64,
-        inline: u32,
-        displacement: *mut u64,
-        info: *mut u8,
-    ) -> i32;
-}
 
 /// Samples are kept only while this is set (PROFILE=<phase> limits them to one phase).
 pub static ACTIVE: AtomicBool = AtomicBool::new(true);
 
 pub struct Sampler {
     stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<Vec<Vec<u64>>>>,
+    handle: Option<std::thread::JoinHandle<Result<Vec<Vec<u64>>, crate::system_dll::Missing>>>,
 }
 
 impl Sampler {
@@ -78,9 +48,14 @@ impl Sampler {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::spawn(move || {
+            let (walk, table, base) = (
+                StackWalk64()?,
+                SymFunctionTableAccess64()?,
+                SymGetModuleBase64()?,
+            );
             let process = unsafe { GetCurrentProcess() };
             unsafe {
-                SymSetOptions(0x2 | 0x10); // SYMOPT_UNDNAME | SYMOPT_LOAD_LINES
+                SymSetOptions()?(0x2 | 0x10); // SYMOPT_UNDNAME | SYMOPT_LOAD_LINES
                 let directory = symbols.unwrap_or_else(|| {
                     std::env::current_exe()
                         .unwrap()
@@ -90,7 +65,7 @@ impl Sampler {
                         .to_string()
                 });
                 let path: Vec<u16> = directory.encode_utf16().chain([0]).collect();
-                SymInitializeW(process, path.as_ptr(), 1);
+                SymInitializeW()?(process, path.as_ptr(), 1);
             }
             // THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION
             let thread = unsafe { OpenThread(0x2 | 0x8 | 0x40, 0, target) };
@@ -113,15 +88,15 @@ impl Sampler {
                     }
                     for _ in 0..64 {
                         let walked = unsafe {
-                            StackWalk64(
+                            walk(
                                 0x8664,
                                 process,
                                 thread,
                                 frame.as_mut_ptr(),
-                                &mut context,
+                                (&raw mut context).cast(),
                                 std::ptr::null(),
-                                SymFunctionTableAccess64,
-                                SymGetModuleBase64,
+                                table,
+                                base,
                                 std::ptr::null(),
                             )
                         };
@@ -137,7 +112,7 @@ impl Sampler {
                     stacks.push(stack);
                 }
             }
-            stacks
+            Ok(stacks)
         });
         Self {
             stop,
@@ -150,7 +125,10 @@ impl Sampler {
     #[expect(clippy::print_stderr, reason = "the profile report goes to stderr")]
     pub fn report(mut self, top: usize) {
         self.stop.store(true, Ordering::Relaxed);
-        let stacks = self.handle.take().unwrap().join().unwrap();
+        let stacks = match self.handle.take().unwrap().join().unwrap() {
+            Ok(stacks) => stacks,
+            Err(error) => return eprintln!("PROFILE no stacks: {error}"),
+        };
         let process = unsafe { GetCurrentProcess() };
         let mut names: HashMap<u64, Vec<String>> = HashMap::new();
         let mut resolve = |pc: u64, leaf: bool| -> Vec<String> {
@@ -220,12 +198,20 @@ fn new_info() -> Vec<u8> {
 
 /// The functions at `address`, innermost inlined frame first, the real function last.
 fn symbolize(process: isize, address: u64) -> Vec<String> {
+    let (Ok(include), Ok(query), Ok(from_inline), Ok(from_address)) = (
+        SymAddrIncludeInlineTrace(),
+        SymQueryInlineTrace(),
+        SymFromInlineContextW(),
+        SymFromAddrW(),
+    ) else {
+        return vec![format!("{address:#x}")];
+    };
     let mut frames = Vec::new();
     unsafe {
-        let inline = SymAddrIncludeInlineTrace(process, address);
+        let inline = include(process, address);
         if inline > 0 {
             let (mut context, mut index) = (0u32, 0u32);
-            if SymQueryInlineTrace(
+            if query(
                 process,
                 address,
                 0,
@@ -238,7 +224,7 @@ fn symbolize(process: isize, address: u64) -> Vec<String> {
                 for step in 0..inline {
                     let mut info = new_info();
                     let mut displacement = 0;
-                    if SymFromInlineContextW(
+                    if from_inline(
                         process,
                         address,
                         context + step,
@@ -253,7 +239,7 @@ fn symbolize(process: isize, address: u64) -> Vec<String> {
         }
         let mut info = new_info();
         let mut displacement = 0;
-        if SymFromAddrW(process, address, &mut displacement, info.as_mut_ptr()) != 0 {
+        if from_address(process, address, &mut displacement, info.as_mut_ptr()) != 0 {
             frames.push(symbol_name(&info));
         } else {
             frames.push(format!("{address:#x}"));

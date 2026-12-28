@@ -163,19 +163,21 @@ impl AccessibilityTree {
         if taken & bit == 0 {
             return None;
         }
-        let mut event = serde_json::json!({
-            "type": "accessibleAction", "id": host, "node": node, "action": action,
-        });
-        match &request.data {
+        let value = match &request.data {
             Some(accesskit::ActionData::NumericValue(value)) if value.is_finite() => {
-                event["value"] = serde_json::json!(value);
+                Some(crate::event::ActionValue::Number(*value))
             }
             Some(accesskit::ActionData::Value(value)) => {
-                event["value"] = serde_json::json!(value);
+                Some(crate::event::ActionValue::Text(value.to_string()))
             }
-            _ => {}
-        }
-        Some(Event::Json(event))
+            _ => None,
+        };
+        Some(Event::AccessibleAction(crate::event::AccessibleAction {
+            action,
+            id: host.clone(),
+            node: node.clone(),
+            value,
+        }))
     }
 
     /// The platform asked for the initial tree: the next update sends every node.
@@ -416,7 +418,7 @@ impl AccessibilityTree {
             let disabled = node.disabled || parent.is_some_and(|parent| parent.disabled);
             let inert = node.inert || parent.is_some_and(|parent| parent.inert);
             // A `<scene>`'s entities are 3D content, not boxes assistive technology can visit.
-            let display_none = node.string("display", "flex") == "none"
+            let display_none = node.string(crate::protocol::StyleKey::Display, "flex") == "none"
                 || node.kind.is_scene_entity()
                 || parent.is_some_and(|parent| parent.display_none);
             let invisible = tree.hidden_in(entry, parent.is_some_and(|parent| parent.invisible));

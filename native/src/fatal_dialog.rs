@@ -27,7 +27,7 @@ fn text(bytes: &[u8]) -> Result<&str, String> {
 /// which only ComCtl32 v6 exports, so the library would fail to load (error 127) in a host
 /// executable without a v6 manifest (bun.exe, node.exe, tjs.exe).
 #[cfg(target_os = "windows")]
-fn show(title: &str, message: &str) -> i32 {
+pub(crate) fn show(title: &str, message: &str) -> i32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
     };
@@ -51,7 +51,7 @@ fn show(title: &str, message: &str) -> i32 {
 }
 
 #[cfg(target_os = "linux")]
-fn show(title: &str, message: &str) -> i32 {
+pub(crate) fn show(title: &str, message: &str) -> i32 {
     let shown = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title(title)
@@ -67,6 +67,6 @@ fn show(title: &str, message: &str) -> i32 {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn show(_title: &str, _message: &str) -> i32 {
+pub(crate) fn show(_title: &str, _message: &str) -> i32 {
     1
 }

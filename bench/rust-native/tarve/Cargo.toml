@@ -1,0 +1,53 @@
+# The Tarve Rust version of bench/rust-native's scenes, set up as `create-tarve`'s Rust template
+# sets up an app (packages/create-tarve/templates/rust): a workspace of its own, Tarve's patches, the
+# template's profiles. `tarve build bench/rust-native/tarve` makes the release executable.
+[package]
+name = "bench-tarve-rust"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata.tarve]
+name = "bench"
+
+[[bin]]
+name = "bench"
+path = "src/main.rs"
+
+[dependencies]
+tarve = { path = "../../../rust/tarve" }
+
+# The app is a workspace of its own: Cargo reads [patch] only from the workspace it builds.
+[workspace]
+
+# Tarve's native runtime builds on patched copies of these crates (its native/Cargo.toml
+# [patch.crates-io]); Cargo applies a dependency's patches only from the app's workspace.
+[patch.crates-io]
+accesskit_windows = { path = "../../../native/vendor/accesskit_windows" }
+accesskit_atspi_common = { path = "../../../native/vendor/accesskit_atspi_common" }
+taffy = { path = "../../../native/vendor/taffy" }
+parley = { path = "../../../native/vendor/parley" }
+android-activity = { path = "../../../native/vendor/android-activity" }
+accesskit_android = { path = "../../../native/vendor/accesskit_android" }
+vello = { path = "../../../native/vendor/vello" }
+vello_encoding = { path = "../../../native/vendor/vello_encoding" }
+vello_shaders = { path = "../../../native/vendor/vello_shaders" }
+softbuffer = { path = "../../../native/vendor/softbuffer" }
+winit = { path = "../../../native/vendor/winit" }
+arboard = { path = "../../../native/vendor/arboard" }
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+# One executable: fat LTO across the app and the runtime, stripped.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# TARVE_NATIVE_PROFILE=release-dev tarve build: thin LTO, a faster optimized build (for local runs).
+[profile.release-dev]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

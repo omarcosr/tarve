@@ -76,7 +76,11 @@ impl Tree {
             at,
             host_clock,
         });
-        vec![json_event!({"type":"typeAhead", "id":holder, "query":query, "target":id})]
+        vec![Event::TypeAhead(crate::event::TypeAhead {
+            id: holder,
+            query: query.to_string(),
+            target: id.to_string(),
+        })]
     }
 
     /// Space, or Shift+Space, on `id` while its collection's type-ahead string is being typed: a
@@ -118,7 +122,7 @@ impl Tree {
     pub(super) fn multiselect_key(&mut self, id: &str, key: &str) -> Option<Vec<Event>> {
         let group = self.multiselectable_group(id)?.to_string();
         match key {
-            "ModSpace" | "SelectAll" => Some(vec![json_event!({"type":"key", "id":id, "key":key})]),
+            "ModSpace" | "SelectAll" => Some(vec![Event::Key(Key::new(id, key))]),
             "ShiftArrowUp" | "ShiftArrowDown" | "ShiftHome" | "ShiftEnd" | "ShiftPageUp"
             | "ShiftPageDown" => Some(self.rove_grid(id, &group, key)),
             _ => None,

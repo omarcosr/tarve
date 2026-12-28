@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCompositionCreateDevice, IDCompositionDevice,
-    IDCompositionRectangleClip, IDCompositionTarget, IDCompositionVisual,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, IDCompositionDevice, IDCompositionRectangleClip,
+    IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
@@ -142,7 +142,8 @@ impl Composition {
     ) -> Result<Self, String> {
         unsafe {
             let dxgi: IDXGIDevice = device.cast().map_err(win)?;
-            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi).map_err(win)?;
+            let composition: IDCompositionDevice =
+                crate::system_dll::create_composition_device(&dxgi)?.map_err(win)?;
             let target = composition.CreateTargetForHwnd(hwnd, true).map_err(win)?;
             let root = composition.CreateVisual().map_err(win)?;
             let ui = composition.CreateVisual().map_err(win)?;

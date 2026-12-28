@@ -1,0 +1,58 @@
+# Rust apps on Tarve: the native library linked in as a crate, no C ABI, no serialized protocol.
+# A workspace of its own, so building the cdylib every other host loads
+# (native/crates/tarve-native-cdylib) stays as it was.
+[workspace]
+resolver = "3"
+members = ["tarve", "tarve-macros", "parity"]
+
+[workspace.package]
+version = "0.17.3"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+tarve = { path = "tarve", default-features = false }
+tarve-macros = { path = "tarve-macros" }
+tarve-style = { path = "../native/crates/tarve-style" }
+tarve_native = { path = "../native", default-features = false }
+
+# native/Cargo.toml's patches (Cargo reads them only from the workspace being built), but QuickJS's
+# rquickjs-sys: only the JS runtime builds it (`android-js`), and an unused patch is a Cargo warning.
+[patch.crates-io]
+accesskit_windows = { path = "../native/vendor/accesskit_windows" }
+accesskit_atspi_common = { path = "../native/vendor/accesskit_atspi_common" }
+taffy = { path = "../native/vendor/taffy" }
+parley = { path = "../native/vendor/parley" }
+android-activity = { path = "../native/vendor/android-activity" }
+accesskit_android = { path = "../native/vendor/accesskit_android" }
+vello = { path = "../native/vendor/vello" }
+vello_encoding = { path = "../native/vendor/vello_encoding" }
+vello_shaders = { path = "../native/vendor/vello_shaders" }
+softbuffer = { path = "../native/vendor/softbuffer" }
+winit = { path = "../native/vendor/winit" }
+arboard = { path = "../native/vendor/arboard" }
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.release-dev]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
+# Generated fixtures: optimising them or describing them to a debugger takes gigabytes of memory.
+[profile.dev.package.tarve-parity]
+opt-level = 0
+debug = false
+
+# The runtime's own test builds: optimising 62,000 lines costs each one minutes and 5 GB. Timing tests
+# pass `--config profile.dev.package.tarve.opt-level=3`.
+[profile.dev.package.tarve]
+opt-level = 0

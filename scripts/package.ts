@@ -144,12 +144,14 @@ const entries = [
   ["packages/core/package-installer.ts", "package-installer.js"],
   // The Windows installer wizard `tarve package --format setup` builds, with the app embedded (setup-build.ts).
   ["packages/core/setup/app.tsx", "setup-app.js"],
+  // The linker script tarve-link.cmd runs under the build's runtime (rust-build.ts rustLinkOrder).
+  ["packages/core/rust-link.ts", "rust-link.js"],
   ["packages/protocol/src/index.ts", "protocol.js"],
 ];
 const results = await Promise.all(entries.map(([entry, naming]) => Bun.build({
   entrypoints: [join(root, entry)], outdir: output, naming,
-  // The CLI and the Node build API must start under Node as well as Bun.
-  target: entry.endsWith("/cli.ts") || entry.includes("/node-") || entry.endsWith("/package-installer.ts") ? "node" : "bun",
+  // The CLI, the Node build API and the linker script must start under Node as well as Bun.
+  target: entry.endsWith("/cli.ts") || entry.includes("/node-") || entry.endsWith("/package-installer.ts") || entry.endsWith("/rust-link.ts") ? "node" : "bun",
   external: ["#tarve/runtime", "#tarve/assets", "esbuild", "resedit", "typescript", "typescript/*"],
 })));
 for (const result of results) {
@@ -161,6 +163,8 @@ await cp(join(root, "packages/core/txiki"), join(output, "txiki"), { recursive: 
 await cp(join(root, "packages/core/android"), join(output, "android"), { recursive: true });
 // tarve skill prints it (cli.ts reads it beside cli.js).
 await copyFile(join(root, "packages/core/SKILL.md"), join(output, "SKILL.md"));
+// The link order of Rust apps' Windows builds (rust-build.ts reads it beside cli.js).
+await copyFile(join(root, "packages/core/rust-app-link-order.keys"), join(output, "rust-app-link-order.keys"));
 await writeNativeCompatibilityManifest(
   join(output, NATIVE_COMPATIBILITY_MANIFEST_NAME),
   compatibility,

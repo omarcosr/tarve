@@ -1,10 +1,12 @@
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { copyFile, mkdir } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { builtinModules } from "node:module";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { Plugin } from "esbuild";
 import { frameworkPlugins } from "./framework-plugins";
+import { chosenBuildTarget, userLinkerConfigured } from "./rust-app";
+import { linkCommand, linkEnvironment, linkScript, readLinkReports, type LinkReport } from "./rust-link";
 import { hostBuildTarget, targetConfig, type BuildTarget } from "./targets";
 
 /** Optional subsystems of the native library (native/Cargo.toml `[features]`). */
@@ -161,6 +163,41 @@ export function canTrimNative(target: BuildTarget): boolean {
   return target === hostBuildTarget() && existsSync(manifest) && spawnSync("cargo", ["--version"], { stdio: "ignore", shell: process.platform === "win32" }).status === 0;
 }
 
+/** The link order of the Windows x64 release library, made at Tarve's release (`bun scripts/link-order.ts`). */
+export const LINK_ORDER_KEYS = join(repository, "native/link-order.keys");
+
+/**
+ * A Windows x64 release build of the library links through tarve-link.cmd (rust-link.ts): rust-lld puts
+ * what an app runs up to its first frame first (LINK_ORDER_KEYS), unless a linker of the developer's own
+ * or a target other than x86_64-pc-windows-msvc is configured, or the target folder's path holds a %.
+ * Sets Cargo's `env` for it (rustc also needs -Clinker-flavor=msvc); returns what the links did, to
+ * print after Cargo, or undefined for Cargo's own link.
+ */
+export function orderNativeLink(target: BuildTarget, targetDirectory: string, env: NodeJS.ProcessEnv): (() => string[]) | undefined {
+  const script = linkScript(import.meta.dirname);
+  const chosen = chosenBuildTarget(manifest, env);
+  if (target !== "windows-x64" || !script || (chosen && chosen !== "x86_64-pc-windows-msvc") || userLinkerConfigured(manifest, env)) return undefined;
+  const linker = linkCommand(join(targetDirectory, "tarve-link"));
+  if (!linker) return undefined;
+  const report = join(targetDirectory, "tarve-link-report.jsonl");
+  rmSync(report, { force: true });
+  env.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = linker;
+  Object.assign(env, linkEnvironment(script, LINK_ORDER_KEYS, report, targetConfig(target).nativeName));
+  return () => linkOrderSummary(readLinkReports(report));
+}
+
+/**
+ * What the links of a build did with the link order, a line each; a warning when under 70% of the
+ * keys matched: the library's code moved on, `bun scripts/link-order.ts` makes them again.
+ */
+export function linkOrderSummary(reports: readonly LinkReport[]): string[] {
+  return reports.map(report => {
+    const share = report.keys ? Math.floor(100 * report.matched / report.keys) : 0;
+    const line = report.notice ?? `${basename(report.output)}: linked by rust-lld in the link order, ${report.matched} of ${report.keys} keys matched (${share}%)`;
+    return report.matched < 0.7 * report.keys ? `${line}\nwarning: under 70% of native/link-order.keys match: make them again (bun scripts/link-order.ts)` : line;
+  });
+}
+
 /** Compiles the native library with only `features` (plus the allocator defaults); returns its path. */
 export async function buildTrimmedNative(target: BuildTarget, features: readonly NativeFeature[]): Promise<string> {
   const config = targetConfig(target);
@@ -168,9 +205,10 @@ export async function buildTrimmedNative(target: BuildTarget, features: readonly
   const profile = nativeReleaseProfile();
   const targetDirectory = join(repository, "native/target-features");
   const env = { ...process.env };
+  const order = orderNativeLink(target, targetDirectory, env);
   if (config.platform === "win32") {
     // Same as the release library: the CRT stays inside the DLL.
-    env.RUSTFLAGS = `${env.RUSTFLAGS ?? ""} -Ctarget-feature=+crt-static`.trim();
+    env.RUSTFLAGS = `${env.RUSTFLAGS ?? ""} -Ctarget-feature=+crt-static${order ? " -Clinker-flavor=msvc" : ""}`.trim();
   }
   const args = [
     "build", "--profile", profile, "--locked", "--manifest-path", manifest, "--target-dir", targetDirectory,
@@ -179,6 +217,7 @@ export async function buildTrimmedNative(target: BuildTarget, features: readonly
   const cargo = spawn("cargo", args, { cwd: repository, env, stdio: ["ignore", "inherit", "inherit"], shell: process.platform === "win32" });
   const status = await new Promise<number | null>(done => cargo.on("close", done));
   if (status !== 0) throw new Error(`Native build with features [${features.join(", ")}] failed.`);
+  for (const line of order?.() ?? []) console.log(line);
   const output = join(repository, "native/bin-features", key);
   await mkdir(output, { recursive: true });
   const library = join(output, config.nativeName);

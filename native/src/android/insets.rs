@@ -48,7 +48,7 @@ pub(crate) fn current() -> [i32; 4] {
 
 /// A `safeArea` event when the insets changed since the last one (`scale`: physical pixels per
 /// logical one).
-pub(crate) fn safe_area_event(scale: f64) -> Option<serde_json::Value> {
+pub(crate) fn safe_area_event(scale: f64) -> Option<crate::event::Event> {
     let insets = *INSETS.lock().unwrap_or_else(|p| p.into_inner());
     let current = Some((insets, scale.to_bits()));
     let mut sent = SENT.lock().unwrap_or_else(|p| p.into_inner());

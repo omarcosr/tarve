@@ -98,16 +98,18 @@ impl Tree {
         };
         let state = self.visual_state_for(id, &entry.node);
         if matches!(
-            visual_string(&entry.node, "outlineStyle", "solid", state),
+            visual_string(&entry.node, StyleKey::OutlineStyle, "solid", state),
             "none" | "hidden"
         ) {
             return 0.0;
         }
-        let width = visual_number(&entry.node, "outlineWidth", 0.0, state).max(0.0);
+        let width = visual_number(&entry.node, StyleKey::OutlineWidth, 0.0, state).max(0.0);
         if width == 0.0 {
             return 0.0;
         }
-        f64::from((width + visual_number(&entry.node, "outlineOffset", 0.0, state)).max(0.0))
+        f64::from(
+            (width + visual_number(&entry.node, StyleKey::OutlineOffset, 0.0, state)).max(0.0),
+        )
     }
 
     /// `focusEnter` / `focusLeave` for each `report_focus_within` node keyboard focus came into
@@ -146,16 +148,24 @@ impl Tree {
         let previous = std::mem::replace(&mut self.focus_within.0, self.focused.clone());
         for id in &previous_holders {
             if !self.focus_within.1.contains(id) && self.entries.contains_key(id.as_str()) {
-                self.pending_interaction_events.push(json_event!({
-                    "type":"focusLeave", "id":id, "target":previous, "relatedTarget":self.focused
-                }));
+                self.pending_interaction_events.push(Event::FocusLeave(
+                    crate::event::FocusWithin {
+                        id: id.clone(),
+                        related_target: self.focused.clone(),
+                        target: previous.clone(),
+                    },
+                ));
             }
         }
         for id in self.focus_within.1.iter().rev() {
             if !previous_holders.contains(id) {
-                self.pending_interaction_events.push(json_event!({
-                    "type":"focusEnter", "id":id, "target":self.focused, "relatedTarget":previous
-                }));
+                self.pending_interaction_events.push(Event::FocusEnter(
+                    crate::event::FocusWithin {
+                        id: id.clone(),
+                        related_target: previous.clone(),
+                        target: self.focused.clone(),
+                    },
+                ));
             }
         }
     }

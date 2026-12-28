@@ -3,7 +3,7 @@
 //! other window (its twin) and answers with the twin's answer, icons it reads before the sender
 //! gets its answer, and keeping the top window the first of its class. All on the window's thread.
 use super::payload::{CopyData, WM_COPYDATA};
-use super::{MAX_MESSAGES, MessageName, Options, icon, resolve, wide};
+use super::{ChildWindowInfo, MAX_MESSAGES, MessageName, Options, icon, resolve, wide};
 use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
@@ -29,7 +29,7 @@ const KEEP_FIRST_TIMER: usize = 0x7461_7276;
 /// whose answer becomes theirs.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Forward {
+pub struct Forward {
     #[serde(default)]
     pub messages: Vec<MessageName>,
     #[serde(default)]
@@ -40,7 +40,7 @@ pub(crate) struct Forward {
 /// Where a message carries an icon whose pixels reach JavaScript (read before the answer).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct IconSource {
+pub struct IconSource {
     pub message: MessageName,
     /// WM_COPYDATA: only this dwData (a decimal u64).
     pub dw_data: Option<String>,
@@ -158,22 +158,19 @@ impl Relay {
         &self,
         top: HWND,
         class: &[u16],
-        children: &[serde_json::Value],
+        children: &[ChildWindowInfo],
     ) -> Result<(), String> {
         {
             let mut paths = self.paths.borrow_mut();
             paths.insert(top as usize, vec![class.to_vec()]);
             // Depth first: a parent's path is there before its children's.
             for child in children {
-                let number = |key: &str| {
-                    child[key]
-                        .as_str()
-                        .and_then(|text| text.parse::<usize>().ok())
-                        .unwrap_or(0)
-                };
-                let mut path = paths.get(&number("parent")).cloned().unwrap_or_default();
-                path.push(wide(child["className"].as_str().unwrap_or("")));
-                paths.insert(number("hwnd"), path);
+                let mut path = paths
+                    .get(&(child.parent as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                path.push(wide(&child.class_name));
+                paths.insert(child.hwnd as usize, path);
             }
         }
         self.top.set(top as usize);

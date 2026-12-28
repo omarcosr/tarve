@@ -32,14 +32,34 @@ impl Reader<'_> {
         for value in &mut coeffs {
             *value = self.number()?;
         }
-        Ok(Pattern {
+        Ok(Pattern::new(
             index,
-            repeat_x: repeat & 1 != 0,
-            repeat_y: repeat & 2 != 0,
+            (repeat & 1 != 0, repeat & 2 != 0),
             sampling,
-            matrix: Affine::new(coeffs),
-            alpha: self.number()? as f32,
-        })
+            Affine::new(coeffs),
+            self.number()? as f32,
+        ))
+    }
+}
+
+impl Pattern {
+    /// The image `index` tiled across and down as `repeat` says, sampled with `sampling`,
+    /// through `matrix` (pattern space to user space), at `alpha`.
+    pub(super) fn new(
+        index: usize,
+        (repeat_x, repeat_y): (bool, bool),
+        sampling: Sampling,
+        matrix: Affine,
+        alpha: f32,
+    ) -> Self {
+        Self {
+            index,
+            repeat_x,
+            repeat_y,
+            sampling,
+            matrix,
+            alpha,
+        }
     }
 }
 

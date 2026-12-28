@@ -101,9 +101,13 @@ pub(crate) struct VideoLoad<'a> {
     pub volume: f32,
 }
 
-pub(crate) fn media_error(id: &str, message: impl Into<String>) -> serde_json::Value {
+pub(crate) fn media_error(id: &str, message: impl Into<String>) -> crate::event::Event {
     let message = message.into();
-    serde_json::json!({"type":"media", "id":id, "event":"error", "code":media_error_code(&message), "message":message})
+    crate::event::Event::MediaError(crate::event::MediaError {
+        code: media_error_code(&message),
+        id: id.to_string(),
+        message,
+    })
 }
 
 /// The kind of a media failure, as HTMLMediaElement's `MediaError.code`:

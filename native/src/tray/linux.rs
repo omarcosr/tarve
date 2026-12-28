@@ -36,12 +36,12 @@ fn no_host(error: &dyn std::fmt::Display) -> String {
 
 /// What choosing the item `command` of the menu sends.
 fn chosen(tray: &Sni, command: usize) {
-    if let Some(event) = tray
+    if let Some(chosen) = tray
         .commands
         .get(command)
         .and_then(|command| menu_event(&tray.tray, command))
     {
-        send(&tray.proxy, event);
+        let _ = tray.proxy.send_event(chosen);
     }
 }
 
@@ -258,7 +258,7 @@ impl Tray {
         &mut self,
         tray: &str,
         options: Option<TrayOptions>,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Event>, String> {
         let at = self.items.iter().position(|item| item.tray == tray);
         let Some(options) = options else {
             if let Some(handle) = at.and_then(|at| self.items.remove(at).handle) {
@@ -277,8 +277,10 @@ impl Tray {
             self.items.len() - 1
         });
         let item = &mut self.items[at];
-        if let Some(bytes) = icon_bytes(options.icon_data.as_ref())? {
-            item.icon = pixmaps(&decode_icon(&bytes)?);
+        if let Some(crate::image_data::IconPixels::Rgba(image)) =
+            icon_pixels(options.icon_data.as_ref())?
+        {
+            item.icon = pixmaps(&image);
         }
         let tooltip = options.tooltip.unwrap_or_default();
         if let Some(handle) = item.handle.as_ref().filter(|handle| !handle.is_closed()) {

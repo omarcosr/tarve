@@ -177,7 +177,11 @@ jobs:
 
       - name: Native unit tests (darwin)
         if: matrix.tests
-        run: cargo test --manifest-path native/Cargo.toml --locked --lib
+        run: cargo test --manifest-path native/Cargo.toml --locked --workspace --exclude tarve-native-cdylib --lib
+
+      - name: Native unit tests (darwin, Rust apps)
+        if: matrix.tests
+        run: cargo test --manifest-path native/Cargo.toml --locked -p tarve_native --lib --features rust-host
 
       # scripts/package.ts --native-only -> scripts/native.ts buildNative(): release
       # libtarve_native.dylib + runtime.json in native/darwin-<arch>/.

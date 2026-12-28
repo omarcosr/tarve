@@ -190,8 +190,10 @@ unsafe fn read_urls(pasteboard: *mut AnyObject) -> (Vec<String>, Vec<String>) {
     (paths, urls)
 }
 
-/// A dropped image as straight RGBA: PNG, else TIFF turned into PNG by AppKit.
+/// A dropped image as straight RGBA: PNG, else TIFF turned into PNG by AppKit. Read only once
+/// the app installed the codecs: none of its targets takes images before (`filled_full`).
 unsafe fn read_image(pasteboard: *mut AnyObject) -> Option<(u32, u32, Vec<u8>)> {
+    let codecs = crate::image_codecs::filled_full()?;
     let png = unsafe {
         let data: *mut AnyObject = msg_send![pasteboard, dataForType: &*ns_string(TYPE_PNG)];
         match data_bytes(data) {
@@ -219,9 +221,7 @@ unsafe fn read_image(pasteboard: *mut AnyObject) -> Option<(u32, u32, Vec<u8>)> 
             }
         }
     };
-    let rgba = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
+    let rgba = (codecs.png_image)(&png).ok()?.into_rgba8();
     Some((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
@@ -616,15 +616,9 @@ enum PasteboardValue {
     Data(Vec<u8>),
 }
 
+/// The dragged image as a PNG file: it came as a `SystemImage`, which installed the codecs.
 fn png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(rgba).ok()?;
-    writer.finish().ok()?;
-    Some(out)
+    (crate::image_codecs::full("dragged image").ok()?.png_file)(width, height, rgba)
 }
 
 /// Begins dragging `outgoing` out of the window's view; `shared.finished` and a wake follow

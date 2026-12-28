@@ -8,22 +8,21 @@ pub(super) fn rgba_of(colour: Color) -> [f32; 4] {
 /// absent or invalid means no glass. `filter` runs after the glass's own blur: its colour
 /// functions and further blurs in order (blurs compose into one, whose variance is theirs added;
 /// without a blur of its own, the colour functions before the list's first blur run before it).
-pub(crate) fn glass_params(value: &Value) -> Option<crate::paint::GlassParams> {
-    let object = value.as_object()?;
+pub(crate) fn glass_params(value: View<'_>) -> Option<crate::paint::GlassParams> {
+    if !value.is_object() {
+        return None;
+    }
     let number = |key: &str, fallback: f32| {
-        object
+        value
             .get(key)
-            .and_then(Value::as_f64)
+            .as_f64()
             .map_or(fallback, |value| value as f32)
             .max(0.0)
     };
     // `max` drops a NaN fallback, so the key's presence is checked on its own.
-    let blur = object
-        .get("blur")
-        .and_then(Value::as_f64)
-        .filter(|blur| blur.is_finite())? as f32;
+    let blur = value.get("blur").as_f64().filter(|blur| blur.is_finite())? as f32;
     let blur = blur.max(0.0);
-    let list = object.get("filter").unwrap_or(&Value::Null);
+    let list = value.get("filter");
     let (mut variance, mut pre, mut blurred) = (f64::from(blur).powi(2), 0, blur > 0.0);
     for (key, value) in filter_entries(list) {
         if key == "blur" {
@@ -47,14 +46,14 @@ pub(crate) fn glass_params(value: &Value) -> Option<crate::paint::GlassParams> {
         refraction: number("refraction", 0.0).min(48.0),
         highlight: number("highlight", 0.0).min(1.0),
         magnify: number("magnify", 0.0).min(0.3),
-        merge: object
+        merge: value
             .get("merge")
-            .and_then(Value::as_str)
+            .text()
             .filter(|key| !key.is_empty())
             .map_or(0, |key| {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                key.hash(&mut hasher);
+                key.as_ref().hash(&mut hasher);
                 hasher.finish().max(1)
             }),
         blend: number("blend", 0.0).min(128.0),
@@ -63,17 +62,12 @@ pub(crate) fn glass_params(value: &Value) -> Option<crate::paint::GlassParams> {
 }
 
 /// The one-key objects of a `filter` list (`[{ "grayscale": 1 }, { "blur": 4 }]`), in order.
-fn filter_entries(value: &Value) -> impl Iterator<Item = (&str, &Value)> {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.as_object()?.iter().next())
-        .map(|(key, value)| (key.as_str(), value))
+fn filter_entries(value: View<'_>) -> impl Iterator<Item = (&str, View<'_>)> {
+    value.items().filter_map(|entry| entry.entries()?.next())
 }
 
 /// A colour function of a `filter` list entry: amounts are not negative (an angle may be).
-fn color_function(key: &str, value: &Value) -> Option<(crate::paint::ColorFunction, f32)> {
+fn color_function(key: &str, value: View<'_>) -> Option<(crate::paint::ColorFunction, f32)> {
     let function = crate::paint::ColorFunction::named(key)?;
     let amount = value.as_f64().filter(|amount| {
         amount.is_finite() && (*amount >= 0.0 || function == crate::paint::ColorFunction::HueRotate)
@@ -83,7 +77,7 @@ fn color_function(key: &str, value: &Value) -> Option<(crate::paint::ColorFuncti
 
 /// The colour functions of a `filter` list, in order.
 pub(crate) fn color_functions(
-    value: &Value,
+    value: View<'_>,
 ) -> impl Iterator<Item = (crate::paint::ColorFunction, f32)> + '_ {
     filter_entries(value).filter_map(|(key, value)| color_function(key, value))
 }
@@ -93,39 +87,47 @@ pub(crate) fn color_functions(
 /// deviation), `dropShadow` (`{ x, y, blur?, color? }`, blur a radius; without a colour or with
 /// `currentColor`, `current`, as CSS) or a colour function.
 pub(crate) fn filter_steps(
-    value: &Value,
+    value: View<'_>,
     scale: f64,
     current: impl Fn() -> Color,
 ) -> Vec<crate::paint::FilterStep> {
     use crate::paint::FilterStep;
-    let step = |key: &str, value: &Value| match key {
+    let step = |key: &str, value: View<'_>| match key {
         "blur" => value
             .as_f64()
             .filter(|sigma| sigma.is_finite() && *sigma > 0.0)
             .map(|sigma| FilterStep::Blur(sigma.min(200.0) * scale)),
         "dropShadow" => {
-            let shadow = value.as_object()?;
-            let number = |key: &str| shadow.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            if !value.is_object() {
+                return None;
+            }
+            let number = |key: &str| value.get(key).as_f64().unwrap_or(0.0);
+            let colour = value.get("color");
             Some(FilterStep::DropShadow {
                 offset: Vec2::new(number("x") * scale, number("y") * scale),
                 sigma: number("blur").max(0.0) / 2.0 * scale,
-                color: match shadow.get("color").and_then(Value::as_str) {
-                    Some(colour) if !colour.eq_ignore_ascii_case("currentColor") => color(colour),
-                    _ => current(),
+                color: if colour
+                    .as_str()
+                    .is_some_and(|colour| colour.eq_ignore_ascii_case("currentColor"))
+                {
+                    current()
+                } else {
+                    string_color(colour).unwrap_or_else(&current)
                 },
             })
         }
         _ => color_function(key, value)
             .map(|(function, amount)| FilterStep::Matrix(function.matrix(amount))),
     };
-    match value {
-        Value::Object(object) => ["dropShadow", "blur"]
+    if value.is_object() {
+        ["dropShadow", "blur"]
             .into_iter()
-            .filter_map(|key| step(key, object.get(key)?))
-            .collect(),
-        _ => filter_entries(value)
+            .filter_map(|key| step(key, value.field(key)?))
+            .collect()
+    } else {
+        filter_entries(value)
             .filter_map(|(key, value)| step(key, value))
-            .collect(),
+            .collect()
     }
 }
 
@@ -139,11 +141,19 @@ pub(super) const GRADIENT_STOP: usize = 6;
 
 /// A CSS length as (value, unit): unit 1 is px; unit 0 is a fraction
 /// (`"N%"`). Plain numbers are px.
-pub(super) fn gradient_length(value: &Value) -> Option<(f32, f32)> {
+pub(super) fn gradient_length(value: View<'_>) -> Option<(f32, f32)> {
     if let Some(number) = value.as_f64() {
         return Some((number as f32, 1.0));
     }
-    let text = value.as_str()?.trim();
+    match value.value() {
+        Some(&StyleValue::Length(px, tarve_style::Unit::Px)) => return Some((px as f32, 1.0)),
+        Some(&StyleValue::Length(percent, tarve_style::Unit::Percent)) => {
+            return Some((percent as f32 / 100.0, 0.0));
+        }
+        _ => {}
+    }
+    let text = value.text()?;
+    let text = text.trim();
     if let Some(px) = text.strip_suffix("px") {
         return px.trim().parse::<f32>().ok().map(|px| (px, 1.0));
     }
@@ -156,14 +166,11 @@ pub(super) fn gradient_length(value: &Value) -> Option<(f32, f32)> {
 
 /// A radial centre coordinate as (value, unit): unit 0 is a fraction of the
 /// box, 1 is px from the left/top edge, 2 is px from the right/bottom edge.
-pub(super) fn gradient_centre(at: Option<&Value>, key: &str, end_edge: &str) -> (f32, f32) {
-    let value = at.and_then(|at| at.get(key));
-    let from_end = at
-        .and_then(|at| at.get(format!("{key}Edge")))
-        .and_then(Value::as_str)
-        == Some(end_edge);
+pub(super) fn gradient_centre(at: Option<View<'_>>, key: &str, end_edge: &str) -> (f32, f32) {
+    let value = at.and_then(|at| at.field(key));
+    let from_end = at.is_some_and(|at| at.get(&format!("{key}Edge")).is_str(end_edge));
     match value {
-        Some(Value::Number(number)) => (number.as_f64().unwrap_or(0.5) as f32, 0.0),
+        Some(number) if number.is_number() => (number.as_f64().unwrap_or(0.5) as f32, 0.0),
         Some(other) => match gradient_length(other) {
             Some((px, unit)) if unit > 0.5 => (px, if from_end { 2.0 } else { 1.0 }),
             Some((fraction, _)) if from_end => (1.0 - fraction, 0.0),
@@ -182,31 +189,30 @@ pub(super) fn gradient_centre(at: Option<&Value>, key: &str, end_edge: &str) -> 
 /// as fractions; size 0 farthest-corner, 1 closest-side, 2 farthest-side,
 /// 3 closest-corner, 4 explicit sx/sy); kind 3 is conic (a = `from` in
 /// degrees, b/c = centre). Stop units: 0 fraction, 1 px, 2 auto.
-pub(super) fn background_vector(value: &Value) -> Vec<f32> {
-    if let Some(text) = value.as_str() {
-        return rgba_of(color(text)).to_vec();
+pub(super) fn background_vector(value: View<'_>) -> Vec<f32> {
+    if let Some(colour) = string_color(value) {
+        return rgba_of(colour).to_vec();
     }
-    let Some(object) = value.as_object() else {
+    if !value.is_object() {
         return vec![0.0; 4];
-    };
-    let stops: Vec<f32> = object
+    }
+    let stops: Vec<f32> = value
         .get("stops")
-        .and_then(Value::as_array)
+        .as_array()
         .map(|stops| {
             stops
-                .iter()
                 .flat_map(|stop| {
-                    let offset = stop.get("offset").filter(|offset| !offset.is_null());
+                    let offset = stop.field("offset").filter(|offset| !offset.is_null());
                     let (offset, unit) = match offset {
                         None => (0.0, 2.0),
-                        Some(Value::Number(number)) => (number.as_f64().unwrap_or(0.0) as f32, 0.0),
+                        Some(number) if number.is_number() => {
+                            (number.as_f64().unwrap_or(0.0) as f32, 0.0)
+                        }
                         Some(other) => gradient_length(other).unwrap_or((0.0, 2.0)),
                     };
-                    let [r, g, b, a] = rgba_of(color(
-                        stop.get("color")
-                            .and_then(Value::as_str)
-                            .unwrap_or("#00000000"),
-                    ));
+                    let [r, g, b, a] = rgba_of(
+                        string_color(stop.get("color")).unwrap_or_else(|| color("#00000000")),
+                    );
                     [offset, unit, r, g, b, a]
                 })
                 .collect()
@@ -215,34 +221,40 @@ pub(super) fn background_vector(value: &Value) -> Vec<f32> {
     if stops.is_empty() {
         return vec![0.0; 4];
     }
-    let repeat = if object.get("repeating").and_then(Value::as_bool) == Some(true) {
+    let repeat = if value.get("repeating").as_bool() == Some(true) {
         1.0
     } else {
         0.0
     };
-    let kind = object.get("type").and_then(Value::as_str);
-    let header: [f32; GRADIENT_HEADER] = if kind == Some("conic") {
-        let at = object.get("at");
+    let kind = value.get("type");
+    let header: [f32; GRADIENT_HEADER] = if kind.is_str("conic") {
+        let at = value.field("at");
         let (centre_x, centre_y) = (
             gradient_centre(at, "x", "right"),
             gradient_centre(at, "y", "bottom"),
         );
-        let from = object.get("from").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let from = value.get("from").as_f64().unwrap_or(0.0) as f32;
         [
             3.0, from, centre_x.0, centre_y.0, repeat, 0.0, 0.0, 0.0, 0.0, 0.0, centre_x.1,
             centre_y.1,
         ]
-    } else if kind == Some("radial") {
-        let at = object.get("at");
+    } else if kind.is_str("radial") {
+        let at = value.field("at");
         let (centre_x, centre_y) = (
             gradient_centre(at, "x", "right"),
             gradient_centre(at, "y", "bottom"),
         );
-        let circle = object.get("shape").and_then(Value::as_str) == Some("circle");
-        let size = object.get("size").unwrap_or(&Value::Null);
-        let (code, x, y) = match size {
-            Value::String(keyword) if !keyword.ends_with("px") && !keyword.ends_with('%') => (
-                match keyword.as_str() {
+        let circle = value.get("shape").is_str("circle");
+        let size = value.get("size");
+        let keyword = match size.value() {
+            Some(StyleValue::Length(_, tarve_style::Unit::Px | tarve_style::Unit::Percent)) => None,
+            _ => size
+                .text()
+                .filter(|keyword| !keyword.ends_with("px") && !keyword.ends_with('%')),
+        };
+        let (code, x, y) = if let Some(keyword) = keyword {
+            (
+                match keyword.as_ref() {
                     "closest-side" => 1.0,
                     "farthest-side" => 2.0,
                     "closest-corner" => 3.0,
@@ -250,18 +262,20 @@ pub(super) fn background_vector(value: &Value) -> Vec<f32> {
                 },
                 (0.0, 0.0),
                 (0.0, 0.0),
-            ),
-            Value::Array(pair) => match (
-                pair.first().and_then(gradient_length),
-                pair.get(1).and_then(gradient_length),
+            )
+        } else if let Some(mut pair) = size.as_array() {
+            match (
+                pair.next().and_then(gradient_length),
+                pair.next().and_then(gradient_length),
             ) {
                 (Some(x), Some(y)) => (4.0, x, y),
                 _ => (0.0, (0.0, 0.0), (0.0, 0.0)),
-            },
-            other => match gradient_length(other) {
+            }
+        } else {
+            match gradient_length(size) {
                 Some(length) => (4.0, length, length),
                 None => (0.0, (0.0, 0.0), (0.0, 0.0)),
-            },
+            }
         };
         [
             2.0,
@@ -278,7 +292,7 @@ pub(super) fn background_vector(value: &Value) -> Vec<f32> {
             centre_y.1,
         ]
     } else {
-        let to = object.get("to").and_then(Value::as_str).unwrap_or("");
+        let to = value.get("to").text().unwrap_or_default();
         let has = |word: &str| to.split_whitespace().any(|part| part == word);
         let x: f32 = if has("right") {
             1.0
@@ -298,7 +312,7 @@ pub(super) fn background_vector(value: &Value) -> Vec<f32> {
             (0.0, x, y)
         } else if to.is_empty() {
             (
-                object.get("angle").and_then(Value::as_f64).unwrap_or(180.0) as f32,
+                value.get("angle").as_f64().unwrap_or(180.0) as f32,
                 0.0,
                 0.0,
             )
@@ -314,7 +328,7 @@ pub(super) fn background_vector(value: &Value) -> Vec<f32> {
 
 /// A colour-or-gradient style value as a motion vector (see
 /// `background_vector`); missing values use `fallback`.
-pub(super) fn paint_vector(value: &Value, fallback: &str) -> Vec<f32> {
+pub(super) fn paint_vector(value: View<'_>, fallback: &str) -> Vec<f32> {
     if value.is_null() {
         rgba_of(color(fallback)).to_vec()
     } else {

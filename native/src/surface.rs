@@ -22,7 +22,7 @@
 //!   moved and sized with layout, the producer draws into (libmpv's `wid`, GL/Vulkan on it).
 //!   Fastest on X11, but a native child view: it shows above the UI drawn over its box.
 
-use serde_json::{Value, json};
+use crate::event::{Event, SurfaceEvent};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -180,16 +180,22 @@ impl DisplayFrames {
     }
 }
 
-fn event(id: &str, name: &str, bounds: [i32; 4], scale: f64) -> Value {
+fn event(id: &str, name: &'static str, bounds: [i32; 4], scale: f64) -> Event {
+    Event::Surface(surface_event(id, name, bounds, scale))
+}
+
+fn surface_event(id: &str, name: &'static str, bounds: [i32; 4], scale: f64) -> SurfaceEvent {
     let (width, height) = size(bounds);
-    json!({
-        "type": "surface",
-        "id": id,
-        "event": name,
-        "width": width,
-        "height": height,
-        "scale": scale,
-    })
+    SurfaceEvent {
+        event: name,
+        handle: None,
+        handle_type: None,
+        height,
+        id: id.to_string(),
+        message: None,
+        scale,
+        width,
+    }
 }
 
 impl Surfaces {
@@ -380,7 +386,7 @@ impl Surfaces {
         mode: Mode,
         bounds: [i32; 4],
         scale: f64,
-    ) -> (Value, Mode, Presenter) {
+    ) -> (Event, Mode, Presenter) {
         let (mode, made, failure) = match self.create(mode, bounds) {
             Ok(made) => (mode, made, None),
             Err(message) => {
@@ -391,13 +397,11 @@ impl Surfaces {
             }
         };
         let (presenter, handle, kind) = made;
-        let mut ready = event(id, "ready", bounds, scale);
-        ready["handle"] = Value::from(handle);
-        ready["handleType"] = Value::from(kind);
-        if let Some(message) = failure {
-            ready["message"] = Value::from(message);
-        }
-        (ready, mode, presenter)
+        let mut ready = surface_event(id, "ready", bounds, scale);
+        ready.handle = Some(handle);
+        ready.handle_type = Some(kind);
+        ready.message = failure;
+        (Event::Surface(ready), mode, presenter)
     }
 
     /// Follows the tree's surfaces (`boxes`: device pixels, and whether it asks for a native
@@ -409,7 +413,7 @@ impl Surfaces {
         boxes: Vec<(String, [i32; 4], bool, bool)>,
         scale: f64,
         host: Host,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         let mut events = Vec::new();
         let mut seen = std::collections::HashSet::with_capacity(boxes.len());
         for (id, bounds, native, frames) in boxes {
@@ -525,7 +529,7 @@ impl Surfaces {
         display: DisplayFrames,
         scale: f64,
         shown: impl Fn(&str) -> bool,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         let by = display.next(now);
         self.entries
             .iter()

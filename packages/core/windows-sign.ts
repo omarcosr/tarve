@@ -9,6 +9,7 @@ import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, r
 import { tmpdir } from "node:os";
 import { basename, delimiter, join, resolve } from "node:path";
 import { findPackageRoot } from "./src/plugins/discovery";
+import { appManifest } from "./app-manifest";
 
 export interface WindowsSignOptions {
   /** PKCS#12 certificate file (.pfx or .p12). */
@@ -48,17 +49,19 @@ export const runSigner: SignRunner = (command, args, { secrets, input, label = b
  * relative to the working directory). Undefined when no certificate is set.
  */
 export function windowsSignConfig(entrypoint: string, overrides: Partial<WindowsSignOptions> = {}): WindowsSignOptions | undefined {
-  const root = findPackageRoot(entrypoint);
-  const config = root ? (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { tarve?: { windows?: { sign?: unknown } } }).tarve?.windows?.sign : undefined;
+  const found = appManifest(entrypoint, findPackageRoot);
+  const root = found?.root;
+  const source = found?.source ?? "package.json";
+  const config = (found?.manifest as { tarve?: { windows?: { sign?: unknown } } } | undefined)?.tarve?.windows?.sign;
   const fromPackage: Partial<WindowsSignOptions> = {};
   if (config !== undefined) {
-    if (!config || typeof config !== "object" || Array.isArray(config)) throw new TypeError("package.json tarve.windows.sign must be an object");
+    if (!config || typeof config !== "object" || Array.isArray(config)) throw new TypeError(`${source} tarve.windows.sign must be an object`);
     const fields = config as Record<string, unknown>;
-    if ("password" in fields) throw new TypeError("package.json tarve.windows.sign.password is not read: keep the password in an environment variable and name it in passwordEnv");
+    if ("password" in fields) throw new TypeError(`${source} tarve.windows.sign.password is not read: keep the password in an environment variable and name it in passwordEnv`);
     for (const key of ["certificate", "passwordEnv", "timestampUrl", "tool"] as const) {
       const value = fields[key];
       if (value === undefined) continue;
-      if (typeof value !== "string" || !value.trim()) throw new TypeError(`package.json tarve.windows.sign.${key} must be a non-empty string`);
+      if (typeof value !== "string" || !value.trim()) throw new TypeError(`${source} tarve.windows.sign.${key} must be a non-empty string`);
       fromPackage[key] = key === "certificate" || (key === "tool" && /[\\/]/.test(value)) ? resolve(root!, value) : value;
     }
   }

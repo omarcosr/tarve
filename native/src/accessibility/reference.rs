@@ -101,7 +101,12 @@ fn hidden(tree: &Tree, id: &str, modal: Option<&str>) -> bool {
     let mut current = Some(id);
     while let Some(current_id) = current {
         let entry = &tree.entries[current_id];
-        if entry.node.string("display", "flex") == "none" || entry.node.inert {
+        if entry
+            .node
+            .string(crate::protocol::StyleKey::Display, "flex")
+            == "none"
+            || entry.node.inert
+        {
             return true;
         }
         current = tree.entries.parent_of(entry);

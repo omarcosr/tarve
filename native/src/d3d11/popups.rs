@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DepthStencilView, ID3D11Device, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -505,8 +505,7 @@ fn targets(
 impl Popups {
     pub(super) fn new(device: &ID3D11Device) -> Result<Self, String> {
         let dxgi: IDXGIDevice = device.cast().map_err(win_error)?;
-        let device = unsafe { DCompositionCreateDevice::<_, IDCompositionDevice>(&dxgi) }
-            .map_err(win_error)?;
+        let device = crate::system_dll::create_composition_device(&dxgi)?.map_err(win_error)?;
         Ok(Self {
             device,
             shown: HashMap::default(),

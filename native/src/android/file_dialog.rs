@@ -6,7 +6,6 @@ use super::{LOG_WARN, log, with_env};
 use crate::protocol::FileDialogOptions;
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
-use serde_json::json;
 
 extern "system" fn native_result(
     mut env: JNIEnv,
@@ -28,11 +27,13 @@ extern "system" fn native_result(
     let error = (!error.is_null())
         .then(|| env.get_string(&error).map(String::from).ok())
         .flatten();
-    let mut event = json!({"type": "fileDialog", "requestId": request_id, "paths": paths});
-    if let Some(error) = error {
-        event["error"] = json!(error);
-    }
-    crate::bridge::entry_points::emit(event);
+    crate::bridge::entry_points::emit(crate::event::Event::FileDialog(
+        crate::event::FileDialogAnswer {
+            error,
+            paths,
+            request_id,
+        },
+    ));
 }
 
 /// Opens the picker; Err when it cannot start (the request then fails at once).

@@ -6,7 +6,7 @@ Tarve turns a TSX tree into a retained native interface. It does not use a brows
 
 > **Current supported targets:** Windows x64, Linux x64 and Android (arm64, x86_64)
 >
-> **Runtimes:** Bun 1.4+, Node.js 26.10+, txiki.js / QuickJS-ng and Go (see [Runtimes](#runtimes))
+> **Runtimes:** Bun 1.4+, Node.js 26.10+, txiki.js / QuickJS-ng, Go and Rust (see [Runtimes](#runtimes))
 >
 > **Package:** [`@tarve/core`](https://www.npmjs.com/package/@tarve/core) (CLI: `tarve`)
 >
@@ -94,7 +94,7 @@ bunx tarve snapshot app.tsx # run, save the first settled frame as app.png, clos
 
 | Package | What |
 | --- | --- |
-| `create-tarve` | `bun create tarve my-app` / `npm create tarve my-app` — templates `basic`, `tailwind`, `svelte`, `tray` |
+| `create-tarve` | `bun create tarve my-app` / `npm create tarve my-app` — templates `basic`, `tailwind`, `svelte`, `tray`, `rust` |
 | `@tarve/router` | Stack and tab navigation with typed params (`route("/users/:id", …)`), `<RouterView>`, `<TabBar>`, `<Link to>`; async guards, back/forward history, keep-alive screens, nested layouts with `<Outlet>` |
 | `@tarve/transitions` | Shared-element transitions (`<SharedElement id>` morphs between views, list → detail), `<ContentTransition>` cross-fade/slide/scale between keyed children, and a `@tarve/router` adapter |
 | `@tarve/documents` | Document-based apps: dirty state that follows undo, open/save/save as/revert/close, atomic autosave (recovery file or in place), crash recovery, recent files (and the Windows jump list), the standard File menu, a window per document and "save changes?" on close and quit |
@@ -198,7 +198,7 @@ A `password` field is refused: keep it out of `package.json`. An MSIX certificat
 
 ### tarve doctor
 
-`tarve doctor [app.tsx]` checks what this machine and project need and prints how to fix each problem: the host platform (macOS is reported as an unsupported target), Bun, Node.js, txiki.js and Go versions, the native library `tarve run` would load (present, same protocol as the JS, its shared libraries resolve on Linux, a Wayland or X11 display), the runtimes for cross-building, WebView (none needed: Tarve draws natively; only `app.webSignIn` on Android opens the system WebView), the Android SDK, build-tools, platform, NDK, JDK, the Android runtimes (`@tarve/android-runtime`) and `TARVE_ANDROID_KEYSTORE`, the project's `package.json` `tarve` fields, plugins, `tsconfig.json` JSX settings and `@tarve/*` versions, Windows signing (certificate, password variable set, signing tool) and the update key (valid, ignored by git). `--target windows-x64,linux-x64,android` names what this machine builds (default: the host's own target): what those targets need is an error when it is missing, what only other targets need (Android tools on a desktop-only job, Windows signing on a Linux-only one) and a missing display (build and package need none) are information. It exits with 0 when nothing is wrong, 2 with warnings and 3 with errors, so CI can gate on it; 1 means doctor itself failed (a bad argument), as for every `tarve` command.
+`tarve doctor [app.tsx]` checks what this machine and project need and prints how to fix each problem: the host platform (macOS is reported as an unsupported target), Bun, Node.js, txiki.js, Go and Rust versions, the native library `tarve run` would load (present, same protocol as the JS, its shared libraries resolve on Linux, a Wayland or X11 display), the runtimes for cross-building, WebView (none needed: Tarve draws natively; only `app.webSignIn` on Android opens the system WebView), the Android SDK, build-tools, platform, NDK, JDK, the Android runtimes (`@tarve/android-runtime`) and `TARVE_ANDROID_KEYSTORE`, the project's `package.json` `tarve` fields, plugins, `tsconfig.json` JSX settings and `@tarve/*` versions, Windows signing (certificate, password variable set, signing tool) and the update key (valid, ignored by git). `--target windows-x64,linux-x64,android` names what this machine builds (default: the host's own target): what those targets need is an error when it is missing, what only other targets need (Android tools on a desktop-only job, Windows signing on a Linux-only one) and a missing display (build and package need none) are information. It exits with 0 when nothing is wrong, 2 with warnings and 3 with errors, so CI can gate on it; 1 means doctor itself failed (a bad argument), as for every `tarve` command.
 
 ## Auto-updates
 
@@ -241,7 +241,7 @@ For the whole user-facing flow (a "Check for Updates…" menu item, scheduled ch
 
 ## Runtimes
 
-Tarve supports four runtimes. Each one keeps its own strengths and limits: there is no promise of feature parity between them, and choosing one means accepting what it offers. The native runtime, components and the app API (`AppHandle`, or `App` in Go) are the same underneath.
+Tarve supports five runtimes. Each one keeps its own strengths and limits: there is no promise of feature parity between them, and choosing one means accepting what it offers. The native runtime, components and the app API (`AppHandle`, or `App` in Go) are the same underneath.
 
 | Runtime | Windows x64 | Linux x64 | Android | What it gives you |
 | --- | --- | --- | --- | --- |
@@ -249,6 +249,7 @@ Tarve supports four runtimes. Each one keeps its own strengths and limits: there
 | **Node.js** 26.10+ | `run`, `dev`, `build` | `run`, `dev`, `build` | builds the APK/AAB (the app runs on QuickJS-ng or Bun); Node.js itself publishes no Android build | the npm ecosystem, Node single-executable apps (FFI and SEA are experimental in Node 26) |
 | **txiki.js / QuickJS-ng** | `build --runtime txiki` | `build --runtime txiki` | the default engine on the device (`tarve build --target android`), inside the runtime | small executables and APKs (a few MB); a subset of Node's APIs through shims (`fs`, `path`, `os`, `crypto` hashes, `fetch`, `zlib`/gzip sync; on the desktop also `child_process` `spawn`/`spawnSync`, `net` pipes, and plugin FFI through `tjs:ffi`; on Android no child processes or sockets) |
 | **Go** | `go run`, `go build` | `go run`, `go build` | `tarve build <go package> --target android`, `tarve dev <go package> --target android` | no JS at all; the Go toolchain and its libraries ([go/README.md](go/README.md)) |
+| **Rust** | `cargo run`, `tarve dev\|build\|package <crate>` | `cargo run`, `tarve dev\|build\|package <crate>` | `tarve build <crate> --target android` compiles; not run on a device yet | no JS at all: one executable with the runtime linked in, `view!` markup and signals ([Rust runtime](#rust-runtime)) |
 
 `lockFile(path)` (Go: `tarve.LockFile`) takes an exclusive lock on a file for the process, the same on Bun, Node.js, txiki.js and Android's QuickJS: the native library holds it (the file opened without sharing on Windows, `flock` elsewhere) and the OS lets it go when the process ends, however it ends, so a free lock tells that its last holder is gone. It returns `undefined` (Go: `nil`) while another process, or another lock of this one, holds the file; `release()` lets it go and `remove()` deletes the file while still holding it.
 
@@ -267,6 +268,42 @@ npx tarve build app.tsx --outfile dist/App.exe
 `dev` rebuilds TSX and remounts into the same native window when the entry uses `await render(App)`, as with Bun's hot mode. Node builds compile TSX with esbuild and embed the app and native library in a Node.js single-executable application. Node's FFI and single-executable APIs are experimental in Node 26.
 
 The shared build API also accepts `build({ entrypoint: "app.tsx", runtime: "node" })` from `@tarve/core/build`, and Node-only tooling can call `buildNode` from `@tarve/core/build-node`. Cross-compiling works as with Bun: `npx tarve build app.tsx --target linux-x64 --outfile dist/App`. The first build for a target downloads the official Node.js binary of the same version as the Node running the build from nodejs.org (or `NODEJS_ORG_MIRROR`), checks it against the release `SHASUMS256.txt` and caches it (`TARVE_CACHE_DIR`, by default `%LOCALAPPDATA%\tarve\cache` or `~/.cache/tarve`). Offline or with a custom Node build, pass it with `--target-executable path/to/node`; it must be the same Node.js version. As with Bun, the packaged native runtime for that target must match the current protocol.
+
+## Rust runtime
+
+A Rust app is one executable with Tarve's native runtime linked in: no JavaScript and no `package.json`. Its views are `view!` markup written like TSX, with Tarve's elements and components, and its state is signals: a component runs once, and only what reads a signal updates.
+
+```powershell
+npm create tarve@latest my-app -- --template rust   # or: bun create tarve my-app --template rust
+cd my-app
+cargo run
+```
+
+```rust
+#![allow(non_snake_case)]
+use tarve::prelude::*;
+
+fn App() -> impl View {
+    let count = signal(0);
+
+    view! {
+        <Window title="Counter" width={520} height={360}>
+            <Column flex={1} align="center" justify="center" gap={16}>
+                <Text size={42} weight={700}>{move || count.get()}</Text>
+                <Button onClick={move |_| count.update(|n| *n += 1)}>"Increase"</Button>
+            </Column>
+        </Window>
+    }
+}
+
+fn main() {
+    tarve::run(App);
+}
+```
+
+`cargo run` needs only Rust 1.88+. The `tarve` command (`npm install -g @tarve/core` or `bun add -g @tarve/core`, or `npx @tarve/core …` / `bunx @tarve/core …` without installing) adds `tarve dev .` (edits of `view!` markup go into the running app, other saves rebuild and restart it), `tarve build .` (one executable in `dist/`, the release profile) and `tarve package . --format zip,setup` (also `deb`, `rpm`, `tar`); the app's name, icon and appId live under `[package.metadata.tarve]` in `Cargo.toml`. Syntax highlighting, Markdown, networking, media, 3D scenes and `tarve::updates` are features of the tarve crate (`syntax`, `markdown`, `net`, `media`, `scene3d`, `updates`), off by default. The crate is not on crates.io: create-tarve takes it from the release's git tag, or from a Tarve checkout with `--tarve-path <dir>`.
+
+Windows x64 and Linux x64 run Rust apps. Android builds (`--target android`) compile but have not run on a device yet; macOS and Windows on arm64 are only type-checked.
 
 ## Android
 
@@ -876,7 +913,7 @@ Platforms: Windows (OLE: `CF_UNICODETEXT`, `UniformResourceLocatorW` and Firefox
 Editors keep a native per-field undo/redo history (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`) that coalesces continuous typing or deletion into word-sized steps and resets when a controlled value changes externally. `onSubmit(value)` fires on Enter for `Input`; `TextArea` submits on `Ctrl/Cmd+Enter`, or on Enter with `submitOnEnter` (Shift+Enter then inserts a newline). The caret blinks after activity and settles solid after 10 s idle, so a focused editor schedules no idle frames. When the clipboard holds no text, `Ctrl+V` delivers files or a bitmap to the focused element's `onPaste` as `{ kind: "files", files }` or `{ kind: "image", width, height, rgba }`.
 
 
-Editors keep a native per-field undo/redo history (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`) that coalesces continuous typing or deletion into word-sized steps and resets when a controlled value changes externally.
+Editors keep a native per-field undo/redo history (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`) that coalesces continuous typing or deletion into word-sized steps and resets when a controlled value changes externally. An `onChange` that sets the value later (after a timer or a network reply) can lose the letters typed meanwhile, as in React: set the value in `onChange` at once and do the slow work beside it.
 
 Code reaches a field as script reaches an HTML `<input>`: `app.textField(id)` (or `textField(id)` from a handler) has `selectionStart`, `selectionEnd` and `selectionDirection` (read from native, `null` unless the field has focus), `setSelectionRange(start, end, direction?)`, `select()`, `setRangeText(text, start?, end?, selectMode?)` and `insertText(text)` (`execCommand("insertText")`). Offsets are UTF-16, as in JavaScript. A replacement is one undo step and fires `onChange` as a paste does (cut to `maxLength`; read-only fields keep their value); setting a selection focuses the field, as Tarve keeps one selection, the focused field's. `onSelectionChange({ start, end, direction })` reports each move of the caret or selection while the field has focus. The Go host has the same (`app.TextField(id)`, `onSelectionChange(TextSelection)`).
 

@@ -36,11 +36,11 @@ fn titlebar_background_index_tracks_create_patch_remove_and_update() {
     ])
     .unwrap();
     tree.compute(1024.0, 760.0).unwrap();
-    assert_eq!(tree.top_bar_background(), Some("#123456"));
+    assert_eq!(tree.top_bar_background().as_deref(), Some("#123456"));
     assert!(tree.hit_caches_are_fresh());
 
     tree.patch(vec![bar("#abcdef")]).unwrap();
-    assert_eq!(tree.top_bar_background(), Some("#abcdef"));
+    assert_eq!(tree.top_bar_background().as_deref(), Some("#abcdef"));
     assert!(tree.hit_caches_are_fresh());
 
     tree.mutate(vec![
@@ -56,7 +56,7 @@ fn titlebar_background_index_tracks_create_patch_remove_and_update() {
 
     tree.update(root(vec![bar("#fedcba"), content()]));
     tree.compute(1024.0, 760.0).unwrap();
-    assert_eq!(tree.top_bar_background(), Some("#fedcba"));
+    assert_eq!(tree.top_bar_background().as_deref(), Some("#fedcba"));
     assert!(tree.hit_caches_are_fresh());
 }
 

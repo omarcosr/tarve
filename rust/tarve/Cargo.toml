@@ -1,0 +1,98 @@
+[package]
+name = "tarve"
+description = "Native UI for Rust: TSX markup, signals and Tarve's renderer in one executable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["tarve_native/mimalloc"]
+# Optional subsystems, off unless the app asks for them.
+syntax = ["tarve_native/syntax"]
+markdown = ["tarve_native/markdown"]
+net = ["tarve_native/net"]
+media = ["tarve_native/media"]
+scene3d = ["tarve_native/scene3d"]
+
+# `tarve::updates`: signed update manifests, downloads (deltas too) and installs with rollback.
+updates = ["dep:ureq", "dep:rustls", "dep:ring", "dep:base64", "dep:flate2"]
+
+# `tarve::testing::Headless` (apps rendered without a window, read as documents),
+# `tarve::visual_testing` (PNG captures compared) and `tarve::surface::describe`, for test suites
+# (rust/parity); apps leave it off. Documents hold code colours and scene props as `syntax` and
+# `scene3d` send them, without their grammars and renderer.
+testing = ["dep:png", "tarve_native/syntax-theme", "tarve_native/scene3d-props"]
+
+# Hot reload for `tarve dev` (src/hot.rs): `view!` reads its literals through slots, and the app
+# takes edits through the pipe `TARVE_DEV_HOT` names. Dev builds only; `tarve build` never sets it.
+hot = ["tarve-macros/hot"]
+
+# The Windows installer inside the app's own executable (src/installer): the wizard, the per-user
+# install and the uninstaller, which `tarve package --format setup` turns on with the setup manifest
+# baked in. The Win32 APIs native links already.
+installer = ["dep:windows", "windows-sys/Win32_Globalization", "windows-sys/Win32_System_Diagnostics_ToolHelp", "windows-sys/Win32_System_Registry", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_System_Threading"]
+
+[dependencies]
+tarve-macros.workspace = true
+# `json`: a style's JSON form, read by hot reload (an edited style, `Style::from_json`) and written
+# in the documents tests read; native's nodes take the typed `tarve_style::Style` (`style::native_style`).
+tarve-style = { workspace = true, features = ["json"] }
+tarve_native = { workspace = true, features = ["fxhash", "rust-host"] }
+# Props a user's component types as `serde_json::Value`, documents, and `--tarve-inspect`'s snapshot,
+# written: a Rust app, with the installer too, links no JSON parser and puts no `Value` between
+# markup and native (tests/no_json_link.rs); hot reload and `updates`' signed manifest read JSON.
+serde = "1"
+serde_json = "1"
+# A number's shortest digits as text (`props::Number`), as serde_json writes them (with zmij).
+zmij = "1"
+rustc-hash = "2"
+# Type-ahead compares names without diacritics (`typeahead::fold_name`).
+unicode-normalization = "0.1"
+# `request_single_instance`: the address TypeScript's instance.ts derives (SHA-256 of the app id and
+# the user); in the tree already on Linux and Android (native's secure store, QuickJS).
+sha2 = "0.10"
+# `updates`: the manifest and downloads over HTTPS (native's `net` client and TLS versions), the
+# manifest's Ed25519 signature (the ring rustls builds), its base64 key and signature, and gzipped
+# deltas (all in the tree already).
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"], optional = true }
+rustls = { version = "=0.23.47", default-features = false, features = ["std", "ring", "tls12"], optional = true }
+ring = { version = "0.17", optional = true }
+base64 = { version = "0.22", optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+# `testing`: PNG captures decoded (`visual_testing`), by the png native's image decoding links.
+png = { version = "0.18.1", optional = true }
+
+# build.rs bakes the app icon's pixels (`BAKED_ICON_PIXELS`), decoded as native decodes a window
+# icon, so the app links no decoder for it; `TARVE_APP_METADATA` names the icon of a dev build.
+[build-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
+serde_json = "1"
+
+# The single instance's named pipe and the console's Ctrl+C (`on_quit_request`); native's version.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
+# `installer`: the app's jump list removed on uninstall (ICustomDestinationList); native's version.
+windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell"], optional = true }
+
+# The single instance's user name and SIGINT/SIGTERM (`on_quit_request`); in the tree already (winit).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# What lists of rows cost in a release build: `cargo run --release -p tarve --features testing --example rows_cost`.
+[[example]]
+name = "rows_cost"
+required-features = ["testing", "mimalloc"]
+
+# MEASUREMENT: tests/mount_cost.rs counts allocations over mimalloc.
+[dev-dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
+# The window test reads the app's CPU time (`GetProcessTimes`).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+# Windows draws on D3D11; elsewhere Vello over wgpu is the GPU renderer.
+[target.'cfg(not(windows))'.dependencies]
+tarve_native = { workspace = true, features = ["vello-gpu"] }

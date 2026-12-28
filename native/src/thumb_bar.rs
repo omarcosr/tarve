@@ -6,15 +6,15 @@
 //! buttons, their number included, any time. Explorer makes the taskbar button anew when it
 //! restarts (`TaskbarButtonCreated`), which drops the toolbar: it is added again then. Elsewhere
 //! there is no thumbnail toolbar (unsupported).
+use crate::event::{Event, Target};
 use crate::protocol::jump_list::ThumbnailButton;
-use serde_json::Value;
 use winit::window::Window;
 
 /// The `thumbnailButton` event of a click on the button in slot `index`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn click_event(ids: &[String], index: usize) -> Option<Value> {
+pub(crate) fn click_event(ids: &[String], index: usize) -> Option<Event> {
     ids.get(index)
-        .map(|id| serde_json::json!({"type":"thumbnailButton", "id":id}))
+        .map(|id| Event::ThumbnailButton(Target::new(id.clone())))
 }
 
 /// Shows `buttons` on the window's thumbnail toolbar. `report` receives clicks and the errors
@@ -22,7 +22,7 @@ pub(crate) fn click_event(ids: &[String], index: usize) -> Option<Value> {
 pub(crate) fn apply(
     window: &Window,
     buttons: &[ThumbnailButton],
-    report: impl Fn(Value) + 'static,
+    report: impl Fn(Event) + 'static,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -38,8 +38,8 @@ pub(crate) fn apply(
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::click_event;
+    use crate::event::Event;
     use crate::protocol::jump_list::{MAX_THUMBNAIL_BUTTONS, ThumbnailButton};
-    use serde_json::Value;
     use std::cell::RefCell;
     use std::collections::HashMap;
     use windows::Win32::Foundation::HWND as WinHwnd;
@@ -75,7 +75,7 @@ mod windows_impl {
         slots: Vec<Slot>,
         /// Whether the taskbar button has the toolbar (added once per button).
         added: bool,
-        report: Box<dyn Fn(Value)>,
+        report: Box<dyn Fn(Event)>,
     }
 
     impl Drop for State {
@@ -109,7 +109,7 @@ mod windows_impl {
     pub(super) fn apply(
         window: &winit::window::Window,
         buttons: &[ThumbnailButton],
-        report: Box<dyn Fn(Value)>,
+        report: Box<dyn Fn(Event)>,
     ) -> Result<(), String> {
         let hwnd = hwnd(window).ok_or("the window has no Win32 handle")?;
         let size =
@@ -117,16 +117,22 @@ mod windows_impl {
         let mut slots = Vec::with_capacity(MAX_THUMBNAIL_BUTTONS);
         let made = (|| {
             for button in buttons {
-                let bytes = match &button.icon_data {
-                    Some(data) => data.bytes().map_err(|error| {
-                        format!("thumbnail button icon: invalid base64: {error}")
-                    })?,
-                    None => crate::byte_handles::Bytes::Decoded(Vec::new()),
-                };
-                let icon = if bytes.is_empty() {
-                    None
-                } else {
-                    Some(icon(&bytes, size)?)
+                let icon = match button.icon_data.as_ref().map(|icon| icon.data()) {
+                    None => None,
+                    Some(Err(error)) => return Err(format!("thumbnail button icon: {error}")),
+                    Some(Ok(crate::image_data::IconData::Encoded(data))) => {
+                        let bytes = data.bytes().map_err(|error| {
+                            format!("thumbnail button icon: invalid base64: {error}")
+                        })?;
+                        if bytes.is_empty() {
+                            None
+                        } else {
+                            Some(icon(&bytes, size)?)
+                        }
+                    }
+                    Some(Ok(crate::image_data::IconData::Pixels(pixels))) => {
+                        Some(pixels_icon(&pixels, size)?)
+                    }
                 };
                 let mut flags = if button.disabled {
                     THBF_DISABLED
@@ -260,11 +266,19 @@ mod windows_impl {
 
     /// The icon of `bytes` at `size`² px.
     fn icon(bytes: &[u8], size: u32) -> Result<HICON, String> {
-        let image = image::load_from_memory(bytes)
-            .map_err(|error| format!("thumbnail button icon: {error}"))?
-            .to_rgba8();
-        crate::tray::sized_icon(&image, size)
-            .ok_or_else(|| "thumbnail button icon: CreateIconIndirect failed".into())
+        let image = crate::image_codecs::decode_icon(bytes, "thumbnail button icon")
+            .map_err(|error| format!("thumbnail button icon: {error}"))?;
+        pixels_icon(&crate::image_data::IconPixels::Rgba(image), size)
+    }
+
+    /// The icon of `pixels` at `size`² px.
+    fn pixels_icon(pixels: &crate::image_data::IconPixels, size: u32) -> Result<HICON, String> {
+        match pixels {
+            crate::image_data::IconPixels::Rgba(image) => crate::tray::sized_icon(image, size)
+                .ok_or_else(|| "thumbnail button icon: CreateIconIndirect failed".into()),
+            crate::image_data::IconPixels::Resource => crate::image_data::module_icon_handle(size)
+                .map_err(|error| format!("thumbnail button icon: {error}")),
+        }
     }
 
     unsafe extern "system" fn proc(
@@ -317,10 +331,10 @@ mod tests {
     fn a_click_names_the_button_in_its_slot() {
         let ids = ["play".to_string(), "next".to_string()];
         assert_eq!(
-            click_event(&ids, 1),
-            Some(serde_json::json!({"type":"thumbnailButton", "id":"next"}))
+            click_event(&ids, 1).unwrap(),
+            serde_json::json!({"type":"thumbnailButton", "id":"next"})
         );
         // A hidden slot past the app's buttons.
-        assert_eq!(click_event(&ids, 5), None);
+        assert!(click_event(&ids, 5).is_none());
     }
 }

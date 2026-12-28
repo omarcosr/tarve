@@ -12,59 +12,66 @@ mod secure;
 mod speech;
 
 #[cfg(target_os = "android")]
-pub(crate) use mobile::{covered, pick_media_event, safe_area_event, system_bar_look};
+pub(crate) use mobile::system_bar_look;
+#[cfg(any(target_os = "android", test))]
+pub(crate) use mobile::{covered, pick_media_event, safe_area_event};
 pub(crate) use mobile::{
     haptic_feedback, orientation, pick_media, read_content, system_bars, vibrate,
 };
 pub(crate) use secure::{keep_alive, secure_store_request};
 pub(crate) use speech::{speech, speech_event};
 
+use crate::event::{AuthenticateAnswer, Event, GeoPosition, LocationAnswer, PositionUpdate};
 use crate::protocol::requests::{Authenticate, Location, Share};
 use crate::runtime::EventSink;
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::json;
 use winit::window::Window;
 
 /// A `location` (get) or `position` (watch) answer. `supported` is false only for "unsupported".
 pub(crate) fn location_event(
     id: &str,
     watch: bool,
-    position: Option<Value>,
+    position: Option<GeoPosition>,
     code: Option<&str>,
     error: Option<&str>,
-) -> Value {
-    let mut event = if watch {
-        json!({"type":"position", "watchId":id})
+) -> Event {
+    let supported = code != Some("unsupported");
+    let code = code.map(str::to_string);
+    let error = error.map(str::to_string);
+    if watch {
+        Event::Position(PositionUpdate {
+            code,
+            error,
+            position,
+            supported,
+            watch_id: id.to_string(),
+        })
     } else {
-        json!({"type":"location", "requestId":id})
-    };
-    event["supported"] = json!(code != Some("unsupported"));
-    if let Some(position) = position {
-        event["position"] = position;
+        Event::Location(LocationAnswer {
+            code,
+            error,
+            position,
+            request_id: id.to_string(),
+            supported,
+        })
     }
-    if let Some(code) = code {
-        event["code"] = json!(code);
-    }
-    if let Some(error) = error {
-        event["error"] = json!(error);
-    }
-    event
 }
 
 /// A fix as `GeoPosition`: `[latitude, longitude, accuracy, altitude, altitudeAccuracy,
 /// heading, speed, timestamp ms]`, NaN where the source does not know.
-pub(crate) fn position_json(fix: &[f64; 8]) -> Value {
-    let known = |value: f64| {
-        if value.is_finite() {
-            json!(value)
-        } else {
-            Value::Null
-        }
-    };
-    json!({
-        "latitude": fix[0], "longitude": fix[1], "accuracy": known(fix[2]).as_f64().unwrap_or(0.0),
-        "altitude": known(fix[3]), "altitudeAccuracy": known(fix[4]), "heading": known(fix[5]),
-        "speed": known(fix[6]), "timestamp": known(fix[7]).as_f64().unwrap_or(0.0),
-    })
+pub(crate) fn position_json(fix: &[f64; 8]) -> GeoPosition {
+    let known = |value: f64| value.is_finite().then_some(value);
+    GeoPosition {
+        accuracy: known(fix[2]).unwrap_or(0.0),
+        altitude: known(fix[3]),
+        altitude_accuracy: known(fix[4]),
+        heading: known(fix[5]),
+        latitude: fix[0],
+        longitude: fix[1],
+        speed: known(fix[6]),
+        timestamp: known(fix[7]).unwrap_or(0.0),
+    }
 }
 
 /// An `authenticate` answer. `supported` is false only for "unsupported".
@@ -73,16 +80,14 @@ pub(crate) fn authenticate_event(
     success: bool,
     code: Option<&str>,
     error: Option<&str>,
-) -> Value {
-    let mut event = json!({"type":"authenticate", "requestId":id, "success":success,
-        "supported": code != Some("unsupported")});
-    if let Some(code) = code {
-        event["code"] = json!(code);
-    }
-    if let Some(error) = error {
-        event["error"] = json!(error);
-    }
-    event
+) -> Event {
+    Event::Authenticate(AuthenticateAnswer {
+        code: code.map(str::to_string),
+        error: error.map(str::to_string),
+        request_id: id.to_string(),
+        success,
+        supported: code != Some("unsupported"),
+    })
 }
 
 /// Shows the share sheet. Ok(false) where the platform has none.
@@ -376,7 +381,7 @@ mod windows_impl {
         }
     }
 
-    fn fix(position: &Geoposition) -> windows::core::Result<serde_json::Value> {
+    fn fix(position: &Geoposition) -> windows::core::Result<crate::event::GeoPosition> {
         let coordinate = position.Coordinate()?;
         let point = coordinate.Point()?.Position()?;
         let optional = |value: windows::core::Result<windows::Foundation::IReference<f64>>| {

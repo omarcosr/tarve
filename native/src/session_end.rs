@@ -4,7 +4,7 @@
 //! `sessionEnd`, saves, and answers `sessionEndReady`; the session goes on ending then, or once
 //! the hold runs out (Windows: `WINDOWS_HOLD`; logind: its InhibitDelayMaxSec), which the app
 //! hears as `sessionEndExpired`, and the app quits. Nothing is held while the app does not listen.
-use serde_json::{Value, json};
+use crate::event::Event;
 use std::sync::{Condvar, Mutex};
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 use std::time::Duration;
@@ -13,7 +13,7 @@ use std::time::Instant;
 
 /// What a session end reaches: the app's events, and what quits the app.
 pub(crate) struct Target {
-    pub tell: Box<dyn Fn(Value) + Send>,
+    pub tell: Box<dyn Fn(Event) + Send>,
     pub quit: Box<dyn Fn() + Send>,
 }
 
@@ -58,13 +58,15 @@ impl SessionEnd {
         let Some(target) = &state.target else {
             return false;
         };
-        (target.tell)(json!({"type": "sessionEnd", "reason": reason}));
+        (target.tell)(Event::SessionEnd(crate::event::SessionEnd {
+            reason: reason.to_string(),
+        }));
         drop(state);
         wait(&|| self.answered());
         let state = self.lock();
         if let Some(target) = &state.target {
             if !state.ready {
-                (target.tell)(json!({"type": "sessionEndExpired"}));
+                (target.tell)(Event::SessionEndExpired);
             }
             (target.quit)();
         }

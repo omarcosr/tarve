@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { decodePng, encodeIco, encodePng, isIco, isPng, largestIcoPng, resizeSquare } from "./src/png";
+import { appManifest } from "./app-manifest";
 
 /**
  * What a Tarve app is called and how it looks to the OS: the executable's
@@ -51,30 +52,22 @@ export function validAppId(id: string): boolean {
 /**
  * Reads the `tarve` field of the package.json nearest the entrypoint
  * (`tarve.apps["<entry path>"]` overrides it for one entrypoint of a
- * multi-app package), then applies `overrides` (CLI flags). Without a
- * `tarve` field the app is named after its entry file, as before.
+ * multi-app package), or a Rust app's Cargo.toml `[package.metadata.tarve]`
+ * (app-manifest.ts), then applies `overrides` (CLI flags). Without a
+ * `tarve` field the app is named after its entry file (a Rust app after its
+ * binary), as before.
  */
 export function resolveAppMetadata(entrypoint: string, overrides: AppMetadataOverrides = {}): AppMetadata {
   const entry = resolve(entrypoint);
-  let directory = dirname(entry);
-  let manifest: Record<string, unknown> | undefined;
-  let root = directory;
-  for (;;) {
-    const path = join(directory, "package.json");
-    if (existsSync(path)) {
-      manifest = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-      root = directory;
-      break;
-    }
-    const parent = dirname(directory);
-    if (parent === directory) break;
-    directory = parent;
-  }
+  const found = appManifest(entry);
+  const manifest = found?.manifest;
+  const root = found?.root ?? dirname(entry);
+  const source = found?.source ?? "package.json";
   const tarve = manifest?.tarve as Record<string, unknown> | undefined;
-  const shared = fields(tarve === undefined ? undefined : Object.fromEntries(Object.entries(tarve).filter(([key]) => key !== "apps")), "package.json tarve");
+  const shared = fields(tarve === undefined ? undefined : Object.fromEntries(Object.entries(tarve).filter(([key]) => key !== "apps")), `${source} tarve`);
   const apps = tarve?.apps as Record<string, unknown> | undefined;
   const key = relative(root, entry).replaceAll("\\", "/");
-  const own = fields(apps?.[key] ?? apps?.["./" + key], `package.json tarve.apps["${key}"]`);
+  const own = fields(apps?.[key] ?? apps?.["./" + key], `${source} tarve.apps["${key}"]`);
   const fromPackage: Fields = tarve === undefined ? {} : {
     ...(typeof manifest?.version === "string" ? { version: manifest.version } : {}),
     ...(typeof manifest?.description === "string" ? { description: manifest.description } : {}),
@@ -86,7 +79,7 @@ export function resolveAppMetadata(entrypoint: string, overrides: AppMetadataOve
   const flags = fields(Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined)), "option");
   if (flags.icon) flags.icon = resolve(flags.icon);
   const merged = { ...configured, ...flags };
-  const metadata: AppMetadata = { name: merged.name ?? basename(entry).replace(/\.[^.]+$/, "") };
+  const metadata: AppMetadata = { name: merged.name ?? found?.name ?? basename(entry).replace(/\.[^.]+$/, "") };
   for (const field of FIELDS) if (field !== "name" && merged[field] !== undefined) metadata[field] = merged[field];
   if (metadata.appId !== undefined && !validAppId(metadata.appId)) {
     throw new TypeError(`appId must be 1-128 characters without spaces or backslashes: ${metadata.appId}`);

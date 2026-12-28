@@ -1,9 +1,9 @@
 // Jump-list tasks on Linux: package.json `tarve.jumpList.tasks` (and `tarve.apps["<entry>"].jumpList`
-// for one entry of a multi-app package), which `tarve package` writes into the app's desktop entry as
-// actions (deb, tar): the launcher's and dock's right-click menu. A running app cannot change them;
-// `app.setJumpList` is Windows only.
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+// for one entry of a multi-app package; a Rust app's Cargo.toml `[package.metadata.tarve]`), which
+// `tarve package` writes into the app's desktop entry as actions (deb, tar): the launcher's and
+// dock's right-click menu. A running app cannot change them; `app.setJumpList` is Windows only.
+import { relative, resolve } from "node:path";
+import { appManifest } from "./app-manifest";
 import { desktopQuote } from "./src/associations";
 
 /** A task: starts the app with `args`. */
@@ -24,17 +24,13 @@ function readTasks(value: unknown, where: string): DesktopAction[] {
 /** The jump-list tasks package.json declares for `entrypoint`'s app (the nearest package.json). */
 export function resolveDesktopActions(entrypoint: string): DesktopAction[] {
   const entry = resolve(entrypoint);
-  for (let directory = dirname(entry); ; directory = dirname(directory)) {
-    const path = join(directory, "package.json");
-    if (existsSync(path)) {
-      const tarve = (JSON.parse(readFileSync(path, "utf8")) as { tarve?: Record<string, unknown> }).tarve;
-      const key = relative(directory, entry).replaceAll("\\", "/");
-      const apps = tarve?.apps as Record<string, Record<string, unknown>> | undefined;
-      const own = apps?.[key] ?? apps?.["./" + key];
-      return [...readTasks(tarve?.jumpList, "package.json tarve.jumpList"), ...readTasks(own?.jumpList, `package.json tarve.apps["${key}"].jumpList`)];
-    }
-    if (dirname(directory) === directory) return [];
-  }
+  const found = appManifest(entry);
+  if (!found) return [];
+  const tarve = found.manifest.tarve as Record<string, unknown> | undefined;
+  const key = relative(found.root, entry).replaceAll("\\", "/");
+  const apps = tarve?.apps as Record<string, Record<string, unknown>> | undefined;
+  const own = apps?.[key] ?? apps?.["./" + key];
+  return [...readTasks(tarve?.jumpList, `${found.source} tarve.jumpList`), ...readTasks(own?.jumpList, `${found.source} tarve.apps["${key}"].jumpList`)];
 }
 
 /** Desktop entry actions for `tasks`, run by `program` (an `Exec` program, already escaped). */

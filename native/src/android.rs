@@ -15,13 +15,24 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use winit::platform::android::activity::AndroidApp;
 
+#[cfg(not(feature = "rust-host"))]
 mod bun_host;
 pub(crate) mod file_dialog;
+#[cfg(not(feature = "rust-host"))]
 mod go_dev;
+#[cfg(feature = "android-js")]
 mod headless;
 mod java_call;
+#[cfg(feature = "android-js")]
 mod qjs;
+#[cfg(feature = "rust-host")]
+mod rust_app;
 pub(crate) mod system_bars;
+
+#[cfg(not(any(feature = "android-js", feature = "rust-host")))]
+compile_error!(
+    "an Android build runs a JS or Go app (feature `android-js`) or a Rust app (`rust-host`)"
+);
 
 static APP: OnceLock<AndroidApp> = OnceLock::new();
 
@@ -167,6 +178,21 @@ fn restart_process() {
     std::process::exit(0);
 }
 
+/// A Rust app (the `rust-host` build, rust/tarve) runs its own `main`, linked into this library
+/// (rust_app.rs); otherwise a Bun executable, a Go app or the JS bundle.
+#[cfg(feature = "rust-host")]
+fn run_app(_app: &AndroidApp) -> Result<(), String> {
+    let code = rust_app::run()?;
+    if code != 0 {
+        log(
+            LOG_WARN,
+            &format!("tarve: the app ended with exit code {code}"),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "rust-host"))]
 fn run_app(app: &AndroidApp) -> Result<(), String> {
     if let Some(executable) = bun_host::executable() {
         return bun_host::run(executable, app.internal_data_path());
@@ -190,8 +216,11 @@ fn run_app(app: &AndroidApp) -> Result<(), String> {
 }
 
 unsafe extern "C" {
+    #[cfg(not(feature = "rust-host"))]
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
+    #[cfg(not(feature = "rust-host"))]
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    #[cfg(not(feature = "rust-host"))]
     fn dlerror() -> *const c_char;
     fn pipe(fds: *mut i32) -> i32;
     fn dup2(old: i32, new: i32) -> i32;
@@ -199,6 +228,7 @@ unsafe extern "C" {
 
 /// A Go app ships as `libtarveapp.so` next to the runtime (`go build -buildmode=c-shared`); a dev
 /// APK runs the one `tarve dev` pushed instead (`go_dev`), and fails when that one does not load.
+#[cfg(not(feature = "rust-host"))]
 fn go_entry(app: &AndroidApp) -> Result<Option<unsafe extern "C" fn()>, String> {
     const RTLD_NOW: i32 = 2;
     let pushed = go_dev::dev_library(app)?;

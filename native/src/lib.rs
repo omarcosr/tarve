@@ -28,6 +28,10 @@ mod accessibility_adapter;
 use accesskit_winit as accessibility_adapter;
 #[cfg(target_os = "android")]
 mod android;
+// The Android engine and `qjs-prototype`'s come from two crates (Cargo.toml), so that `android-js`
+// (a default feature) builds no QuickJS on the desktop; the prototype's is named at the file's end.
+#[cfg(all(target_os = "android", feature = "android-js"))]
+extern crate rquickjs_android as rquickjs;
 #[cfg(any(target_os = "android", target_os = "windows"))]
 mod touch;
 // The Android plugin FFI's call path (same ABIs on Linux), tested where `cargo test` runs.
@@ -79,6 +83,15 @@ mod glass;
 mod global_hotkeys;
 #[cfg(target_os = "windows")]
 mod gpu_timer;
+// A Rust app drives a native window: the browser build has none.
+#[cfg(all(feature = "rust-host", not(target_arch = "wasm32")))]
+pub mod host;
+// Built without the feature too, for its tests: only a Rust app (rust/tarve) names it.
+#[cfg(all(not(feature = "rust-host"), not(target_arch = "wasm32")))]
+#[allow(dead_code, unused_imports)]
+mod host;
+mod image_codecs;
+mod image_data;
 mod image_loader;
 #[cfg(target_os = "windows")]
 mod input_scope;
@@ -117,7 +130,10 @@ mod protocol;
 #[cfg(target_os = "windows")]
 mod window_occlusion;
 // Public for examples/qjs_host.rs, which times it.
-#[cfg(any(target_os = "android", feature = "qjs-prototype"))]
+#[cfg(any(
+    all(target_os = "android", feature = "android-js"),
+    feature = "qjs-prototype"
+))]
 pub mod qjs_sets;
 #[cfg(not(target_arch = "wasm32"))]
 mod relaunch;
@@ -151,6 +167,8 @@ mod surface;
 mod surface_gl;
 mod svg;
 use tarve_syntax as syntax;
+#[cfg(target_os = "windows")]
+mod system_dll;
 // The browser build reads only the contrast settings (`environment`); the rest serves windows.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod system_appearance;
@@ -257,6 +275,40 @@ mod allocator_options {
     #[used]
     #[unsafe(link_section = ".CRT$XCU")]
     static CONFIGURE: extern "C" fn() = configure;
+}
+
+/// mimalloc seeds its randomness from bcrypt.dll, which it loads by name (prim/windows/prim.c
+/// `_mi_prim_random_buf`) in the TLS callback it runs as an executable starts (`.CRT$XLB`): a
+/// search that looks beside the executable first. Loaded from System32 by a TLS callback that runs
+/// before it (`.CRT$XLAA` sorts after the CRT's `.CRT$XLA` start and before `.CRT$XLB`), mimalloc's
+/// load finds it loaded.
+#[cfg(all(feature = "mimalloc", target_os = "windows"))]
+mod allocator_random {
+    use std::ffi::c_void;
+
+    unsafe extern "system" fn load_bcrypt(
+        _module: *mut c_void,
+        reason: u32,
+        _reserved: *mut c_void,
+    ) {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+        };
+        const DLL_PROCESS_ATTACH: u32 = 1;
+        if reason == DLL_PROCESS_ATTACH {
+            // SAFETY: a NUL-terminated system library name; it stays loaded, as mimalloc keeps it.
+            unsafe {
+                LoadLibraryExA(
+                    c"bcrypt.dll".as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+        }
+    }
+    #[used]
+    #[unsafe(link_section = ".CRT$XLAA")]
+    static LOAD_BCRYPT: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = load_bcrypt;
 }
 
 /// TARVE_ALLOC_TRACE=<KB>: every allocation of at least that size goes to stderr with the
@@ -577,3 +629,9 @@ pub(crate) fn trim_working_set() {
         }
     }
 }
+
+#[cfg(all(
+    feature = "qjs-prototype",
+    not(all(target_os = "android", feature = "android-js"))
+))]
+extern crate tarve_qjs_prototype as rquickjs;

@@ -1,6 +1,6 @@
 //! Timing functions of transitions and animations: the named curves, CSS `cubic-bezier()` and
 //! `steps()`, and damped springs that set their own duration.
-use serde_json::Value;
+use crate::protocol::View;
 
 /// CSS `steps()`'s jump position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,23 +339,20 @@ fn parse_named(name: &str) -> Result<MotionEasing, String> {
 
 /// A spring object: `stiffness`, `damping` and `mass` (Framer Motion's defaults 100, 10, 1) when
 /// any is set, else SwiftUI's perceptual `duration` (default `duration_ms`) and `bounce`.
-fn parse_spring(
-    spring: &serde_json::Map<String, Value>,
-    duration_ms: f64,
-) -> Result<SpringPhysics, String> {
-    if spring.get("type").and_then(Value::as_str) != Some("spring") {
+fn parse_spring(spring: View<'_>, duration_ms: f64) -> Result<SpringPhysics, String> {
+    if spring.field("type").and_then(View::as_str) != Some("spring") {
         return Err("an easing object needs type \"spring\"".into());
     }
-    for key in spring.keys() {
+    for (key, _) in spring.entries().into_iter().flatten() {
         if !matches!(
-            key.as_str(),
+            key,
             "type" | "stiffness" | "damping" | "mass" | "velocity" | "duration" | "bounce"
         ) {
             return Err(format!("unknown spring option {key}"));
         }
     }
     let number = |key: &str| -> Result<Option<f64>, String> {
-        match spring.get(key) {
+        match spring.field(key) {
             None => Ok(None),
             Some(value) => value
                 .as_f64()
@@ -404,40 +401,42 @@ fn parse_spring(
 /// or `steps()`, or a spring object. `duration_ms` is the run's, what a perceptual spring takes
 /// when it names none.
 pub(super) fn parse_easing(
-    value: Option<&Value>,
+    value: Option<View<'_>>,
     duration_ms: f64,
 ) -> Result<MotionEasing, String> {
     match value {
         None => Ok(MotionEasing::Ease),
-        Some(Value::String(name)) => parse_named(name),
-        Some(Value::Object(spring)) => parse_spring(spring, duration_ms).map(MotionEasing::Physics),
+        Some(value) if value.is_string() => parse_named(&value.text().unwrap_or_default()),
+        Some(value) if value.is_object() => {
+            parse_spring(value, duration_ms).map(MotionEasing::Physics)
+        }
         Some(_) => Err("easing must be a string or a spring object".into()),
     }
 }
 
 /// `parse_easing` for the protocol's checks.
-pub(crate) fn validate_easing(value: &Value) -> Result<(), String> {
+pub(crate) fn validate_easing(value: View<'_>) -> Result<(), String> {
     parse_easing(Some(value), 200.0).map(drop)
 }
 
-/// A run's timing from a `transition` entry or an `animation`: its duration (a spring's own
-/// settles it), delay and easing; none when it would not animate (no duration, a bad delay).
-/// A `transition`'s run of no duration after a delay runs, as CSS's does: it keeps the old value
-/// through the delay (the `visibility 0s 0.3s` of a fade-out).
+/// A run's timing from a `transition` entry or an `animation` (an object): its duration (a
+/// spring's own settles it), delay and easing; none when it would not animate (no duration, a bad
+/// delay). A `transition`'s run of no duration after a delay runs, as CSS's does: it keeps the old
+/// value through the delay (the `visibility 0s 0.3s` of a fade-out).
 pub(super) fn run_timing(
-    config: &serde_json::Map<String, Value>,
+    config: View<'_>,
     default_duration: f64,
     transition: bool,
 ) -> Option<(f64, f64, MotionEasing)> {
     let duration = config
-        .get("duration")
-        .and_then(Value::as_f64)
+        .field("duration")
+        .and_then(View::as_f64)
         .unwrap_or(default_duration);
-    let delay = config.get("delay").and_then(Value::as_f64).unwrap_or(0.0);
+    let delay = config.field("delay").and_then(View::as_f64).unwrap_or(0.0);
     if !delay.is_finite() || delay < 0.0 {
         return None;
     }
-    match parse_easing(config.get("easing"), duration) {
+    match parse_easing(config.field("easing"), duration) {
         Ok(easing @ MotionEasing::Physics(_)) => Some((duration, delay, easing)),
         easing => (duration.is_finite()
             && (duration > 0.0 || (transition && duration == 0.0 && delay > 0.0)))
@@ -448,10 +447,10 @@ pub(super) fn run_timing(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn easing(value: Value) -> MotionEasing {
-        parse_easing(Some(&value), 200.0).unwrap()
+        parse_easing(Some(View::Json(&value)), 200.0).unwrap()
     }
 
     #[test]
@@ -468,7 +467,10 @@ mod tests {
     #[test]
     fn every_named_easing_parses() {
         for name in crate::protocol::schema::MOTION_EASINGS {
-            assert!(parse_easing(Some(&json!(name)), 200.0).is_ok(), "{name}");
+            assert!(
+                parse_easing(Some(View::Json(&json!(name))), 200.0).is_ok(),
+                "{name}"
+            );
         }
     }
 
@@ -494,8 +496,14 @@ mod tests {
         assert!((linear.at(0.3, 1.0) - 0.3).abs() < 1e-6);
         let back = easing(json!("cubic-bezier(0.34, 1.56, 0.64, 1)"));
         assert!((1..100).any(|i| back.at(f64::from(i) / 100.0, 1.0) > 1.0));
-        assert!(parse_easing(Some(&json!("cubic-bezier(1.2, 0, 0, 1)")), 200.0).is_err());
-        assert!(parse_easing(Some(&json!("cubic-bezier(0, 0, 1)")), 200.0).is_err());
+        assert!(
+            parse_easing(
+                Some(View::Json(&json!("cubic-bezier(1.2, 0, 0, 1)"))),
+                200.0
+            )
+            .is_err()
+        );
+        assert!(parse_easing(Some(View::Json(&json!("cubic-bezier(0, 0, 1)"))), 200.0).is_err());
     }
 
     #[test]
@@ -519,9 +527,9 @@ mod tests {
         ] {
             assert_eq!(at(text, 1.0), 1.0, "{text}");
         }
-        assert!(parse_easing(Some(&json!("steps(1, jump-none)")), 200.0).is_err());
-        assert!(parse_easing(Some(&json!("steps(0)")), 200.0).is_err());
-        assert!(parse_easing(Some(&json!("steps(2, sideways)")), 200.0).is_err());
+        assert!(parse_easing(Some(View::Json(&json!("steps(1, jump-none)"))), 200.0).is_err());
+        assert!(parse_easing(Some(View::Json(&json!("steps(0)"))), 200.0).is_err());
+        assert!(parse_easing(Some(View::Json(&json!("steps(2, sideways)"))), 200.0).is_err());
     }
 
     #[test]
@@ -600,15 +608,18 @@ mod tests {
             json!({"type":"tween"}),
             json!(3),
         ] {
-            assert!(parse_easing(Some(&bad), 200.0).is_err(), "{bad}");
+            assert!(
+                parse_easing(Some(View::Json(&bad)), 200.0).is_err(),
+                "{bad}"
+            );
         }
     }
 
     #[test]
     fn a_physical_spring_animates_whatever_the_duration() {
         let spring = json!({"easing":{"type":"spring","stiffness":300,"damping":20},"duration":0});
-        assert!(run_timing(spring.as_object().unwrap(), 200.0, true).is_some());
+        assert!(run_timing(View::Json(&spring), 200.0, true).is_some());
         let tween = json!({"easing":"linear","duration":0});
-        assert!(run_timing(tween.as_object().unwrap(), 200.0, true).is_none());
+        assert!(run_timing(View::Json(&tween), 200.0, true).is_none());
     }
 }

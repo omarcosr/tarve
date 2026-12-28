@@ -143,6 +143,50 @@ export function signFile(command: string, file: string): void {
   if (result.status !== 0) throw new Error(`Signing ${basename(file)} failed (exit ${result.status}): ${line}`);
 }
 
+/** The section of its own rust/tarve build.rs keeps the setup manifest in, in a Rust app built as its own installer. */
+const SETUP_SECTION = ".tsetup";
+
+/**
+ * The setup manifest baked into a Rust app built with the tarve crate's installer feature, else
+ * undefined: found through the PE section headers, so the rest of the bytes is never looked at.
+ */
+export function bakedSetupManifest(bytes: Uint8Array): { appId: string; executable: string; version?: string } | undefined {
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (buffer.length < 0x40 || buffer[0] !== 0x4d || buffer[1] !== 0x5a) return undefined;
+  const pe = buffer.readUInt32LE(0x3c);
+  if (pe + 24 > buffer.length || buffer.readUInt32LE(pe) !== 0x4550) return undefined;
+  const table = pe + 24 + buffer.readUInt16LE(pe + 20);
+  for (let at = table, end = table + 40 * buffer.readUInt16LE(pe + 6); at < end && at + 40 <= buffer.length; at += 40) {
+    if (buffer.toString("latin1", at, at + 8).replace(/\0+$/, "") !== SETUP_SECTION) continue;
+    // The data is VirtualSize bytes long; the file pads it to SizeOfRawData.
+    const start = buffer.readUInt32LE(at + 20), length = Math.min(buffer.readUInt32LE(at + 8), buffer.readUInt32LE(at + 16));
+    try {
+      const manifest = JSON.parse(buffer.toString("utf8", start, Math.min(start + length, buffer.length)).replace(/\0+$/, "")) as Record<string, unknown>;
+      return typeof manifest.appId === "string" && typeof manifest.executable === "string" ? manifest as { appId: string; executable: string; version?: string } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+type Build = { platform: string; source: string; setup?: ReturnType<typeof bakedSetupManifest> };
+
+/**
+ * Refuses a Windows artifact built without the tarve crate's installer feature when an earlier build
+ * of its platform (a `--delta-from`, a build users have installed) is a Rust app its own setup
+ * installs: updated to it, an installed copy could no longer uninstall itself.
+ */
+function assertInstallerKept(entries: readonly Build[], bases: readonly Build[]): void {
+  for (const { platform, source, setup } of entries) {
+    if (!platform.startsWith("win32-") || setup) continue;
+    const installed = bases.find(base => base.platform === platform && base.setup);
+    if (installed) {
+      throw new Error(`${source} was built without the tarve crate's installer feature, but ${installed.source} is ${installed.setup!.appId} as its own setup installs it: copies updated to it could no longer uninstall themselves. Give the crate back its [package.metadata.tarve.installer] table and build it with tarve build (or tarve package --format setup).`);
+    }
+  }
+}
+
 /** Copies the artifacts into `outDir` and writes the signed `latest.json` beside them. */
 export function release(options: ReleaseOptions): string {
   if (!options.artifacts.length && !options.packs?.length) throw new Error("tarve release needs at least one --artifact platform=path or --pack App.tarve");
@@ -153,7 +197,7 @@ export function release(options: ReleaseOptions): string {
   if (options.publicKey && options.publicKey.trim() !== publicKey) {
     throw new Error(`The private key does not match --public-key: apps built with ${options.publicKey.trim()} would reject this release`);
   }
-  const entries = options.artifacts.map(pair => {
+  const entries = options.artifacts.map((pair): Build => {
     const at = pair.indexOf("=");
     if (at <= 0) throw new Error(`Expected --artifact platform=path, got ${pair}`);
     const platform = pair.slice(0, at), source = resolve(pair.slice(at + 1));
@@ -165,24 +209,27 @@ export function release(options: ReleaseOptions): string {
       return { platform, source };
     }
     if (statSync(source).size === 0) throw new Error(`Artifact is empty: ${source}`);
-    if (!looksExecutable(readFileSync(source).subarray(0, 4), platform)) throw new Error(`${source} is not a ${platform} executable`);
-    return { platform, source };
+    const bytes = readFileSync(source);
+    if (!looksExecutable(bytes.subarray(0, 4), platform)) throw new Error(`${source} is not a ${platform} executable`);
+    return { platform, source, setup: platform.startsWith("win32-") ? bakedSetupManifest(bytes) : undefined };
   });
   const seen = new Set<string>();
   for (const { platform } of entries) {
     if (seen.has(platform)) throw new Error(`Platform ${platform} is listed twice`);
     seen.add(platform);
   }
-  const bases = (options.deltas ?? []).map(pair => {
+  const bases = (options.deltas ?? []).map((pair): Build => {
     const at = pair.indexOf("=");
     if (at <= 0) throw new Error(`Expected --delta-from platform=path, got ${pair}`);
     const platform = pair.slice(0, at), source = resolve(pair.slice(at + 1));
     if (platform.startsWith("darwin-")) throw new Error(`Delta updates are not supported for ${platform}: macOS updates replace the whole .app bundle`);
     if (!seen.has(platform)) throw new Error(`--delta-from ${platform} has no --artifact ${platform}=… in this release`);
     if (!existsSync(source) || !statSync(source).isFile()) throw new Error(`Earlier build not found: ${source}`);
-    if (!looksExecutable(readFileSync(source).subarray(0, 4), platform)) throw new Error(`${source} is not a ${platform} executable`);
-    return { platform, source };
+    const bytes = readFileSync(source);
+    if (!looksExecutable(bytes.subarray(0, 4), platform)) throw new Error(`${source} is not a ${platform} executable`);
+    return { platform, source, setup: platform.startsWith("win32-") ? bakedSetupManifest(bytes) : undefined };
   });
+  assertInstallerKept(entries, bases);
   const outDir = resolve(options.outDir ?? "dist/updates");
   mkdirSync(outDir, { recursive: true });
   const url = (file: string) => options.baseUrl ? options.baseUrl.replace(/\/?$/, "/") + encodeURIComponent(file) : encodeURIComponent(file);

@@ -6,10 +6,10 @@
 //! The caller lays the text out first as a `text` node's compile does (white space, text
 //! transform): its spec holds that text, and runs in its UTF-8 bytes.
 
-use crate::protocol::{Node, NodeKey, NodeStyle};
+use crate::protocol::{EMPTY_OBJECT, Node, NodeKey, NodeStyle, TextRun, TextRuns, style_from_json};
 use crate::text::{AccessibilityTextLine, LineBox, TextEngine};
 use crate::tree::text_api::{byte_to_utf16, utf16_to_byte};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
@@ -96,37 +96,67 @@ fn entry_from(handle: u32, input: &[u8]) -> Result<Entry, String> {
     let style = spec
         .get("style")
         .filter(|style| style.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let mut node = Node::blank(
-        format!("textLayout/{handle}"),
-        "text",
-        NodeStyle::new(style),
-    );
-    node.key = NodeKey(handle);
-    node.text = text.to_string();
-    let runs: Vec<Value> = spec
+        .map_or(EMPTY_OBJECT, style_from_json);
+    let runs = spec
         .get("runs")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|run| {
-            let start = char_floor(text, run.get("start")?.as_u64()?);
-            let end = char_floor(text, run.get("end")?.as_u64()?);
-            (start < end).then(|| {
-                json!({"start": start, "end": end, "style": run.get("style").cloned().unwrap_or_else(|| json!({}))})
-            })
+            layout_run(
+                text,
+                run.get("start")?.as_u64()?,
+                run.get("end")?.as_u64()?,
+                || run.get("style").map_or(EMPTY_OBJECT, style_from_json),
+            )
         })
         .collect();
+    Ok(entry_of(
+        handle,
+        text,
+        style,
+        runs,
+        spec.get("width").and_then(Value::as_f64),
+    ))
+}
+
+/// A run of a layout's `text` from byte `start` to `end`, each clamped to the text at the start of
+/// its character; none when that leaves it empty. A layout reports no link ids.
+fn layout_run(
+    text: &str,
+    start: u64,
+    end: u64,
+    style: impl FnOnce() -> NodeStyle,
+) -> Option<TextRun> {
+    let (start, end) = (char_floor(text, start), char_floor(text, end));
+    (start < end).then(|| TextRun {
+        start,
+        end,
+        style: style(),
+        id: None,
+    })
+}
+
+/// Layout `handle` of `text` in `style` with `runs`, broken at `width`, not shaped yet.
+fn entry_of(
+    handle: u32,
+    text: &str,
+    style: NodeStyle,
+    runs: Vec<TextRun>,
+    width: Option<f64>,
+) -> Entry {
+    let mut node = Node::blank(format!("textLayout/{handle}"), "text", style);
+    node.key = NodeKey(handle);
+    node.text = text.to_string();
     if !runs.is_empty() {
-        node.extra_mut().runs = Value::Array(runs);
+        node.extra_mut().runs = Some(TextRuns(runs));
     }
-    Ok(Entry {
+    Entry {
         node,
-        width: width_of(spec.get("width").and_then(Value::as_f64)),
+        width: width_of(width),
         prepared: false,
         accessibility: None,
-    })
+    }
 }
 
 /// A wrap width: none for an absent, NaN or infinite one.
@@ -196,28 +226,41 @@ impl Layouts {
         Ok(entry)
     }
 
+    /// A new layout of the entry `make` gives its handle: the handle, and its summary.
+    fn create(
+        &mut self,
+        make: impl FnOnce(u32) -> Result<Entry, String>,
+    ) -> Result<(i32, Vec<f64>), String> {
+        if self.next >= NodeKey::MAX {
+            return Err("Too many text layouts".into());
+        }
+        self.next += 1;
+        let handle = self.next;
+        self.entries.insert(handle, make(handle)?);
+        let summary = self.summary(handle)?;
+        Ok((handle as i32, summary))
+    }
+
+    /// Layout `handle` given the entry `make` gives: its summary.
+    fn replace(
+        &mut self,
+        handle: u32,
+        make: impl FnOnce(u32) -> Result<Entry, String>,
+    ) -> Result<(i32, Vec<f64>), String> {
+        if !self.entries.contains_key(&handle) {
+            return Err(format!("Text layout {handle} was freed"));
+        }
+        let entry = make(handle)?;
+        self.engine.forget(entry.node.key, entry.node.kind);
+        self.entries.insert(handle, entry);
+        answer(self.summary(handle)?)
+    }
+
     fn call(&mut self, op: u32, handle: u32, input: &[u8]) -> Result<(i32, Vec<f64>), String> {
         self.follow_fonts();
         match op {
-            op::NEW => {
-                if self.next >= NodeKey::MAX {
-                    return Err("Too many text layouts".into());
-                }
-                self.next += 1;
-                let handle = self.next;
-                self.entries.insert(handle, entry_from(handle, input)?);
-                let summary = self.summary(handle)?;
-                Ok((handle as i32, summary))
-            }
-            op::SET => {
-                if !self.entries.contains_key(&handle) {
-                    return Err(format!("Text layout {handle} was freed"));
-                }
-                let entry = entry_from(handle, input)?;
-                self.engine.forget(entry.node.key, entry.node.kind);
-                self.entries.insert(handle, entry);
-                answer(self.summary(handle)?)
-            }
+            op::NEW => self.create(|handle| entry_from(handle, input)),
+            op::SET => self.replace(handle, |handle| entry_from(handle, input)),
             op::WIDTH => {
                 let [width] = numbers::<1>(input)?;
                 let entry = self
@@ -399,18 +442,225 @@ impl Layouts {
     }
 }
 
+/// `run` on the layouts, made on first use.
+fn with_layouts<T>(run: impl FnOnce(&mut Layouts) -> T) -> T {
+    let mut layouts = LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
+    run(layouts.get_or_insert_with(Layouts::new))
+}
+
 /// Runs `op` on layout `handle` (see `op`); the values it answers and the call's result.
 fn call(op: u32, handle: u32, input: &[u8]) -> Result<(i32, Vec<f64>), String> {
-    let mut layouts = LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
-    layouts
-        .get_or_insert_with(Layouts::new)
-        .call(op, handle, input)
+    with_layouts(|layouts| layouts.call(op, handle, input))
+}
+
+/// A line of a layout (`TextLayoutSummary`): its text (`start` to `end` in UTF-16 offsets, the
+/// line break ending it included), where it starts and how far it advances, its box (`top` to
+/// `bottom`), its baseline, and the ascent and descent of the fonts on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextLayoutLine {
+    pub start: usize,
+    pub end: usize,
+    pub x: f64,
+    pub width: f64,
+    pub top: f64,
+    pub bottom: f64,
+    pub baseline: f64,
+    pub ascent: f64,
+    pub descent: f64,
+}
+
+/// A layout's widest line advance, its height, whether its paragraph runs right to left, and its
+/// lines (`summary`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextLayoutSummary {
+    pub width: f64,
+    pub height: f64,
+    pub rtl: bool,
+    pub lines: Vec<TextLayoutLine>,
+}
+
+impl TextLayoutSummary {
+    fn of(values: &[f64]) -> Self {
+        let value = |index: usize| values.get(index).copied().unwrap_or_default();
+        let lines = values
+            .get(4..)
+            .unwrap_or_default()
+            .as_chunks::<LINE_VALUES>()
+            .0
+            .iter()
+            .map(|line| TextLayoutLine {
+                start: line[0] as usize,
+                end: line[1] as usize,
+                x: line[2],
+                width: line[3],
+                top: line[4],
+                bottom: line[5],
+                baseline: line[6],
+                ascent: line[7],
+                descent: line[8],
+            })
+            .collect();
+        Self {
+            width: value(0),
+            height: value(1),
+            rtl: value(2) != 0.0,
+            lines,
+        }
+    }
+}
+
+/// What a layout lays out (`NEW`, `SET`): `text` as a `text` node's compile lays it out (white
+/// space, text transform), `style` and `runs` as a text node's (UTF-8 byte offsets of `text`), and
+/// the width lines break at (`None`: only at line breaks).
+pub struct TextLayoutSpec<'a> {
+    pub text: &'a str,
+    pub style: &'a NodeStyle,
+    pub runs: &'a TextRuns,
+    pub width: Option<f64>,
+}
+
+impl TextLayoutSpec<'_> {
+    fn entry(&self, handle: u32) -> Entry {
+        let runs = self
+            .runs
+            .iter()
+            .filter_map(|run| {
+                layout_run(self.text, run.start as u64, run.end as u64, || {
+                    run.style.clone()
+                })
+            })
+            .collect();
+        entry_of(handle, self.text, self.style.clone(), runs, self.width)
+    }
+}
+
+/// `values` as a call's arguments: little-endian f64s.
+fn args(values: &[f64]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// The typed text layout API (`host::text_layout_*`), over the same calls as the C ABI's.
+pub(crate) mod typed {
+    use super::{Layouts, TextLayoutSpec, TextLayoutSummary, args, call, op, with_layouts};
+
+    /// `make` on the layouts once they follow the fonts, as every call does.
+    fn spec_call<T>(make: impl FnOnce(&mut Layouts) -> T) -> T {
+        with_layouts(|layouts| {
+            layouts.follow_fonts();
+            make(layouts)
+        })
+    }
+
+    pub(crate) fn new(spec: &TextLayoutSpec<'_>) -> Result<(u32, TextLayoutSummary), String> {
+        let (handle, values) =
+            spec_call(|layouts| layouts.create(|handle| Ok(spec.entry(handle))))?;
+        Ok((handle as u32, TextLayoutSummary::of(&values)))
+    }
+
+    pub(crate) fn set(handle: u32, spec: &TextLayoutSpec<'_>) -> Result<TextLayoutSummary, String> {
+        let values = spec_call(|layouts| layouts.replace(handle, |handle| Ok(spec.entry(handle))))?;
+        Ok(TextLayoutSummary::of(&values.1))
+    }
+
+    pub(crate) fn width(handle: u32, width: Option<f64>) -> Result<TextLayoutSummary, String> {
+        let width = width.unwrap_or(f64::NAN);
+        Ok(TextLayoutSummary::of(
+            &call(op::WIDTH, handle, &args(&[width]))?.1,
+        ))
+    }
+
+    pub(crate) fn summary(handle: u32) -> Result<TextLayoutSummary, String> {
+        Ok(TextLayoutSummary::of(&call(op::SUMMARY, handle, &[])?.1))
+    }
+
+    /// The values `op` answers for `numbers`, at least `N` of them.
+    fn ask<const N: usize>(op: u32, handle: u32, numbers: &[f64]) -> Result<[f64; N], String> {
+        let values = call(op, handle, &args(numbers))?.1;
+        values
+            .get(..N)
+            .and_then(|values| values.try_into().ok())
+            .ok_or_else(|| "A text layout call answered too few values".to_string())
+    }
+
+    /// The caret position nearest to `x`, `y`: its UTF-16 offset, whether it is upstream, and
+    /// the line under the point (the nearest).
+    pub(crate) fn hit(handle: u32, x: f64, y: f64) -> Result<(usize, bool, usize), String> {
+        let [offset, upstream, line] = ask::<3>(op::HIT, handle, &[x, y])?;
+        Ok((offset as usize, upstream != 0.0, line as usize))
+    }
+
+    /// The caret's box (`[x, y, width, height]`) at UTF-16 `offset`.
+    pub(crate) fn caret(handle: u32, offset: usize, upstream: bool) -> Result<[f64; 4], String> {
+        ask::<4>(
+            op::CARET,
+            handle,
+            &[offset as f64, f64::from(u8::from(upstream))],
+        )
+    }
+
+    /// The boxes (`[x, y, width, height]`) a selection of `start` to `end` paints.
+    pub(crate) fn rects(handle: u32, start: usize, end: usize) -> Result<Vec<[f64; 4]>, String> {
+        let values = call(op::RECTS, handle, &args(&[start as f64, end as f64]))?.1;
+        Ok(values.as_chunks::<4>().0.to_vec())
+    }
+
+    /// The caret one character (or `word`) left or `right` on screen of `offset`.
+    pub(crate) fn visual_move(
+        handle: u32,
+        (offset, upstream): (usize, bool),
+        right: bool,
+        word: bool,
+    ) -> Result<(usize, bool), String> {
+        let flag = |on: bool| f64::from(u8::from(on));
+        let [moved, upstream] = ask::<2>(
+            op::MOVE,
+            handle,
+            &[offset as f64, flag(upstream), flag(right), flag(word)],
+        )?;
+        Ok((moved as usize, upstream != 0.0))
+    }
+
+    /// The grapheme boundary after (`forward`) or before UTF-16 `offset`.
+    pub(crate) fn grapheme(handle: u32, offset: usize, forward: bool) -> Result<usize, String> {
+        let [at] = ask::<1>(
+            op::GRAPHEME,
+            handle,
+            &[offset as f64, f64::from(u8::from(forward))],
+        )?;
+        Ok(at as usize)
+    }
+
+    /// The word around UTF-16 `offset`: its start and end.
+    pub(crate) fn word(handle: u32, offset: usize) -> Result<(usize, usize), String> {
+        let [start, end] = ask::<2>(op::WORD, handle, &[offset as f64])?;
+        Ok((start as usize, end as usize))
+    }
+
+    pub(crate) fn free(handle: u32) {
+        let _ = call(op::FREE, handle, &[]);
+    }
+
+    pub(crate) fn font(bytes: &[u8]) -> Result<bool, String> {
+        Ok(call(op::FONT, 0, bytes)?
+            .1
+            .first()
+            .is_some_and(|new| *new != 0.0))
+    }
+
+    /// The app fonts registered and the system text size: a layout read before either changed
+    /// shapes again (its summary changes).
+    pub(crate) fn fonts() -> (usize, u32) {
+        super::fonts_now()
+    }
 }
 
 /// A layout of `text` in `style`, unwrapped, as `layoutText` makes one: its handle.
 #[cfg(test)]
 pub(crate) fn layout_for_test(text: &str, style: Value) -> u32 {
-    let spec = serde_json::to_vec(&json!({ "style": style })).unwrap();
+    let spec = serde_json::to_vec(&serde_json::json!({ "style": style })).unwrap();
     let mut input = (spec.len() as u32).to_le_bytes().to_vec();
     input.extend(spec);
     input.extend(text.as_bytes());

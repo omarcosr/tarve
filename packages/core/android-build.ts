@@ -16,6 +16,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { metadataOverrides, type BuildOptions } from "./build";
 import { androidLibraryParts, mergeManifestEntries, withoutGrantedPermissions } from "./android-libraries";
+import { appManifest } from "./app-manifest";
 import { ANDROID_RUNTIME_PACKAGE, androidRuntimeDirectory } from "./android-runtime";
 import { buildMetadata } from "./package-metadata";
 import { cacheRoot } from "./node-target";
@@ -26,7 +27,7 @@ import { resolveAppAssociations } from "./associations-config";
 import { appSource } from "./native-features";
 import { type ZipEntry, readZip, zipEntry, writeZip } from "./android-zip";
 export { crc32, readZip, writeZip, zipEntry, type ZipEntry } from "./android-zip";
-import { MIN_SDK, windows, exe, androidSdk, buildTools, platformJar, androidNdk, jdk, androidPackageName, androidVersionCode, escapeXml } from "./android-sdk";
+import { MIN_SDK, exe, androidSdk, buildTools, platformJar, jdk, androidPackageName, androidVersionCode, escapeXml, ndkTools } from "./android-sdk";
 export { androidNdk, androidPackageName, androidSdk, androidVersionCode } from "./android-sdk";
 
 export const ANDROID_ABIS = ["arm64-v8a", "x86_64"] as const;
@@ -63,6 +64,12 @@ export interface AndroidBuildOptions extends Omit<BuildOptions, "target" | "runt
   goLibraries?: Partial<Record<AndroidAbi, string>>;
   /** Plugin libraries to pack, as `bundled` registered them (androidPluginNatives); planned here when absent. */
   pluginNatives?: { abi: string; embed: PluginNativeEmbed }[];
+  /**
+   * A Rust app (rust-android.ts): its binary linked with the runtime by ABI, packed as
+   * lib/<abi>/libtarve_native.so in place of the runtime's own, and its crate's sources (what
+   * `usesHaptics` reads). No JavaScript, plugins or Go.
+   */
+  rust?: { libraries: Partial<Record<AndroidAbi, string>>; source: string };
 }
 
 export type AndroidFormat = "apk" | "aab";
@@ -85,14 +92,14 @@ export const DEFAULT_ANDROID_PERMISSIONS = [
 ] as const;
 
 /**
- * Whether the app's own code (`go`: its Go module's, {@link goSource}; else the JS app's with
- * @tarve/core left out) names `vibrate`/`hapticFeedback` (`Vibrate`/`HapticFeedback`), called,
- * imported under another name or passed along: its APK then declares VIBRATE (granted at
- * install, no prompt). An app that vibrates only through a plugin or another Go module lists it
- * in package.json `tarve.android.permissions`.
+ * Whether the app's own code (a Go app's module, {@link goSource}; a Rust app's crate; else the JS
+ * app's with @tarve/core left out) names its API's `vibrate`/`hapticFeedback` (Go:
+ * `Vibrate`/`HapticFeedback`, Rust: `vibrate`/`haptic_feedback`), called, imported under another
+ * name or passed along: its APK then declares VIBRATE (granted at install, no prompt). An app that
+ * vibrates only through a plugin or another module lists it in its `tarve.android.permissions`.
  */
-export function usesHaptics(source: string, go: boolean): boolean {
-  return (go ? /\b(?:Vibrate|HapticFeedback)\b/ : /\b(?:vibrate|hapticFeedback)\b/).test(source);
+export function usesHaptics(source: string, language: "js" | "go" | "rust"): boolean {
+  return (language === "go" ? /\b(?:Vibrate|HapticFeedback)\b/ : language === "rust" ? /\b(?:vibrate|haptic_feedback)\b/ : /\b(?:vibrate|hapticFeedback)\b/).test(source);
 }
 
 /**
@@ -144,85 +151,83 @@ const COLOR = /^#[0-9a-f]{6}$/i;
 const MIME = /^[a-z*][\w.+-]*\/[\w.+*-]+$/i;
 
 /** `https://example.com/items` as an App Link; throws on anything else. */
-export function androidAppLink(url: string, where = "appLinks"): AndroidAppLink {
+export function androidAppLink(url: string, where = "appLinks", source = "package.json"): AndroidAppLink {
   const match = typeof url === "string" ? /^(https?):\/\/(\*\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(\/[^?#\s]*)?$/i.exec(url.trim()) : null;
-  if (!match) throw new TypeError(`package.json ${where}: ${JSON.stringify(url)} is not an https://host[/path] App Link`);
+  if (!match) throw new TypeError(`${source} ${where}: ${JSON.stringify(url)} is not an https://host[/path] App Link`);
   const path = match[4] && match[4] !== "/" ? match[4] : undefined;
   return { scheme: match[1]!.toLowerCase() as "https" | "http", host: `${match[2] ?? ""}${match[3]!.toLowerCase()}`, ...path ? { pathPrefix: path } : {} };
 }
 
 /**
  * package.json `tarve.android` (and `tarve.apps["<entry>"].android` for one entry of a
- * multi-app package): `{ "permissions": ["CAMERA", "RECORD_AUDIO"], "notificationIcon": "bell.png",
+ * multi-app package; a Rust app's Cargo.toml `[package.metadata.tarve.android]`):
+ * `{ "permissions": ["CAMERA", "RECORD_AUDIO"], "notificationIcon": "bell.png",
  * "appLinks": ["https://example.com/items"], "adaptiveIcon": { "foreground": "fg.png", "background": "#1e293b",
  * "monochrome": "mono.png" }, "splash": { "background": "#1e293b", "icon": "splash.png" }, "shareTargets": ["text/plain", "image/*"] }`.
  */
 export function androidConfig(entrypoint: string): AndroidConfig {
   const entry = resolve(entrypoint);
-  for (let directory = dirname(entry); ; directory = dirname(directory)) {
-    const path = join(directory, "package.json");
-    if (existsSync(path)) {
-      const tarve = (JSON.parse(readFileSync(path, "utf8")) as { tarve?: { android?: unknown; apps?: Record<string, { android?: unknown }> } }).tarve;
-      const key = relative(directory, entry).replaceAll("\\", "/");
-      const permissions: string[] = [];
-      let notificationIcon: string | undefined;
-      let cleartextTraffic: boolean | undefined;
-      let appLinks: AndroidAppLink[] | undefined;
-      let adaptiveIcon: AndroidAdaptiveIcon | undefined;
-      let splash: AndroidSplash | undefined;
-      let shareTargets: string[] | undefined;
-      const png = (value: unknown, name: string): string => {
-        if (typeof value !== "string" || !value.toLowerCase().endsWith(".png")) throw new TypeError(`package.json ${name} must be a .png path`);
-        const file = resolve(directory, value);
-        if (!existsSync(file)) throw new Error(`package.json ${name}: ${file} not found`);
-        return file;
-      };
-      const color = (value: unknown, name: string): string => {
-        if (typeof value !== "string" || !COLOR.test(value)) throw new TypeError(`package.json ${name} must be a #rrggbb colour`);
-        return value.toLowerCase();
-      };
-      for (const [where, android] of [["tarve.android", tarve?.android], [`tarve.apps["${key}"].android`, (tarve?.apps?.[key] ?? tarve?.apps?.["./" + key])?.android]] as const) {
-        if (android === undefined) continue;
-        const { permissions: list, notificationIcon: icon, cleartextTraffic: cleartext, appLinks: links, adaptiveIcon: adaptive, splash: splashScreen, shareTargets: targets } = android as Record<string, unknown>;
-        if (cleartext !== undefined) {
-          if (typeof cleartext !== "boolean") throw new TypeError(`package.json ${where}.cleartextTraffic must be a boolean`);
-          cleartextTraffic = cleartext;
-        }
-        if (list !== undefined && (!Array.isArray(list) || list.some(item => typeof item !== "string"))) throw new TypeError(`package.json ${where}.permissions must be an array of strings`);
-        permissions.push(...(list as string[] | undefined) ?? []);
-        if (icon !== undefined) {
-          if (typeof icon !== "string" || !icon.toLowerCase().endsWith(".png")) throw new TypeError(`package.json ${where}.notificationIcon must be a .png path`);
-          notificationIcon = resolve(directory, icon);
-          if (!existsSync(notificationIcon)) throw new Error(`Notification icon not found: ${notificationIcon}`);
-        }
-        if (links !== undefined) {
-          if (!Array.isArray(links)) throw new TypeError(`package.json ${where}.appLinks must be an array of https:// URLs`);
-          appLinks = links.map(link => androidAppLink(link as string, `${where}.appLinks`));
-        }
-        if (adaptive !== undefined) {
-          const { foreground, background, monochrome } = (adaptive ?? {}) as Record<string, unknown>;
-          adaptiveIcon = {
-            foreground: png(foreground, `${where}.adaptiveIcon.foreground`),
-            background: typeof background === "string" && background.startsWith("#") ? color(background, `${where}.adaptiveIcon.background`) : png(background, `${where}.adaptiveIcon.background`),
-            ...monochrome !== undefined ? { monochrome: png(monochrome, `${where}.adaptiveIcon.monochrome`) } : {},
-          };
-        }
-        if (splashScreen !== undefined) {
-          const { background, icon: splashIcon } = (splashScreen ?? {}) as Record<string, unknown>;
-          splash = { background: color(background, `${where}.splash.background`), ...splashIcon !== undefined ? { icon: png(splashIcon, `${where}.splash.icon`) } : {} };
-        }
-        if (targets !== undefined) {
-          if (!Array.isArray(targets) || targets.some(target => typeof target !== "string" || !MIME.test(target))) throw new TypeError(`package.json ${where}.shareTargets must be MIME types such as "text/plain" or "image/*"`);
-          shareTargets = [...new Set(targets as string[])];
-        }
-      }
-      return {
-        permissions, ...notificationIcon ? { notificationIcon } : {}, ...cleartextTraffic ? { cleartextTraffic } : {},
-        ...appLinks?.length ? { appLinks } : {}, ...adaptiveIcon ? { adaptiveIcon } : {}, ...splash ? { splash } : {}, ...shareTargets?.length ? { shareTargets } : {},
+  const found = appManifest(entry);
+  if (!found) return { permissions: [] };
+  const { root: directory, source } = found;
+  const tarve = (found.manifest as { tarve?: { android?: unknown; apps?: Record<string, { android?: unknown }> } }).tarve;
+  const key = relative(directory, entry).replaceAll("\\", "/");
+  const permissions: string[] = [];
+  let notificationIcon: string | undefined;
+  let cleartextTraffic: boolean | undefined;
+  let appLinks: AndroidAppLink[] | undefined;
+  let adaptiveIcon: AndroidAdaptiveIcon | undefined;
+  let splash: AndroidSplash | undefined;
+  let shareTargets: string[] | undefined;
+  const png = (value: unknown, name: string): string => {
+    if (typeof value !== "string" || !value.toLowerCase().endsWith(".png")) throw new TypeError(`${source} ${name} must be a .png path`);
+    const file = resolve(directory, value);
+    if (!existsSync(file)) throw new Error(`${source} ${name}: ${file} not found`);
+    return file;
+  };
+  const color = (value: unknown, name: string): string => {
+    if (typeof value !== "string" || !COLOR.test(value)) throw new TypeError(`${source} ${name} must be a #rrggbb colour`);
+    return value.toLowerCase();
+  };
+  for (const [where, android] of [["tarve.android", tarve?.android], [`tarve.apps["${key}"].android`, (tarve?.apps?.[key] ?? tarve?.apps?.["./" + key])?.android]] as const) {
+    if (android === undefined) continue;
+    const { permissions: list, notificationIcon: icon, cleartextTraffic: cleartext, appLinks: links, adaptiveIcon: adaptive, splash: splashScreen, shareTargets: targets } = android as Record<string, unknown>;
+    if (cleartext !== undefined) {
+      if (typeof cleartext !== "boolean") throw new TypeError(`${source} ${where}.cleartextTraffic must be a boolean`);
+      cleartextTraffic = cleartext;
+    }
+    if (list !== undefined && (!Array.isArray(list) || list.some(item => typeof item !== "string"))) throw new TypeError(`${source} ${where}.permissions must be an array of strings`);
+    permissions.push(...(list as string[] | undefined) ?? []);
+    if (icon !== undefined) {
+      if (typeof icon !== "string" || !icon.toLowerCase().endsWith(".png")) throw new TypeError(`${source} ${where}.notificationIcon must be a .png path`);
+      notificationIcon = resolve(directory, icon);
+      if (!existsSync(notificationIcon)) throw new Error(`Notification icon not found: ${notificationIcon}`);
+    }
+    if (links !== undefined) {
+      if (!Array.isArray(links)) throw new TypeError(`${source} ${where}.appLinks must be an array of https:// URLs`);
+      appLinks = links.map(link => androidAppLink(link as string, `${where}.appLinks`, source));
+    }
+    if (adaptive !== undefined) {
+      const { foreground, background, monochrome } = (adaptive ?? {}) as Record<string, unknown>;
+      adaptiveIcon = {
+        foreground: png(foreground, `${where}.adaptiveIcon.foreground`),
+        background: typeof background === "string" && background.startsWith("#") ? color(background, `${where}.adaptiveIcon.background`) : png(background, `${where}.adaptiveIcon.background`),
+        ...monochrome !== undefined ? { monochrome: png(monochrome, `${where}.adaptiveIcon.monochrome`) } : {},
       };
     }
-    if (dirname(directory) === directory) return { permissions: [] };
+    if (splashScreen !== undefined) {
+      const { background, icon: splashIcon } = (splashScreen ?? {}) as Record<string, unknown>;
+      splash = { background: color(background, `${where}.splash.background`), ...splashIcon !== undefined ? { icon: png(splashIcon, `${where}.splash.icon`) } : {} };
+    }
+    if (targets !== undefined) {
+      if (!Array.isArray(targets) || targets.some(target => typeof target !== "string" || !MIME.test(target))) throw new TypeError(`${source} ${where}.shareTargets must be MIME types such as "text/plain" or "image/*"`);
+      shareTargets = [...new Set(targets as string[])];
+    }
   }
+  return {
+    permissions, ...notificationIcon ? { notificationIcon } : {}, ...cleartextTraffic ? { cleartextTraffic } : {},
+    ...appLinks?.length ? { appLinks } : {}, ...adaptiveIcon ? { adaptiveIcon } : {}, ...splash ? { splash } : {}, ...shareTargets?.length ? { shareTargets } : {},
+  };
 }
 
 /** One verified VIEW intent-filter per scheme and host (`autoVerify`: Android checks the host's assetlinks.json at install). */
@@ -462,10 +467,7 @@ export function goAppEntries(libraries: Partial<Record<AndroidAbi, string>>, dev
 /** The Go app as libtarveapp.so: its main package plus an exported TarveAndroidMain that runs main(). */
 export function buildGo(entrypoint: string, abi: AndroidAbi, output: string, temporary: string): void {
   const directory = goPackageDirectory(entrypoint);
-  const ndk = androidNdk();
-  const host = windows ? "windows-x86_64" : process.platform === "darwin" ? "darwin-x86_64" : "linux-x86_64";
-  const clang = join(ndk, "toolchains", "llvm", "prebuilt", host, "bin", exe("clang"));
-  if (!existsSync(clang)) throw new Error(`NDK clang not found: ${clang}`);
+  const { clang } = ndkTools();
   const triple = abi === "arm64-v8a" ? "aarch64-linux-android" : "x86_64-linux-android";
   const entry = join(temporary, `tarve_android_main_${abi}.go`);
   writeFileSync(entry, [
@@ -680,13 +682,18 @@ async function compileBunApp(options: AndroidBuildOptions, abi: AndroidAbi, outf
 
 
 
-function signingKey(keytool: string, explicit?: string): { keystore: string; password: string; alias: string; keyPassword: string } {
+/** The release keystore `explicit` or TARVE_ANDROID_KEYSTORE names, with its passwords; undefined for the debug keystore. */
+export function releaseKey(explicit?: string): { keystore: string; password: string; alias: string; keyPassword: string } | undefined {
   const keystore = explicit ?? process.env.TARVE_ANDROID_KEYSTORE;
-  if (keystore) {
-    const password = process.env.TARVE_ANDROID_KEYSTORE_PASSWORD;
-    if (!password) throw new Error("TARVE_ANDROID_KEYSTORE_PASSWORD is required with a release keystore.");
-    return { keystore: resolve(keystore), password, alias: process.env.TARVE_ANDROID_KEY_ALIAS ?? "release", keyPassword: process.env.TARVE_ANDROID_KEY_PASSWORD ?? password };
-  }
+  if (!keystore) return undefined;
+  const password = process.env.TARVE_ANDROID_KEYSTORE_PASSWORD;
+  if (!password) throw new Error("TARVE_ANDROID_KEYSTORE_PASSWORD is required with a release keystore.");
+  return { keystore: resolve(keystore), password, alias: process.env.TARVE_ANDROID_KEY_ALIAS ?? "release", keyPassword: process.env.TARVE_ANDROID_KEY_PASSWORD ?? password };
+}
+
+function signingKey(keytool: string, explicit?: string): { keystore: string; password: string; alias: string; keyPassword: string } {
+  const release = releaseKey(explicit);
+  if (release) return release;
   const debug = join(homedir(), ".android", "debug.keystore");
   if (!existsSync(debug)) {
     mkdirSync(dirname(debug), { recursive: true });
@@ -701,6 +708,7 @@ function signingKey(keytool: string, explicit?: string): { keystore: string; pas
 export async function buildAndroid(options: AndroidBuildOptions): Promise<string> {
   const abis = abisOf(options.target);
   const go = isGoApp(options.entrypoint);
+  const rust = options.rust;
   const sdk = androidSdk();
   const tools = buildTools(sdk);
   const androidJar = platformJar(sdk);
@@ -710,18 +718,19 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
   const bundle = format === "aab";
   const runtime: AndroidRuntime = options.runtime ?? "quickjs";
   if (runtime !== "quickjs" && runtime !== "bun") throw new TypeError(`Unknown Android runtime: ${String(runtime)}. Expected quickjs or bun.`);
+  if (rust && options.runtime !== undefined) throw new Error("A Rust app runs no JavaScript on Android: drop --runtime.");
   const bun = runtime === "bun" && !go;
   const config = androidConfig(options.entrypoint);
   const permissions = [...config.permissions, ...options.permissions ?? []];
   const bundletool = bundle ? await bundletoolJar(options.bundletool) : undefined;
-  const libraries = abis.map(abi => [abi, nativeLibrary(options, abi)] as const);
+  const libraries = rust ? Object.entries(rust.libraries) as [AndroidAbi, string][] : abis.map(abi => [abi, nativeLibrary(options, abi)] as const);
   const { metadata, images, define } = buildMetadata(options.entrypoint, metadataOverrides(options as BuildOptions));
   const outfile = resolve(options.outfile ?? `dist/${metadata.name}.${format}`);
   const packageName = androidPackageName(metadata.appId, metadata.name);
 
-  // Go apps load no JavaScript plugins.
-  const pluginNatives = go ? [] : options.pluginNatives ?? androidPluginNatives(options.entrypoint, abis);
-  const pluginManifest = go ? undefined : androidPluginManifest(options.entrypoint);
+  // Go and Rust apps load no JavaScript plugins.
+  const pluginNatives = go || rust ? [] : options.pluginNatives ?? androidPluginNatives(options.entrypoint, abis);
+  const pluginManifest = go || rust ? undefined : androidPluginManifest(options.entrypoint);
   const plugins = pluginNatives.map(planned => planned.embed);
   const temporary = mkdtempSync(join(tmpdir(), "tarve-android-build-"));
   try {
@@ -746,7 +755,7 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
         // Compressed: the package manager extracts it (extractNativeLibs) so it can run.
         entries.push(zipEntry(`lib/${abi}/libtarvebun.so`, readFileSync(executable), true));
       }
-    } else {
+    } else if (!rust) {
       const { bundle, assets } = options.bundled ?? await bundleAndroidJs(options as BuildOptions, define, temporary, plugins);
       if (options.dev) entries.push(zipEntry("assets/tarve/dev", new Uint8Array(), false));
       if (process.env.TARVE_ANDROID_DEBUG) writeFileSync(process.env.TARVE_ANDROID_DEBUG, readFileSync(bundle));
@@ -782,7 +791,7 @@ export async function buildAndroid(options: AndroidBuildOptions): Promise<string
       appLinks: config.appLinks,
       shareTargets: config.shareTargets,
       debuggable: options.dev,
-      haptics: usesHaptics(go ? goSource(options.entrypoint) : await appSource(options.entrypoint), go),
+      haptics: rust ? usesHaptics(rust.source, "rust") : usesHaptics(go ? goSource(options.entrypoint) : await appSource(options.entrypoint), go ? "go" : "js"),
       ...(({ protocols, fileTypes }) => ({ protocols, fileTypes }))(resolveAppAssociations(options.entrypoint, { protocols: options.protocols })),
     }));
     const resources = join(temporary, "res");

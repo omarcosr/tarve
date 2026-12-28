@@ -396,7 +396,7 @@ pub(super) fn live_texts(tree: &Tree, key: NodeKey) -> Vec<(String, String)> {
         };
         let node = &entry.node;
         if node.inert
-            || node.string("display", "flex") == "none"
+            || node.string(crate::protocol::StyleKey::Display, "flex") == "none"
             || node.extra().aria.as_deref().is_some_and(|aria| aria.hidden)
         {
             return;

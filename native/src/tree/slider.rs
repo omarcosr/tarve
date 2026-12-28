@@ -8,7 +8,7 @@ use vello::kurbo::{Circle, Point, Shape};
 
 const DEFAULT_THUMB_BORDER_WIDTH: f64 = 1.5;
 
-fn length(node: &Node, key: &str, state: VisualState) -> Option<f64> {
+fn length(node: &Node, key: StyleKey, state: VisualState) -> Option<f64> {
     visual_value(node, key, state)
         .as_f64()
         .filter(|value| value.is_finite())
@@ -18,19 +18,20 @@ fn length(node: &Node, key: &str, state: VisualState) -> Option<f64> {
 /// Track and thumb sizes for `state`: `trackThickness` (px or `"fill"`), `trackInset`,
 /// `thumbSize`, `thumbWidth`, `thumbHeight`.
 pub(super) fn slider_metrics(node: &Node, state: VisualState) -> SliderMetrics {
-    let fill = visual_value(node, "trackThickness", state).as_str() == Some("fill");
-    let size = length(node, "thumbSize", state).unwrap_or(DEFAULT_THUMB_SIZE);
+    let fill = visual_value(node, StyleKey::TrackThickness, state).is_str("fill");
+    let size = length(node, StyleKey::ThumbSize, state).unwrap_or(DEFAULT_THUMB_SIZE);
     SliderMetrics {
-        thickness: (!fill)
-            .then(|| length(node, "trackThickness", state).unwrap_or(DEFAULT_TRACK_THICKNESS)),
-        inset: length(node, "trackInset", state).unwrap_or(if fill {
+        thickness: (!fill).then(|| {
+            length(node, StyleKey::TrackThickness, state).unwrap_or(DEFAULT_TRACK_THICKNESS)
+        }),
+        inset: length(node, StyleKey::TrackInset, state).unwrap_or(if fill {
             0.0
         } else {
             DEFAULT_TRACK_INSET
         }),
         thumb: (
-            length(node, "thumbWidth", state).unwrap_or(size),
-            length(node, "thumbHeight", state).unwrap_or(size),
+            length(node, StyleKey::ThumbWidth, state).unwrap_or(size),
+            length(node, StyleKey::ThumbHeight, state).unwrap_or(size),
         ),
     }
 }
@@ -90,15 +91,16 @@ pub(super) fn slider_overflow(node: &Node, rect: BoxRect) -> f64 {
         .filter_map(|state| {
             let geometry = slider_geometry(node, rect, state)?;
             let thumb = geometry.thumb;
-            let border =
-                length(node, "thumbBorderWidth", state).unwrap_or(DEFAULT_THUMB_BORDER_WIDTH) / 2.0;
+            let border = length(node, StyleKey::ThumbBorderWidth, state)
+                .unwrap_or(DEFAULT_THUMB_BORDER_WIDTH)
+                / 2.0;
             let past = (rect.x0 - thumb.x0)
                 .max(thumb.x1 - rect.x1)
                 .max(rect.y0 - thumb.y0)
                 .max(thumb.y1 - rect.y1)
                 .max(0.0)
                 + border;
-            let shadow = box_shadows_of(node, "thumbShadow", state)
+            let shadow = box_shadows_of(node, StyleKey::ThumbShadow, state)
                 .iter()
                 .filter(|shadow| !shadow.inset)
                 .map(|shadow| {
@@ -156,21 +158,20 @@ pub(super) fn paint_slider<P: PaintTarget>(
     let metrics = slider_metrics(node, state);
     let fill_vector = animated.get("foreground").cloned().unwrap_or_else(|| {
         paint_vector(
-            visual_value(node, "foreground", state),
+            visual_value(node, StyleKey::Foreground, state),
             if state.disabled { "#a1a1aa" } else { "#18181b" },
         )
     });
-    let track_value = visual_value(node, "trackBackground", state);
+    let track_value = visual_value(node, StyleKey::TrackBackground, state);
     let track_vector = if track_value.is_null() {
-        animated
-            .get("borderColor")
-            .cloned()
-            .unwrap_or_else(|| paint_vector(visual_value(node, "borderColor", state), "#e4e4e7"))
+        animated.get("borderColor").cloned().unwrap_or_else(|| {
+            paint_vector(visual_value(node, StyleKey::BorderColor, state), "#e4e4e7")
+        })
     } else {
         background_vector(track_value)
     };
     let track = geometry.track;
-    let radii = corner_radii(visual_value(node, "trackRadius", state))
+    let radii = corner_radii(visual_value(node, StyleKey::TrackRadius, state))
         .map(|radii| radii.map(f64::from))
         .unwrap_or_else(|| {
             if metrics.thickness.is_none() {
@@ -237,14 +238,14 @@ pub(super) fn paint_slider<P: PaintTarget>(
     let thumb = geometry.thumb;
     let (width, height) = metrics.thumb;
     let most = width.min(height) / 2.0;
-    let radius = length(node, "thumbRadius", state).map_or(most, |radius| radius.min(most));
+    let radius = length(node, StyleKey::ThumbRadius, state).map_or(most, |radius| radius.min(most));
     let thumb_shape = RoundedRect::from_rect(thumb, radius);
     let circle = (width - height).abs() < 1e-9 && radius >= most - 1e-9;
-    let shadows = box_shadows_of(node, "thumbShadow", state);
+    let shadows = box_shadows_of(node, StyleKey::ThumbShadow, state);
     for shadow in shadows.iter().rev().filter(|shadow| !shadow.inset) {
         paint_outer_shadow(target, transform, thumb, radius, thumb_shape, shadow);
     }
-    let thumb_vector = paint_vector(visual_value(node, "thumbColor", state), "#ffffff");
+    let thumb_vector = paint_vector(visual_value(node, StyleKey::ThumbColor, state), "#ffffff");
     if circle {
         fill_paint(
             target,
@@ -263,11 +264,12 @@ pub(super) fn paint_slider<P: PaintTarget>(
         }
         target.pop_layer();
     }
-    let border = length(node, "thumbBorderWidth", state).unwrap_or(DEFAULT_THUMB_BORDER_WIDTH);
+    let border =
+        length(node, StyleKey::ThumbBorderWidth, state).unwrap_or(DEFAULT_THUMB_BORDER_WIDTH);
     if border <= 0.0 {
         return;
     }
-    let border_value = visual_value(node, "thumbBorderColor", state);
+    let border_value = visual_value(node, StyleKey::ThumbBorderColor, state);
     let (vector, area) = if border_value.is_null() {
         (fill_vector, track)
     } else {

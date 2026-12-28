@@ -389,10 +389,10 @@ fn decoration_color_thickness_and_offset_place_the_underline() {
         "Underlined",
     );
     let mut run = text("run", json!({"fontSize":16}), "Some linked words");
-    run.extra_mut().runs = json!([{"start":5,"end":11,"style":{
+    run.extra_mut().runs = crate::protocol::runs_from_json(json!([{"start":5,"end":11,"style":{
         "textDecoration":"underline","textDecorationColor":"#0000ff",
         "textDecorationThickness":2,"textUnderlineOffset":3
-    }}]);
+    }}]));
     let mut tree = laid_out(vec![label, run]);
     let painted = paint(&mut tree);
     let baseline_in = |id: &str| {
@@ -441,9 +441,10 @@ fn a_padded_run_background_is_a_box_on_each_line_it_spans() {
     let end = label.find(" here").unwrap();
     let chip = |padding: serde_json::Value| {
         let mut t = text("chip", json!({"width":140,"fontSize":16}), label);
-        t.extra_mut().runs = json!([{"start":start,"end":end,"style":{
-            "background":"#00ff00","padding":padding,"radius":4
-        }}]);
+        t.extra_mut().runs =
+            crate::protocol::runs_from_json(json!([{"start":start,"end":end,"style":{
+                "background":"#00ff00","padding":padding,"radius":4
+            }}]));
         t
     };
     let padded = json!({"top":2,"right":4,"bottom":2,"left":4});
@@ -490,9 +491,10 @@ fn a_padded_run_background_is_a_box_on_each_line_it_spans() {
 fn chip_text(label: &str, word: &str, padding: serde_json::Value) -> Node {
     let start = label.find(word).unwrap();
     let mut t = text("chip", json!({"fontSize":16}), label);
-    t.extra_mut().runs = json!([{"start":start,"end":start + word.len(),"style":{
-        "background":"#00ff00","padding":padding,"radius":4
-    }}]);
+    t.extra_mut().runs =
+        crate::protocol::runs_from_json(json!([{"start":start,"end":start + word.len(),"style":{
+            "background":"#00ff00","padding":padding,"radius":4
+        }}]));
     t
 }
 
@@ -529,9 +531,10 @@ fn a_padded_box_side_keeps_its_value_to_a_sixteenth_of_a_pixel_and_clamps_past_4
     // Where `d`, `f` and `g` start, `f`'s width and the box's sides, from the text's left.
     let measure = |padding: serde_json::Value| {
         let mut t = text("chip", json!({"fontSize":16,"whiteSpace":"nowrap"}), label);
-        t.extra_mut().runs = json!([{"start":word,"end":word + 3,"style":{
-            "background":"#00ff00","padding":padding,"radius":4
-        }}]);
+        t.extra_mut().runs =
+            crate::protocol::runs_from_json(json!([{"start":word,"end":word + 3,"style":{
+                "background":"#00ff00","padding":padding,"radius":4
+            }}]));
         let mut tree = laid_out(vec![t]);
         let width = tree.entries["chip"].rect.width() as f32;
         let key = tree.key_of("chip");
@@ -634,7 +637,7 @@ fn padded_chip(label: &str, word: &str, width: Option<f64>) -> Node {
         style["width"] = json!(width);
     }
     let mut t = chip_text(label, word, json!({"left":8,"right":8}));
-    t.style = style.into();
+    t.style = crate::protocol::style_from_json(&style);
     t
 }
 
@@ -644,7 +647,7 @@ fn chip_boxes(label: &str, word: &str, width: Option<f64>) -> Vec<(Rect, Vec<Str
     let chip = label.find(word).unwrap()..label.find(word).unwrap() + word.len();
     // Each grapheme's ink is as wide as it is unpadded.
     let mut flat = chip_text(label, word, json!(0));
-    flat.style = json!({"fontSize":16,"whiteSpace":"nowrap"}).into();
+    flat.style = crate::protocol::style_from_json(&json!({"fontSize":16,"whiteSpace":"nowrap"}));
     let mut flat = laid_out(vec![flat]);
     let mut tree = laid_out(vec![padded_chip(label, word, width)]);
     let boxes = fills_of(&paint(&mut tree), "#00ff00");
@@ -819,7 +822,9 @@ fn padding_beside_a_ligature_keeps_it_one_glyph() {
     for (label, word) in [("see fi here", "fi"), ("see fit here", "t")] {
         let glyphs = |padding: serde_json::Value| {
             let mut t = chip_text(label, word, padding);
-            t.style = json!({"fontSize":16,"fontFamily":"Tarve Ligature"}).into();
+            t.style = crate::protocol::style_from_json(
+                &json!({"fontSize":16,"fontFamily":"Tarve Ligature"}),
+            );
             paint(&mut laid_out(vec![t])).ids()
         };
         let flat = glyphs(json!(0));
@@ -843,7 +848,7 @@ fn two_boxes_sharing_a_ligature_split_it_and_keep_both_paddings() {
             json!({"fontSize":16,"fontFamily":"Tarve Ligature"}),
             label,
         );
-        t.extra_mut().runs = runs;
+        t.extra_mut().runs = crate::protocol::runs_from_json(runs);
         laid_out(vec![t])
     };
     let side = json!({"background":"#00ff00","padding":{"left":6,"right":6}});
@@ -942,10 +947,10 @@ fn a_cut_static_text_selects_and_hits_links_where_it_shows_its_text() {
                    "textOverflow":overflow,"userSelect":"text"}),
             label,
         );
-        t.extra_mut().runs = json!([
+        t.extra_mut().runs = crate::protocol::runs_from_json(json!([
             {"start":10,"end":14,"style":{},"id":"hidden"},
             {"start":32,"end":36,"style":{},"id":"tail"}
-        ]);
+        ]));
         t
     };
     let drag = |tree: &mut Tree, from: f64, to: f64| {

@@ -4,7 +4,7 @@
 //! `environment` event; `TARVE_FONT_SCALE`, `TARVE_REDUCED_MOTION` and `TARVE_HIGH_CONTRAST`
 //! override them.
 
-use crate::protocol::Node;
+use crate::protocol::{Node, StyleKey, StyleRead, StyleValue, View};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static TEXT_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
@@ -80,15 +80,18 @@ pub(crate) fn scaled_hasher() -> std::hash::DefaultHasher {
 
 /// CSS `line-height`: a number is a multiple of each run's font size, `"Npx"` a length, scaled by
 /// the system's text size as font sizes are (or lines would be too short for their glyphs).
-pub(crate) fn line_height(value: &serde_json::Value, fallback: f32) -> parley::LineHeight {
+pub(crate) fn line_height(value: View<'_>, fallback: f32) -> parley::LineHeight {
     if let Some(multiple) = value.as_f64().map(|n| n as f32).filter(|n| n.is_finite()) {
         return parley::LineHeight::FontSizeRelative(multiple);
     }
-    value
-        .as_str()
-        .and_then(|value| value.strip_suffix("px"))
-        .and_then(|px| px.trim().parse::<f32>().ok())
-        .filter(|px| px.is_finite() && *px >= 0.0)
+    let px = match value.value() {
+        Some(&StyleValue::Length(px, tarve_style::Unit::Px)) => Some(px as f32),
+        _ => value
+            .as_str()
+            .and_then(|value| value.strip_suffix("px"))
+            .and_then(|px| px.trim().parse::<f32>().ok()),
+    };
+    px.filter(|px| px.is_finite() && *px >= 0.0)
         .map_or(parley::LineHeight::FontSizeRelative(fallback), |px| {
             parley::LineHeight::Absolute(px * text_scale())
         })
@@ -106,11 +109,11 @@ pub(crate) fn line_box(line_height: parley::LineHeight, font_size: f32) -> f32 {
 impl Node {
     /// `fontSize` (or the kind's default) scaled by the system's text size.
     pub fn font_size(&self, fallback: f32) -> f32 {
-        self.number("fontSize", fallback) * text_scale()
+        self.number(StyleKey::FontSize, fallback) * text_scale()
     }
     /// `lineHeight` (`fallback` when unset: a multiple), see `line_height`.
     pub fn line_height(&self, fallback: f32) -> parley::LineHeight {
-        line_height(&self.style["lineHeight"], fallback)
+        line_height(self.style.at(StyleKey::LineHeight), fallback)
     }
     /// The height of a line of this text set at `font_size`.
     pub fn line_height_px(&self, font_size: f32, fallback: f32) -> f32 {
@@ -129,17 +132,19 @@ pub(crate) struct Environment {
 }
 
 impl Environment {
-    pub(crate) fn event(&self) -> serde_json::Value {
-        let mut event = serde_json::json!({
-            "type": "environment",
-            "fontScale": self.text_scale,
-            "reducedMotion": self.reduced_motion,
-            "pointer": if self.coarse_pointer { "coarse" } else { "fine" },
-        });
-        if let Some(fields) = event.as_object_mut() {
-            self.contrast.write(fields);
-        }
-        event
+    pub(crate) fn event(&self) -> crate::event::Event {
+        let contrast = self.contrast.settings();
+        crate::event::Event::Environment(crate::event::Environment {
+            font_scale: f64::from(self.text_scale),
+            forced_colors: contrast.forced_colors,
+            high_contrast: contrast.high_contrast,
+            pointer: if self.coarse_pointer {
+                "coarse"
+            } else {
+                "fine"
+            },
+            reduced_motion: self.reduced_motion,
+        })
     }
 
     /// Applies `self` process-wide; true when the text scale changed.
@@ -263,6 +268,7 @@ mod tests {
             },
         }
         .event();
+        let event: serde_json::Value = serde_json::from_slice(&event.to_json()).unwrap();
         assert_eq!(event["type"], "environment");
         assert_eq!(event["pointer"], "coarse");
         assert_eq!(event["reducedMotion"], true);

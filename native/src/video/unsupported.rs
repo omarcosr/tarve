@@ -1,7 +1,7 @@
 //! Platforms without a video backend yet: every `<video>` reports an error.
 
 use super::{VideoFrame, VideoLoad, media_error};
-use serde_json::Value;
+use crate::event::Event;
 use std::time::Instant;
 
 pub(crate) struct Videos;
@@ -18,7 +18,7 @@ impl Videos {
         id: &str,
         _load: VideoLoad<'_>,
         _mixer: Option<Mixer>,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         vec![media_error(
             id,
             "Video playback is not supported on this platform yet",
@@ -32,19 +32,19 @@ impl Videos {
         _volume: Option<f64>,
         _muted: Option<bool>,
         _looped: Option<bool>,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         Vec::new()
     }
-    pub(crate) fn set_text_track(&mut self, _id: &str, _index: Option<u32>) -> Vec<Value> {
+    pub(crate) fn set_text_track(&mut self, _id: &str, _index: Option<u32>) -> Vec<Event> {
         Vec::new()
     }
-    pub(crate) fn set_audio_track(&mut self, _id: &str, _index: u32) -> Vec<Value> {
+    pub(crate) fn set_audio_track(&mut self, _id: &str, _index: u32) -> Vec<Event> {
         Vec::new()
     }
-    pub(crate) fn set_rate(&mut self, _id: &str, _rate: f64) -> Vec<Value> {
+    pub(crate) fn set_rate(&mut self, _id: &str, _rate: f64) -> Vec<Event> {
         Vec::new()
     }
-    pub(crate) fn tick(&mut self, _now: Instant) -> Vec<Value> {
+    pub(crate) fn tick(&mut self, _now: Instant) -> Vec<Event> {
         Vec::new()
     }
     pub(crate) fn take_frames(&mut self) -> Vec<(String, Option<VideoFrame>)> {

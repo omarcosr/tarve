@@ -14,9 +14,14 @@ import { ANDROID_TARGETS, isAndroidTarget } from "./android-build";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { runtimeHost } from "./src/host";
 import { prepareSnapshotOutputs, snapshotEnvironment } from "./snapshot-command";
+import { isRustApp, rustManifestPath } from "./rust-app";
 
 const COMMANDS = ["run", "dev", "build", "snapshot"] as const;
 const KEY_FILE = "tarve-update.key";
+/** Flags of JavaScript apps' builds and runs, which a Rust app's Cargo build has no use for. */
+const JAVASCRIPT_FLAGS = ["runtime", "node", "compile-jsx", "smol", "trim", "aot", "packs", "target-executable", "inspect", "macos-minimum-version"];
+/** Build flags, which `tarve run|dev` of a Rust app has no use for (its debug build is Cargo's). */
+const RUST_BUILD_FLAGS = ["outfile", "name", "version", "icon", "app-id", "description", "publisher", "copyright", "target"];
 
 function usage(target?: BuildTarget): string {
   const output = `dist/App${target ? targetConfig(target).executableSuffix : ""}`;
@@ -29,13 +34,20 @@ function usage(target?: BuildTarget): string {
     "       tarve pack <app.tsx> --version 1.2.1 [--runtime bun|node|txiki] [--target ...]",
     "       tarve release --version 1.2.0 --artifact win32-x64=dist/App.exe [--delta-from win32-x64=old/App.exe] [--pack dist/App.tarve] [...]",
     "       tarve package <dist/App | dist/App.app | app.tsx> --format deb|rpm|tar|zip|msix|app-zip|setup [options]",
-    "       tarve doctor [app.tsx] [--target windows-x64,linux-x64,android]",
+    "       tarve doctor [app.tsx | Rust crate] [--target windows-x64,linux-x64,android]",
+    "       tarve <run|dev|build|package> <Rust crate dir | Cargo.toml> [options]   (a crate depending on rust/tarve)",
     "",
     "  run      run the app; what follows -- goes to the app (its process.argv), not to tarve",
     "  dev      run with hot reload into the same window (macOS: an edit restarts the app; --inspect: open the visual",
     "           inspector window; -- as run);",
     "           --target android*: install a dev APK once, then push the rebundled JS on every save and restart the app",
     "  build    compile a standalone executable (a .app bundle for darwin-* targets)",
+    "           a Rust crate: cargo build with its release profile (TARVE_NATIVE_PROFILE=release-dev: the thin-LTO one),",
+    "           one executable with the native runtime linked in; on Windows a GUI program with the app's icon and version;",
+    "           its metadata: Cargo.toml [package] and [package.metadata.tarve] (the keys of package.json \"tarve\")",
+    "           run, dev of a Rust crate: Cargo's debug build; dev rebuilds on a save of what Cargo lists as its inputs",
+    "           and restarts the app (a failed build leaves the running app as it is); --target android*: the build",
+    "           installed on the device and its log followed (run: until the app ends; dev: reinstalled on each save)",
     "  snapshot run the app, play --script once the first frame is drawn, save the last frame as a PNG",
     "           (default: <app>.png here), write the node tree as JSON with --tree, then close (--keep: stay open)",
     "           script steps: click:<text> hover:<text> move:<x>,<y> down up wheel:<px> type:<text> key:<name> wait:<ms> capture:<path>",
@@ -54,11 +66,12 @@ function usage(target?: BuildTarget): string {
     "  --node path/to/node             run, dev, snapshot (--runtime node): the Node.js executable (default: node on PATH);",
     "                                  tarve run records the one it used for a scheduler to start the app again",
     `  --target ${BUILD_TARGETS.join("|")}  build: target OS (cross-compiles)`,
-    `  --target ${ANDROID_TARGETS.join("|")}  build: an APK or AAB (app.tsx on QuickJS-ng, or a Go main package directory)`,
+    `  --target ${ANDROID_TARGETS.join("|")}  build: an APK or AAB (app.tsx on QuickJS-ng, a Go main package directory, or a Rust`,
+    "                                  crate: its binary linked with the runtime as the APK's one native library)",
     "  --format apk|aab                build (android): installable APK (default) or App Bundle for Google Play (.aab outfile picks aab)",
     "  --permission CAMERA             build (android): repeatable manifest permission, beside package.json tarve.android.permissions",
     "  --keystore release.jks          build (android): signing keystore (default: the debug keystore)",
-    "  --device <serial>               dev (android): the adb device (default: ANDROID_SERIAL, then the only one)",
+    "  --device <serial>               dev, run (android): the adb device (default: ANDROID_SERIAL, then the only one)",
     "  --bundletool path.jar           build (android aab): bundletool jar (default: TARVE_BUNDLETOOL, then downloaded once)",
     `  --outfile ${output}              build, pack: output path`,
     "  --compile-jsx                   build: compile JSX into reusable templates (needs typescript 7)",
@@ -66,6 +79,7 @@ function usage(target?: BuildTarget): string {
     "  --trim                          build (bun): leave unused Bun/Node.js APIs out of the executable, when Bun supports it",
     "  --aot                           build (bun, experimental): compile the app to machine code; with --trim also drops the JIT",
     "  --native-features auto|all|core|<list> build: native subsystems (vello-gpu, syntax, markdown, net, media); auto = what the app uses, core = none",
+    "                                  a Rust crate (build, run, dev): syntax, markdown, net, media, scene3d on top of its Cargo.toml's tarve features",
     "  --name App, --version 1.0.0     app metadata (executable, window, app identity)",
     "  --icon icon.png                 app icon: .png (square, 256 px+) or .ico",
     "  --app-id Acme.App               Windows AppUserModelID / Linux app id",
@@ -85,13 +99,16 @@ function usage(target?: BuildTarget): string {
     "  --notes text                    release: release notes",
     "  --format deb,rpm,tar,zip,msix,app-zip,setup package: comma separated (default: deb,tar for Linux, zip for Windows, app-zip for macOS); --out: output directory",
     "                                  setup: a Windows installer that is a Tarve app (wizard, Apps & features entry, shortcuts; package.json tarve.installer)",
+    "                                  a Rust crate's (it needs [package.metadata.tarve.installer], which puts the installer in every tarve build)",
+    "                                  is the app's executable copied as <App>-Setup-<version>-win32-x64.exe: under its own name it runs as",
+    "                                  the app; the other formats and the update artifact are that executable",
     "  --categories Utility;Office     package: freedesktop menu categories (deb, rpm, tar)",
     "  --depends \"libasound2t64 | libasound2\"  package (deb): repeatable Depends relation, beside package.json tarve.linux.depends",
     "  --requires alsa-lib             package (rpm): repeatable Requires, beside package.json tarve.linux.requires",
     "  --certificate cert.pfx          package, release (Windows): Authenticode-sign the executable, MSIX and installer, and release's",
     "                                  Windows artifacts (default: package.json tarve.windows.sign); --password-env NAME: the variable",
     "                                  holding its password (passed on stdin, never on a command line); --timestamp-url URL",
-    "  --entry src/app.tsx             package (a built executable): the app whose package.json \"tarve\" fields apply",
+    "  --entry src/app.tsx             package (a built executable): the app whose package.json \"tarve\" fields apply (a Rust app: its Cargo.toml)",
     "  --protocol myapp                package, build (android): repeatable deep-link scheme (myapp://…), beside package.json tarve.protocols",
     "  --file-type ext=Name            package: repeatable file association, beside package.json tarve.fileTypes",
     "  --sign \"signtool sign … {file}\"  release: Authenticode command per Windows artifact, before hashing",
@@ -213,8 +230,10 @@ async function main(): Promise<number> {
     return 0;
   }
   if (!COMMANDS.includes(command as typeof COMMANDS[number]) || !entrypoint || positionals.length !== 2) {
-    throw new Error("Expected: tarve <run|dev|build|snapshot> <app.tsx>. Use --help for options.");
+    throw new Error("Expected: tarve <run|dev|build|snapshot> <app.tsx>, or tarve <run|dev|build> <Rust crate>. Use --help for options.");
   }
+  // A Rust app builds and runs with Cargo alone: no JavaScript runtime is chosen or handed over to.
+  if (isRustApp(entrypoint)) return rustCommand(command, entrypoint, values, appArgs);
   if (values.target !== undefined && isAndroidTarget(values.target)) {
     if (command === "run" || command === "snapshot") throw new Error("Android targets are supported by tarve build and tarve dev.");
     if (appArgs.length) throw new Error("tarve dev --target android passes no arguments to the app: drop what follows --.");
@@ -357,9 +376,51 @@ try {
 }
 type CliValues = Readonly<Record<string, string | boolean | string[] | undefined>>;
 
-/** `tarve package <executable | app.tsx>`: builds first when given source (one build per target OS), then packages. */
+/** `tarve build|run|dev <crate>`: a Rust app, built by Cargo into one executable (rust-build.ts). */
+async function rustCommand(command: string, entrypoint: string, values: CliValues, appArgs: string[]): Promise<number> {
+  const string = (key: string) => typeof values[key] === "string" ? values[key] as string : undefined;
+  const target = string("target");
+  if (command === "snapshot") throw new Error("tarve snapshot runs JavaScript apps: run a Rust app with TARVE_SCRIPT, TARVE_SNAPSHOT and TARVE_INSPECT set instead (or --tarve-script, --tarve-snapshot, --tarve-inspect after --).");
+  const android = target !== undefined && isAndroidTarget(target);
+  // On Android run and dev build and install an APK: the build flags are theirs too.
+  const unused = [...JAVASCRIPT_FLAGS, ...command === "build" || android ? [] : RUST_BUILD_FLAGS].filter(flag => values[flag] !== undefined);
+  if (unused.length) throw new Error(`${unused.map(flag => `--${flag}`).join(", ")}: not used by tarve ${command} of a Rust app.`);
+  if (android) {
+    if (appArgs.length) throw new Error(`tarve ${command} --target android passes no arguments to the app: drop what follows --.`);
+    const { buildRustAndroid, runRustAndroid } = await import("./rust-android");
+    const list = (key: string) => Array.isArray(values[key]) ? values[key] as string[] : undefined;
+    const options = {
+      entrypoint, outfile: string("outfile"), target, nativeFeatures: string("native-features"),
+      name: string("name"), version: string("version"), icon: string("icon"), appId: string("app-id"),
+      description: string("description"), publisher: string("publisher"), copyright: string("copyright"),
+      keystore: string("keystore"), format: string("format") as "apk" | "aab" | undefined, permissions: list("permission"),
+      bundletool: string("bundletool"), protocols: list("protocol"),
+    };
+    if (command === "build") {
+      console.log(await buildRustAndroid(options));
+      return 0;
+    }
+    return runRustAndroid({ ...options, device: string("device"), watch: command === "dev" });
+  }
+  const rust = await import("./rust-build");
+  if (command === "build") {
+    console.log(await rust.buildRust({
+      entrypoint, outfile: string("outfile"), target, nativeFeatures: string("native-features"),
+      name: string("name"), version: string("version"), icon: string("icon"), appId: string("app-id"),
+      description: string("description"), publisher: string("publisher"), copyright: string("copyright"),
+    }));
+    return 0;
+  }
+  // The app's name, id, version and icon, as a JavaScript app run by tarve gets them (rust/tarve's build.rs reads them as cargo builds the app).
+  const metadata = resolveAppMetadata(entrypoint);
+  process.env.TARVE_APP_METADATA = runtimeMetadata(metadata, metadata.icon);
+  const options = { entrypoint, args: appArgs, nativeFeatures: string("native-features") };
+  return command === "dev" ? rust.devRust(options) : rust.runRust(options);
+}
+
+/** `tarve package <executable | app.tsx | Rust crate>`: builds first when given source (one build per target OS), then packages. */
 async function packageCommand(input: string | undefined, count: number, values: CliValues): Promise<number> {
-  if (!input || count !== 2) throw new Error("Expected: tarve package <dist/App | dist/App.app | app.tsx> --format deb|rpm|tar|zip|msix|app-zip|setup. Use --help for options.");
+  if (!input || count !== 2) throw new Error("Expected: tarve package <dist/App | dist/App.app | app.tsx | Rust crate> --format deb|rpm|tar|zip|msix|app-zip|setup. Use --help for options.");
   const { packageApp, packageFormatPlatform, parsePackageFormats } = await import("./package-installer");
   const { parseFileTypeFlag } = await import("./associations-config");
   const list = (key: string) => Array.isArray(values[key]) ? values[key] as string[] : [];
@@ -370,9 +431,14 @@ async function packageCommand(input: string | undefined, count: number, values: 
     copyright: string("copyright"), icon: string("icon"), appId: string("app-id"),
   };
   const source = /\.[cm]?[jt]sx?$/i.test(input);
-  // The installer (--format setup) is itself a Tarve app, built like the app: on Bun when Bun runs tarve.
+  // A Rust app's executable carries its runtime: nothing goes beside it (a Go app's does).
+  const rust = source ? undefined : rustManifestPath(input);
+  // The installer (--format setup) is itself a Tarve app, built like the app: on Bun when Bun runs
+  // tarve. A Rust app's is the app itself, rebuilt with the tarve crate's installer feature.
   const runtime = string("runtime") === "txiki" ? "txiki" : selectRuntime(string("runtime"));
-  if (runtime === "bun" && runtimeHost().kind !== "bun" && (source || formats?.includes("setup"))) {
+  const entry = string("entry");
+  const rustSetup = !source && (rust ?? (entry === undefined ? undefined : rustManifestPath(entry))) !== undefined;
+  if (runtime === "bun" && runtimeHost().kind !== "bun" && (source || (formats?.includes("setup") && !rustSetup))) {
     return forward("bun", [process.argv[1]!, ...process.argv.slice(2), "--runtime", "bun"]);
   }
   const print = (artifact: { format: string; path: string; note?: string }) => {
@@ -380,7 +446,7 @@ async function packageCommand(input: string | undefined, count: number, values: 
     if (artifact.note) console.log(`  ${artifact.note}`);
   };
   const emit = async (executable: string, targetFormats: typeof formats) => {
-    const entrypoint = source ? input : string("entry");
+    const entrypoint = source ? input : rust ?? string("entry");
     const signFlags = { certificate: string("certificate"), passwordEnv: string("password-env"), timestampUrl: string("timestamp-url") };
     const { windowsSignConfig } = await import("./windows-sign");
     const common = {
@@ -391,17 +457,22 @@ async function packageCommand(input: string | undefined, count: number, values: 
       ...(Object.values(signFlags).some(value => value !== undefined) ? { sign: windowsSignConfig(entrypoint ?? executable, signFlags) } : {}),
     };
     const plain = targetFormats?.filter(format => format !== "setup");
-    if (plain === undefined || plain.length) for (const artifact of packageApp({ ...common, format: plain })) print(artifact);
+    const packagePlain = () => {
+      if (plain === undefined || plain.length) for (const artifact of packageApp({ ...common, format: plain })) print(artifact);
+    };
+    // A Rust app's setup builds the executable the other formats then pack (setup-build.ts packageRustSetup).
+    if (!rustSetup) packagePlain();
     if (targetFormats?.includes("setup")) {
       const { packageSetup } = await import("./setup-build");
       print(await packageSetup({
-        ...common, runtime, targetExecutable: string("target-executable"), nativeFeatures: string("native-features"),
+        ...common, runtime: rustSetup && string("runtime") === undefined ? undefined : runtime, targetExecutable: string("target-executable"), nativeFeatures: string("native-features"),
         // The installer is trimmed by default; --trim also trims the app above.
         smol: values.smol === true, trim: values.trim === true ? true : undefined,
       }));
     }
+    if (rustSetup) packagePlain();
   };
-  if (source) {
+  if (source || rust) {
     const explicit = string("target");
     if (explicit !== undefined && !isBuildTarget(explicit)) throw new Error(`Unsupported target: ${explicit}. Expected ${BUILD_TARGETS.join(", ")}.`);
     const host = hostBuildTarget();
@@ -414,12 +485,18 @@ async function packageCommand(input: string | undefined, count: number, values: 
       byTarget.set(target, [...byTarget.get(target) ?? [], format]);
     }
     for (const [target, targetFormats] of byTarget) {
-      const executable = await build({
-        entrypoint: input, outfile: byTarget.size === 1 ? string("outfile") : undefined, ...metadata, target, runtime,
-        compileJsx: values["compile-jsx"] === true, smol: values.smol === true, trim: values.trim === true, aot: values.aot === true,
-        targetExecutable: string("target-executable"), nativeFeatures: string("native-features"),
-        macos: { minimumSystemVersion: string("macos-minimum-version") },
-      });
+      const outfile = byTarget.size === 1 ? string("outfile") : undefined;
+      // A Rust app with a setup is built once, by the setup, as its own installer.
+      const executable = rust && targetFormats.includes("setup")
+        ? (await import("./rust-build")).rustOutfile(outfile, resolveAppMetadata(input, metadata), target)
+        : rust
+        ? await (await import("./rust-build")).buildRust({ entrypoint: input, outfile, ...metadata, target, nativeFeatures: string("native-features") })
+        : await build({
+          entrypoint: input, outfile, ...metadata, target, runtime,
+          compileJsx: values["compile-jsx"] === true, smol: values.smol === true, trim: values.trim === true, aot: values.aot === true,
+          targetExecutable: string("target-executable"), nativeFeatures: string("native-features"),
+          macos: { minimumSystemVersion: string("macos-minimum-version") },
+        });
       await emit(executable, targetFormats);
     }
   } else {

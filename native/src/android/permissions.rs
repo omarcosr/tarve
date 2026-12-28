@@ -8,7 +8,7 @@
 use super::{LOG_WARN, log, with_env};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
-use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 pub(crate) fn full_name(name: &str) -> String {
     if name.contains('.') {
@@ -19,10 +19,10 @@ pub(crate) fn full_name(name: &str) -> String {
 }
 
 /// "granted", "prompt" (never answered) or "denied", from `TarvePermissions.state`.
-pub(crate) fn check(names: &[String]) -> Result<Map<String, Value>, String> {
+pub(crate) fn check(names: &[String]) -> Result<BTreeMap<String, String>, String> {
     with_env(|env, activity| {
         let class = load_class(env, activity, "dev.tarve.TarvePermissions")?;
-        let mut results = Map::new();
+        let mut results = BTreeMap::new();
         for name in names {
             let permission = env.new_string(full_name(name))?;
             let state = env
@@ -34,7 +34,7 @@ pub(crate) fn check(names: &[String]) -> Result<Map<String, Value>, String> {
                 )?
                 .l()?;
             let state: String = env.get_string(&JString::from(state))?.into();
-            results.insert(name.clone(), json!(state));
+            results.insert(name.clone(), state);
         }
         Ok(results)
     })
@@ -55,15 +55,19 @@ extern "system" fn native_result(
         let value = JString::from(env.get_object_array_element(array, index).ok()?);
         env.get_string(&value).map(String::from).ok()
     };
-    let mut results = Map::new();
+    let mut results = BTreeMap::new();
     for index in 0..count {
         if let (Some(name), Some(value)) = (string(&names, index), string(&states, index)) {
-            results.insert(name, json!(value));
+            results.insert(name, value);
         }
     }
-    crate::bridge::entry_points::emit(
-        json!({"type": "permissions", "requestId": request_id, "results": results}),
-    );
+    crate::bridge::entry_points::emit(crate::event::Event::Permissions(
+        crate::event::PermissionsAnswer {
+            error: None,
+            request_id,
+            results,
+        },
+    ));
 }
 
 pub(crate) fn load_class<'local>(
@@ -103,7 +107,7 @@ pub(crate) fn strings<'local>(
 pub(crate) fn request(
     request_id: &str,
     names: &[String],
-) -> Result<Option<Map<String, Value>>, String> {
+) -> Result<Option<BTreeMap<String, String>>, String> {
     let current = check(names)?;
     if current.values().all(|value| value == "granted") {
         return Ok(Some(current));

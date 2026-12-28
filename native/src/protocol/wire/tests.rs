@@ -202,7 +202,10 @@ impl Writer {
     fn command(&mut self, command: &Value) {
         match command["type"].as_str().unwrap() {
             "update" => self.op(op::UPDATE, |writer| {
-                writer.tree(|writer, styles| writer.node(&command["root"], styles))
+                writer.tree(|writer, styles| writer.node(&command["root"], styles));
+                if let Some(by_id) = command.get("seenEditsById") {
+                    writer.value(by_id, None);
+                }
             }),
             "patch" => self.op(op::PATCH, |writer| {
                 writer.tree(|writer, styles| {
@@ -360,6 +363,42 @@ fn commands_read_as_their_json_does() {
     }
 }
 
+/// A node field's object with a key twice (which no host writes) is refused, naming the field and
+/// the key.
+#[test]
+fn a_repeated_key_in_a_field_object_is_refused() {
+    let frame = |checked: &[bool]| {
+        Writer::frame(|writer| {
+            writer.op(op::PATCH, |writer| {
+                writer.tree(|writer, _| {
+                    writer.varint(1);
+                    writer.str("a");
+                    writer.str("view");
+                    writer.varint(0);
+                    writer.out.push(1);
+                    let control = NODE_PROPS.iter().position(|prop| *prop == "control");
+                    writer.out.push(control.unwrap() as u8);
+                    writer.out.push(tag::OBJECT);
+                    writer.varint(1 + checked.len() as u32);
+                    let key = writer.key("role");
+                    writer.value(&json!("checkbox"), key);
+                    for &value in checked {
+                        let key = writer.key("checked");
+                        writer.value(&json!(value), key);
+                    }
+                    writer.varint(0);
+                });
+            });
+        })
+    };
+    assert!(format!("{:?}", decode_command(&frame(&[false]))).contains("checked: Some(false)"));
+    let repeated = format!("{:?}", decode_command(&frame(&[true, false])));
+    assert!(
+        repeated.contains("Invalid control: duplicate field `checked`"),
+        "{repeated}"
+    );
+}
+
 #[test]
 fn text_field_hints_read_as_their_json_does() {
     use crate::protocol::text_hints::{AutoCapitalize, EnterKeyHint, InputMode, TextHints};
@@ -384,6 +423,40 @@ fn text_field_hints_read_as_their_json_does() {
     );
 }
 
+/// `seenEdits` goes by name, outside the key table, as a reader older than it skips it.
+#[test]
+fn seen_edits_read_by_name_as_their_json_does() {
+    let command = json!({ "type": "patch", "nodes": [
+        { "id": "f", "kind": "input", "value": "AB", "seenEdits": 2 }
+    ] });
+    assert_round_trip(&command);
+    let Command::Patch { nodes } = decode_command(&encode_command(&command)).unwrap() else {
+        panic!("a patch");
+    };
+    assert_eq!(nodes[0].extra().seen_edits, Some(2));
+    assert!(!NODE_PROPS.contains(&SEEN_EDITS));
+}
+
+/// A full update's `seenEditsById`, after its tree, reaches the fields it names as from JSON.
+#[test]
+fn seen_edits_by_id_after_an_update_reach_its_fields() {
+    let command = json!({ "type": "update", "root": { "id": "root", "kind": "window", "children": [
+        { "id": "f", "kind": "input", "value": "AB" },
+        { "id": "t", "kind": "textarea", "value": "x" },
+        { "id": "v", "kind": "view" }
+    ] }, "seenEditsById": { "f": 2, "v": 5 } });
+    assert_round_trip(&command);
+    let Command::Update { root } = decode_command(&encode_command(&command)).unwrap() else {
+        panic!("an update");
+    };
+    let seen: Vec<_> = root
+        .children
+        .iter()
+        .map(|node| node.extra().seen_edits)
+        .collect();
+    assert_eq!(seen, [Some(2), None, None]);
+}
+
 #[test]
 fn a_set_with_style_and_text_is_one_record() {
     let bytes = encode_command(&json!({ "type": "setNodes", "nodes": [
@@ -399,12 +472,38 @@ fn a_set_with_style_and_text_is_one_record() {
         .as_ref()
         .unwrap()
         .iter()
-        .map(|(name, value)| (name.to_owned(), value.clone()))
+        .map(|(key, value)| (key.name().to_owned(), value.to_json(key)))
         .collect();
     assert_eq!(
         Value::Object(style),
         json!({ "background": "#ff0000", "opacity": 0.25 })
     );
+}
+
+/// Keys only hosts resolve (`HostKey`: `inline`, `overflowX`, `content`…) are read, from JSON and
+/// from a frame, and left out of a node's style, nested ones too: native never holds one.
+#[test]
+fn host_style_keys_are_read_and_left_out() {
+    let node = json!({ "id": "root", "kind": "window", "children": [], "style": {
+        "width": 10, "inline": true, "overflowX": "auto",
+        "hover": { "content": "x", "opacity": 0.5 } } });
+    let from_json: Node = serde_json::from_value(node.clone()).unwrap();
+    let frame = encode_command(&json!({ "type": "patch", "nodes": [node] }));
+    let Command::Patch { nodes } = decode_command(&frame).unwrap() else {
+        panic!("not a patch");
+    };
+    for style in [&from_json.style, &nodes[0].style] {
+        assert!(!style.has_host());
+        let hover = style
+            .get(StyleKey::Hover)
+            .and_then(StyleValue::as_style)
+            .unwrap();
+        assert!(!hover.has_host());
+        assert_eq!(
+            style.to_json(),
+            json!({ "width": 10, "hover": { "opacity": 0.5 } })
+        );
+    }
 }
 
 #[test]
@@ -761,7 +860,8 @@ fn wire_keys_match_the_typescript_encoder() {
 }
 
 /// `cargo test --release wire_decode_speed -- --ignored --nocapture`: a 2,000-row first render
-/// read from JSON (with its style table, as `documentJson` writes it) and from a frame.
+/// read from JSON (with its style table, as `documentJson` writes it; with styles inline, as the Go
+/// host writes it) and from a frame.
 #[test]
 #[ignore]
 #[expect(clippy::print_stdout, reason = "benchmark: its output is the result")]
@@ -786,7 +886,8 @@ fn wire_decode_speed() {
         text_style,
         button_style,
     ];
-    let mut with_table = document.to_string();
+    let inline_text = document.to_string();
+    let mut with_table = inline_text.clone();
     for (index, style) in styles.iter().enumerate() {
         with_table =
             with_table.replace(&format!("\"style\":{style}"), &format!("\"style\":{index}"));
@@ -809,6 +910,7 @@ fn wire_decode_speed() {
         samples[samples.len() / 2]
     };
     let json_ms = time(&|| drop(serde_json::from_str::<Document>(&json_text).unwrap()));
+    let inline_ms = time(&|| drop(serde_json::from_str::<Document>(&inline_text).unwrap()));
     let wire_ms = time(&|| drop(decode_document(&frame).unwrap()));
     // A signal-sized patch, the per-frame case: ns per read.
     let patch = json!({ "type": "patch", "nodes": [{ "id": "revision", "kind": "text",
@@ -821,7 +923,7 @@ fn wire_decode_speed() {
         "{{\"patchJsonParseNs\":{patch_json_ns:.0},\"patchWireDecodeNs\":{patch_wire_ns:.0}}}"
     );
     println!(
-        "{{\"nodes\":6002,\"jsonBytes\":{},\"wireBytes\":{},\"jsonParseMs\":{json_ms:.2},\"wireDecodeMs\":{wire_ms:.2}}}",
+        "{{\"nodes\":6002,\"jsonBytes\":{},\"wireBytes\":{},\"jsonParseMs\":{json_ms:.2},\"jsonInlineParseMs\":{inline_ms:.2},\"wireDecodeMs\":{wire_ms:.2}}}",
         json_text.len(),
         frame.len()
     );

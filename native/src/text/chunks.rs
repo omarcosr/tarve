@@ -128,8 +128,8 @@ impl TextEngine {
             && content.len() >= self.chunked_text_area_bytes
             // A text's controls lie in its lines, placed by one layout of it all.
             && (node.kind != "text" || !content.contains(super::shape::INLINE_OBJECT))
-            && node.extra().runs.as_array().is_none_or(Vec::is_empty)
-            && node.style["textShadow"].is_null()
+            && node.extra().runs.as_ref().is_none_or(|runs| runs.is_empty())
+            && node.style.at(StyleKey::TextShadow).is_null()
             && (node.kind == "code" || !text_nowrap(node))
             && matches!(
                 alignment_for_node(node),
@@ -406,7 +406,7 @@ impl TextEngine {
         if node.extra().show_line_numbers
             && let Some(gutters) = self.code_gutter_layouts.get(&node.key)
         {
-            let gutter_color = crate::tree::color(node.string("gutterColor", "#8b949e"));
+            let gutter_color = crate::tree::node_color(node, StyleKey::GutterColor, "#8b949e");
             for chunk in &text.chunks[first..last] {
                 for (index, line) in chunk.layout.lines().enumerate() {
                     let Some(gutter) = gutters.get(chunk.first_line + index) else {

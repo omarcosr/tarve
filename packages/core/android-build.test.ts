@@ -234,15 +234,18 @@ describe("Android APK metadata", () => {
     const vibrate = '<uses-permission android:name="android.permission.VIBRATE"/>';
     expect(androidManifest({ packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false })).not.toContain(vibrate);
     expect(androidManifest({ packageName: "a.b", label: "A", versionCode: 1, versionName: "1", icon: false, haptics: true })).toContain(vibrate);
-    expect(usesHaptics('import { vibrate } from "@tarve/core";\nvibrate([80, 60]);', false)).toBe(true);
-    expect(usesHaptics('await app.hapticFeedback("confirm");', false)).toBe(true);
-    expect(usesHaptics('app.share({ text: "hi" }); const vibrated = false;', false)).toBe(false);
-    expect(usesHaptics('import { vibrate as buzz } from "@tarve/core";\nbuzz([80]);', false)).toBe(true);
-    expect(usesHaptics("const { hapticFeedback: tap } = app;\ntap(\"confirm\");", false)).toBe(true);
-    expect(usesHaptics("a.Vibrate(200, 100)", true)).toBe(true);
-    expect(usesHaptics("a.HapticFeedback(\"confirm\")", true)).toBe(true);
-    expect(usesHaptics("buzz := a.Vibrate\nbuzz(80)", true)).toBe(true);
-    expect(usesHaptics("a.Share(tarve.ShareOptions{})", true)).toBe(false);
+    expect(usesHaptics('import { vibrate } from "@tarve/core";\nvibrate([80, 60]);', "js")).toBe(true);
+    expect(usesHaptics('await app.hapticFeedback("confirm");', "js")).toBe(true);
+    expect(usesHaptics('app.share({ text: "hi" }); const vibrated = false;', "js")).toBe(false);
+    expect(usesHaptics('import { vibrate as buzz } from "@tarve/core";\nbuzz([80]);', "js")).toBe(true);
+    expect(usesHaptics("const { hapticFeedback: tap } = app;\ntap(\"confirm\");", "js")).toBe(true);
+    expect(usesHaptics("a.Vibrate(200, 100)", "go")).toBe(true);
+    expect(usesHaptics("a.HapticFeedback(\"confirm\")", "go")).toBe(true);
+    expect(usesHaptics("buzz := a.Vibrate\nbuzz(80)", "go")).toBe(true);
+    expect(usesHaptics("a.Share(tarve.ShareOptions{})", "go")).toBe(false);
+    expect(usesHaptics("tarve::vibrate(&[80, 60]);", "rust")).toBe(true);
+    expect(usesHaptics("use tarve::haptic_feedback as tap;", "rust")).toBe(true);
+    expect(usesHaptics("tarve::share(ShareOptions::default());", "rust")).toBe(false);
   });
 
   // The real go command, which with an empty build cache first indexes the standard packages
@@ -259,7 +262,7 @@ describe("Android APK metadata", () => {
       const source = goSource(directory);
       expect(source).toContain("device{}.Vibrate(80)");
       expect(source).not.toContain("func HapticFeedback()");
-      expect(usesHaptics(source, true)).toBe(true);
+      expect(usesHaptics(source, "go")).toBe(true);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

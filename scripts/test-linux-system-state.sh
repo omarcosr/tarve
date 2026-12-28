@@ -35,7 +35,7 @@ mkdir "$work/locales"
 for locale in fr_FR sv_SE ru_RU ja_JP ko_KR; do
   localedef -i "$locale" -f UTF-8 "$work/locales/$locale.UTF-8" || [ "$?" -eq 1 ]
 done
-cargo test --manifest-path "$manifest" --lib "$@" --no-run
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" --no-run
 for test in \
   a_suspend_reaches_the_app_before_the_system_goes \
   upower_starting_late_and_leaving_is_followed_until_the_bus_goes \
@@ -50,10 +50,10 @@ for test in \
   daemon="${started[1]}"
   DBUS_SYSTEM_BUS_ADDRESS="${started[0]}" DBUS_SESSION_BUS_ADDRESS="${started[0]}" \
     TARVE_SYSTEM_STATE_TEST_BUS="$daemon" \
-    cargo test --manifest-path "$manifest" --lib "$@" -- --ignored --exact "system_state::tests::linux_bus::$test"
+    cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- --ignored --exact "system_state::tests::linux_bus::$test"
   kill "$daemon" 2>/dev/null || true
   daemon=""
 done
-LOCPATH="$work/locales" cargo test --manifest-path "$manifest" --lib "$@" -- --ignored --exact \
+LOCPATH="$work/locales" cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- --ignored --exact \
   system_state::tests::linux_bus::glibc_formats_keep_their_separators_and_a_missing_locale_reads_as_c
-cargo test --manifest-path "$manifest" --lib "$@" -- system_state::
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- system_state::

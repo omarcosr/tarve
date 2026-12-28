@@ -1,6 +1,6 @@
 use crate::{
     bridge::Events,
-    event::{Event, Frequent, Keys, PointerExtra, json_event},
+    event::{Event, Frequent, Keys, PointerExtra},
     protocol::{
         Command, Document, FileDialogOptions, Node, WindowPosition, WindowPositionPreset, error,
         nonfatal_error,
@@ -185,6 +185,8 @@ pub(crate) use os_window::{validate_window_limits, validate_zoom};
 mod focus_handoff_tests;
 #[cfg(test)]
 mod os_window_tests;
+#[cfg(all(test, target_os = "windows"))]
+mod window_open_tests;
 use viewport::{discard_composition, layout_viewport, request_frame, set_ime_allowed};
 #[cfg(target_os = "android")]
 mod android_input;
@@ -252,25 +254,34 @@ pub(crate) fn dom_keyboard_event(
     modifiers: ModifiersState,
     focused: Option<&str>,
     shortcut: &ShortcutKey,
-) -> serde_json::Value {
-    let mut json = json!({
-        "type": "keyboard",
-        "phase": if event.state == ElementState::Pressed { "down" } else { "up" },
-        "id": focused,
-        "key": dom_key(&event.logical_key, event.text.as_deref()),
-        "code": dom_code(event.physical_key),
-        "repeat": event.repeat,
-        "ctrlKey": modifiers.control_key(),
-        "altKey": modifiers.alt_key(),
-        "shiftKey": modifiers.shift_key(),
-        "metaKey": modifiers.super_key(),
-    });
-    add_shortcut_names(&mut json, shortcut, modifiers);
-    json
+) -> Event {
+    let (shortcut, shortcut_fallback) = match shortcut_names(shortcut, modifiers) {
+        Some((shortcut, fallback)) => (Some(shortcut), fallback),
+        None => (None, None),
+    };
+    Event::Keyboard(crate::event::Keyboard {
+        alt_key: modifiers.alt_key(),
+        code: dom_code(event.physical_key),
+        ctrl_key: modifiers.control_key(),
+        id: focused.map(str::to_string),
+        key: dom_key(&event.logical_key, event.text.as_deref()),
+        meta_key: modifiers.super_key(),
+        phase: if event.state == ElementState::Pressed {
+            "down"
+        } else {
+            "up"
+        },
+        repeat: event.repeat,
+        shift_key: modifiers.shift_key(),
+        shortcut,
+        shortcut_fallback,
+    })
 }
 
 /// A keyboard event's `shortcut`, the name app hotkeys match the press as, and its
-/// `shortcutFallback`, the US key's they match next: the `shortcut` event's two names.
+/// `shortcutFallback`, the US key's they match next, as JSON fields: the `shortcut` event's two
+/// names.
+#[cfg(test)]
 pub(crate) fn add_shortcut_names(
     event: &mut serde_json::Value,
     key: &ShortcutKey,
@@ -328,24 +339,20 @@ fn text_key_event(
     code: String,
     modifiers: ModifiersState,
 ) -> Event {
-    let mut event = json!({
-        "type": "textKey",
-        "id": id,
-        "phase": if down { "down" } else { "up" },
-        "key": dom_key(input.logical, input.text),
-        "code": code,
-        "repeat": input.repeat,
-        "ctrlKey": modifiers.control_key(),
-        "altKey": modifiers.alt_key(),
-        "shiftKey": modifiers.shift_key(),
-        "metaKey": modifiers.super_key(),
-    });
-    if let Some(text) =
-        typed(input.text).filter(|_| down && !modifiers.control_key() && !modifiers.super_key())
-    {
-        event["text"] = text.into();
-    }
-    Event::Json(event)
+    Event::TextKey(crate::event::TextKey {
+        alt_key: modifiers.alt_key(),
+        code,
+        ctrl_key: modifiers.control_key(),
+        id: id.to_string(),
+        key: dom_key(input.logical, input.text),
+        meta_key: modifiers.super_key(),
+        phase: if down { "down" } else { "up" },
+        repeat: input.repeat,
+        shift_key: modifiers.shift_key(),
+        text: typed(input.text)
+            .filter(|_| down && !modifiers.control_key() && !modifiers.super_key())
+            .map(str::to_string),
+    })
 }
 
 /// A key press while a text client takes raw keys (`Tree::raw_key_client`): its `shortcut` event
@@ -368,14 +375,14 @@ pub(crate) fn raw_key_down(
     }
     let mut shortcut = app_shortcut(tree, key, modifiers);
     if let Some(shortcut) = shortcut.as_mut() {
-        shortcut["rawKeys"] = true.into();
+        shortcut.raw_keys = true;
     }
     let hotkey = shortcut
         .as_ref()
         .is_some_and(|shortcut| hotkeys.runs(shortcut));
     let mut events: Vec<Event> = shortcut
         .filter(|_| !input.repeat)
-        .map(Event::Json)
+        .map(Event::Shortcut)
         .into_iter()
         .collect();
     if !hotkey {
@@ -507,7 +514,7 @@ pub(crate) fn app_shortcut(
     tree: &Tree,
     key: &ShortcutKey,
     modifiers: ModifiersState,
-) -> Option<serde_json::Value> {
+) -> Option<crate::event::Shortcut> {
     if tree.edit_menu_open() || tree.popup_menu_open() {
         return None;
     }
@@ -523,14 +530,12 @@ pub(crate) fn app_shortcut(
         return None;
     }
     let (shortcut, fallback) = shortcut_names(key, modifiers)?;
-    let mut event = json!({"type":"shortcut", "shortcut":shortcut});
-    if let Some(fallback) = fallback {
-        event["fallback"] = fallback.into();
-    }
-    if tree.active_modal().is_some() {
-        event["modal"] = true.into();
-    }
-    Some(event)
+    Some(crate::event::Shortcut {
+        fallback,
+        modal: tree.active_modal().is_some(),
+        raw_keys: false,
+        shortcut,
+    })
 }
 
 /// What a key press does past copy and paste: its `shortcut` event (not for a repeat), then the
@@ -551,7 +556,7 @@ pub(crate) fn key_press(
         .is_some_and(|shortcut| hotkeys.runs(shortcut));
     let mut events: Vec<Event> = shortcut
         .filter(|_| !repeat)
-        .map(Event::Json)
+        .map(Event::Shortcut)
         .into_iter()
         .collect();
     if hotkey {
@@ -600,6 +605,7 @@ pub(crate) fn shortcut_name(key: &Key, modifiers: ModifiersState) -> Option<Stri
     parts.push(key);
     Some(parts.join("+"))
 }
+#[cfg(test)]
 use serde_json::json;
 use std::{
     sync::{Arc, mpsc::SyncSender},
@@ -1139,6 +1145,9 @@ struct WindowLogicalSize {
     /// Windows: kept a tool window through winit's style rewrites (`allWorkspaces`).
     #[cfg(target_os = "windows")]
     tool_window: std::cell::Cell<bool>,
+    /// Windows: added to the taskbar (`ITaskbarList::AddTab`) as it first became a tool window.
+    #[cfg(target_os = "windows")]
+    taskbar_tab: std::cell::Cell<bool>,
     /// Windows: a text client taking raw keys has focus (`os_window::set_raw_keys`).
     #[cfg(target_os = "windows")]
     raw_keys: std::cell::Cell<bool>,
@@ -1527,24 +1536,33 @@ fn prefer_x11_on_wsl() -> bool {
 /// 160 px at 500%).
 const ICON_SIDE: u32 = 256;
 
-/// Decodes the app icon (PNG, ICO, JPEG or WebP), its longer side at most `ICON_SIDE` px.
+/// The app icon's pixels (PNG, ICO, JPEG or WebP decoded, or as given), its longer side at most
+/// `ICON_SIDE` px; or the executable's icon, which Windows sizes itself.
 pub(crate) fn decode_window_icon(
-    data: &crate::byte_handles::Payload,
-) -> Result<image::RgbaImage, String> {
-    let bytes = data
-        .bytes()
-        .map_err(|error| format!("invalid base64: {error}"))?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err("the icon file exceeds 16 MB".into());
-    }
-    let image = image::load_from_memory(&bytes)
-        .map_err(|error| error.to_string())?
-        .to_rgba8();
-    Ok(if image.width().max(image.height()) > ICON_SIDE {
-        scale_icon(&image, ICON_SIDE)
-    } else {
-        image
-    })
+    icon: &crate::image_data::IconImage,
+) -> Result<crate::image_data::IconPixels, String> {
+    use crate::image_data::{IconData, IconPixels};
+    let image = match icon.data()? {
+        IconData::Encoded(data) => {
+            let bytes = data
+                .bytes()
+                .map_err(|error| format!("invalid base64: {error}"))?;
+            if bytes.len() > 16 * 1024 * 1024 {
+                return Err("the icon file exceeds 16 MB".into());
+            }
+            crate::image_codecs::decode_icon(&bytes, "window icon")?
+        }
+        IconData::Pixels(IconPixels::Rgba(image)) => image,
+        #[cfg(target_os = "windows")]
+        IconData::Pixels(IconPixels::Resource) => return Ok(IconPixels::Resource),
+    };
+    Ok(IconPixels::Rgba(
+        if image.width().max(image.height()) > ICON_SIDE {
+            scale_icon(&image, ICON_SIDE)
+        } else {
+            image
+        },
+    ))
 }
 
 /// `image`, its longer side scaled down to `side` px.
@@ -1630,7 +1648,14 @@ impl EventSink {
     }
 
     pub(crate) fn push(&self, event: impl Into<Event>) {
-        self.events.push(self.tagged(event));
+        self.events
+            .push_from(event.into(), self.window.as_ref(), None);
+    }
+
+    /// Pushes `event`, an input's last, held for the app's answer: it came `at`.
+    fn push_held(&self, event: Event, at: Instant) {
+        self.events
+            .push_from(event, self.window.as_ref(), Some(wall_clock_ms(at)));
     }
 
     /// Pushes `event` and waits until the app took it, at most `bound`: true when it did.
@@ -1640,26 +1665,10 @@ impl EventSink {
         event: impl Into<Event>,
         bound: std::time::Duration,
     ) -> bool {
-        let number = self.events.push_numbered(self.tagged(event));
+        let number = self
+            .events
+            .push_from(event.into(), self.window.as_ref(), None);
         self.events.wait_taken(number, bound)
-    }
-
-    fn tagged(&self, event: impl Into<Event>) -> Event {
-        let mut event = event.into();
-        if let Some(window) = &self.window {
-            event.set_window(window);
-        }
-        event
-    }
-
-    /// Bytes for an event: a handle the host takes, or base64 (`crate::byte_handles::event_value`).
-    pub(crate) fn bytes_value(&self, bytes: &[u8]) -> serde_json::Value {
-        crate::byte_handles::event_value(bytes, self.events.byte_handles())
-    }
-
-    /// The host takes event bytes by handle.
-    pub(crate) fn byte_handles(&self) -> bool {
-        self.events.byte_handles()
     }
 }
 
@@ -1689,14 +1698,19 @@ impl CommandProxy {
 /// app's commands only on a timeout, so a request sent then (`inspect`, `layout`, a notification)
 /// waited for the user to come back and timed out. In the background the loop polls: often for a
 /// few seconds after a command, then rarely (the system freezes cached apps anyway).
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 pub(crate) mod background_poll {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
+    #[cfg(target_os = "android")]
+    use std::time::Duration;
+    use std::time::Instant;
 
     static LAST_COMMAND_MS: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "android")]
     const BUSY: Duration = Duration::from_millis(50);
+    #[cfg(target_os = "android")]
     const IDLE: Duration = Duration::from_secs(1);
+    #[cfg(target_os = "android")]
     const BUSY_FOR: Duration = Duration::from_secs(5);
 
     fn origin() -> Instant {
@@ -1709,6 +1723,13 @@ pub(crate) mod background_poll {
         LAST_COMMAND_MS.store(ms.max(1), Ordering::Relaxed);
     }
 
+    /// Whether a command was sent yet (`command_sent`).
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn any_sent() -> bool {
+        LAST_COMMAND_MS.load(Ordering::Relaxed) != 0
+    }
+
+    #[cfg(target_os = "android")]
     pub(crate) fn deadline(now: Instant) -> Option<Instant> {
         if crate::android::media::foreground() {
             return None;
@@ -1827,14 +1848,10 @@ impl Host {
     }
     /// Reported to the window that asked, so its `ready` fails instead of waiting.
     fn refuse_open(&self, id: &str, message: String) {
-        let window = json!(id);
-        let mut failure = error(message);
-        failure["window"] = window.clone();
-        self.main.events.events.push(failure);
-        self.main
-            .events
-            .events
-            .push(json!({"type": "closed", "window": window}));
+        let window: Arc<str> = id.into();
+        let events = &self.main.events.events;
+        events.push_from(error(message), Some(&window), None);
+        events.push_from(Event::Closed, Some(&window), None);
     }
     /// A popup anchor on screen, in physical px: the app's tray icon (where the system says
     /// it is, else the pointer that just clicked it), or a point or rectangle.
@@ -2082,7 +2099,7 @@ impl Host {
             Some(index) if index > 0 => &self.others[index - 1].1,
             _ => &self.main,
         };
-        teller.events.push(json!({"type": "background"}));
+        teller.events.push(Event::Background);
     }
     /// `releaseMemory`, the app's answer to `background` from whichever window told it: nothing
     /// of the app shows, so every window gives its memory back, and the working set goes as the
@@ -2121,7 +2138,7 @@ impl Host {
             if let Some(message) = app.fatal.take() {
                 app.events.push(crate::protocol::fatal_error(message));
             }
-            app.events.push(json!({"type": "closed"}));
+            app.events.push(Event::Closed);
             if let Some(window) = &app.window {
                 crate::window_ext::release_window(window);
                 let id = u64::from(window.id());
@@ -2137,7 +2154,7 @@ impl Host {
             self.others.len(),
         );
         if last_closed {
-            self.main.events.push(json!({"type": "lastWindowClosed"}));
+            self.main.events.push(Event::LastWindowClosed);
         }
         #[cfg(target_os = "windows")]
         self.sync_occlusion(event_loop, false);
@@ -2232,6 +2249,10 @@ impl ApplicationHandler<Command> for Host {
         profile_phase(phase, false);
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
+        if let Command::Deliver(event) = command {
+            self.main.events.events.deliver_here(*event);
+            return;
+        }
         profile_phase("event", true);
         self.release_blur(event_loop);
         match command {
@@ -2542,6 +2563,7 @@ pub struct Prepared {
 /// Builds the event loop and registers the app's fonts: from here on commands sent to its proxy
 /// wait for `Prepared::run`.
 pub fn prepare(mut document: Document, events: Arc<Events>) -> Result<Prepared, String> {
+    crate::bridge::mark_window_thread();
     let mut memory_stages = crate::stats::MemoryStages::default();
     memory_stages.record("start");
     #[cfg(target_os = "windows")]
@@ -2718,7 +2740,7 @@ struct App {
     clipboard_watch: Option<clipboard::Watch>,
     /// The last `windowState` reported (`reportWindowState`), and the restored
     /// bounds a maximized window goes back to.
-    window_state: Option<serde_json::Value>,
+    window_state: Option<crate::event::WindowState>,
     restored_bounds: Option<(f64, f64, f64, f64)>,
     /// The window's native menu bar (`menuBar` command, Windows).
     #[cfg(target_os = "windows")]
@@ -3007,6 +3029,8 @@ pub(crate) fn frame_wanted(
 /// each slice of that work may take.
 const DEFERRED_LAYOUT_IDLE: Duration = Duration::from_millis(150);
 const DEFERRED_LAYOUT_SLICE: Duration = Duration::from_millis(2);
+/// How long each slice of freeing what removals left may take (`App::release_retired_slice`).
+const RETIRED_RELEASE_SLICE: Duration = Duration::from_millis(1);
 const MAX_GRAPHICS_RECOVERY_ATTEMPTS: u8 = 3;
 const MAX_GRAPHICS_RECOVERY_EPISODES: usize = 3;
 const GRAPHICS_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
@@ -3138,7 +3162,7 @@ impl App {
             .is_some_and(|entry| entry.node.close_intercept);
         match close_request_action(intercept, &mut self.close_request_pending) {
             CloseRequestAction::Exit => self.close(event_loop),
-            CloseRequestAction::Emit => self.events.push(json!({"type":"closeRequest"})),
+            CloseRequestAction::Emit => self.events.push(Event::CloseRequest),
             CloseRequestAction::Ignore => {}
         }
     }
@@ -3200,12 +3224,12 @@ impl App {
             }
         }
     }
-    fn root_color(&self, key: &str, fallback: &str) -> String {
+    fn root_color(&self, key: crate::protocol::StyleKey, fallback: &str) -> String {
         self.tree
             .entries
             .get(&self.tree.root)
-            .map(|entry| entry.node.string(key, fallback).to_string())
-            .unwrap_or_else(|| fallback.to_string())
+            .and_then(|entry| crate::protocol::StyleRead::at(&entry.node.style, key).text())
+            .map_or_else(|| fallback.to_string(), std::borrow::Cow::into_owned)
     }
     fn window_chrome_suppressed(&self) -> bool {
         // An Android activity fills the screen: no frame around it.
@@ -3222,12 +3246,17 @@ impl App {
         let Some(window) = &self.window else {
             return;
         };
-        let border = self.root_color("borderColor", "#e4e4e7");
+        let border = self.root_color(crate::protocol::StyleKey::BorderColor, "#e4e4e7");
         // A fully clear `borderColor` drops the system border and keeps its corners.
         let clear = border.trim().len() == 9 && border.trim().ends_with("00");
         if let Err(chrome_error) = configure_custom_window_chrome(
             window,
-            (!clear).then(|| opaque_border_rgb(&border, &self.root_color("background", "#ffffff"))),
+            (!clear).then(|| {
+                opaque_border_rgb(
+                    &border,
+                    &self.root_color(crate::protocol::StyleKey::Background, "#ffffff"),
+                )
+            }),
             if self.window_chrome_suppressed() {
                 crate::protocol::WindowChrome::None
             } else {
@@ -3322,7 +3351,7 @@ impl App {
             .is_some_and(|window| window.fullscreen().is_some());
         if self.tree.set_window_fullscreen(fullscreen) {
             self.events
-                .push(json!({ "type": "fullscreen", "fullscreen": fullscreen }));
+                .push(Event::Fullscreen(crate::event::Fullscreen { fullscreen }));
         }
     }
     fn apply_initial_window_position(
@@ -3452,8 +3481,8 @@ impl App {
         self.emit(layout_events);
     }
     /// What an update removed waits for the frame after it to be freed (`after_present`); a
-    /// window that presents no frame (parked, minimized, hidden, without a renderer) frees it
-    /// now.
+    /// window that presents no frame (parked, minimized, hidden, without a renderer) starts
+    /// freeing it now.
     fn release_retired_if_no_frame(&mut self) {
         let visible = self
             .window
@@ -3465,7 +3494,16 @@ impl App {
             matches!(self.graphics, GraphicsState::Ready(_)),
             visible,
         ) {
-            self.tree.release_retired_text();
+            self.tree.retire_frame();
+            self.release_retired_slice();
+        }
+    }
+    /// Frees a slice of the entries removals left (`Tree::release_retired_slice`), after a frame
+    /// and then between events until none is left; the idle release then gives their pages back.
+    fn release_retired_slice(&mut self) {
+        let freeing = self.tree.releasing_retired();
+        if !self.tree.release_retired_slice(RETIRED_RELEASE_SLICE) && freeing {
+            self.memory_dirty.set(true);
         }
     }
     /// The window is covered or off screen (winit's `Occluded`), or no longer: animated images,
@@ -4140,7 +4178,10 @@ impl App {
         let deferred_layout_at = self
             .deferred_layout_at()
             .filter(|_| !self.parked && !self.minimized());
+        // The next slice of what removals left comes once pending events are handled.
+        let retired_at = self.tree.releasing_retired().then_some(now);
         let deadline = [
+            retired_at,
             deferred_layout_at,
             accessibility_at,
             gpu_check_at,
@@ -4440,13 +4481,18 @@ impl App {
             return;
         };
         let round = |value: f64| (value * 100.0).round() / 100.0;
-        let state = json!({
-            "type": "windowState", "x": round(x), "y": round(y), "physical": true, "width": round(width),
-            "height": round(height), "maximized": maximized, "fullscreen": fullscreen,
-        });
-        if self.window_state.as_ref() != Some(&state) {
-            self.window_state = Some(state.clone());
-            self.events.push(state);
+        let state = crate::event::WindowState {
+            fullscreen,
+            height: round(height),
+            maximized,
+            physical: true,
+            width: round(width),
+            x: round(x),
+            y: round(y),
+        };
+        if self.window_state != Some(state) {
+            self.window_state = Some(state);
+            self.events.push(Event::WindowState(state));
         }
     }
     /// Device px per layout px: the display's scale times the content zoom.
@@ -4606,11 +4652,11 @@ impl App {
         self.tree.dirty.paint = true;
         self.tree.dirty.full_paint = true;
         self.sync_overlay_area();
-        self.events.push(json!({"type": "zoom", "zoom": zoom}));
+        self.events.push(Event::Zoom(crate::event::Zoom { zoom }));
         self.redraw();
     }
     /// `windowIcon`: the window's own icon from now on.
-    fn set_window_icon(&mut self, icon: Option<crate::byte_handles::Payload>) {
+    fn set_window_icon(&mut self, icon: Option<crate::image_data::IconImage>) {
         let image = match icon.as_ref().map(decode_window_icon).transpose() {
             Ok(image) => image,
             Err(message) => {
@@ -4688,14 +4734,13 @@ impl App {
         let (changes, kept) = os_window::window_changes(before, now);
         self.os.shape = Some(kept);
         for change in changes {
-            let mut event = json!({"type": "windowChange", "change": change});
-            if change == "move"
-                && let Some((x, y)) = kept.position
-            {
-                event["x"] = json!(x);
-                event["y"] = json!(y);
-            }
-            self.events.push(event);
+            let position = kept.position.filter(|_| change == "move");
+            self.events
+                .push(Event::WindowChange(crate::event::WindowChange {
+                    change,
+                    x: position.map(|(x, _)| x),
+                    y: position.map(|(_, y)| y),
+                }));
         }
     }
     /// Lays the tree out at `width` × `height` layout px, wherever that runs (a frame, a hidden
@@ -4882,10 +4927,13 @@ impl App {
     }
     /// The `popupMenu` answer for a menu that could not show.
     fn popup_menu_failed(&mut self, request_id: &str, supported: bool, message: String) {
-        self.events.push(json!({
-            "type": "popupMenu", "requestId": request_id, "id": null,
-            "supported": supported, "error": message
-        }));
+        self.events
+            .push(Event::PopupMenu(crate::event::PopupMenuAnswer {
+                error: Some(message),
+                id: None,
+                request_id: request_id.to_string(),
+                supported,
+            }));
     }
     /// Menu bar selections since the last loop iteration, as `menu` events (an Edit role's run
     /// on the focused field), and the popup menus the tree closed since (`popupMenu`).
@@ -4898,9 +4946,9 @@ impl App {
                 .collect();
             for command in chosen {
                 match command {
-                    crate::menu::MenuCommand::Item(id) if !id.is_empty() => {
-                        self.events.push(json!({"type": "menu", "id": id}))
-                    }
+                    crate::menu::MenuCommand::Item(id) if !id.is_empty() => self
+                        .events
+                        .push(Event::Menu(crate::event::MenuChoice { id })),
                     crate::menu::MenuCommand::Item(_) => {}
                     crate::menu::MenuCommand::Edit(action) => self.run_menu_edit(action),
                 }
@@ -4932,9 +4980,13 @@ impl App {
             }
             _ => None,
         };
-        self.events.push(json!({
-            "type": "popupMenu", "requestId": request_id, "id": id, "supported": true
-        }));
+        self.events
+            .push(Event::PopupMenu(crate::event::PopupMenuAnswer {
+                error: None,
+                id,
+                request_id: request_id.to_string(),
+                supported: true,
+            }));
     }
     /// The pointer in logical client coordinates: read from the OS where it can be
     /// (no pointer events arrive during a system drag), else the last one seen.
@@ -4986,8 +5038,9 @@ impl App {
         let enabled = transparency_effects_enabled();
         if self.transparency_effects.replace(enabled) != Some(enabled) {
             if self.document.window.backdrop.blurred() {
-                self.events
-                    .push(json!({"type": "transparencyEffects", "enabled": enabled}));
+                self.events.push(Event::TransparencyEffects(
+                    crate::event::TransparencyEffects { enabled },
+                ));
             }
             if let GraphicsState::Ready(graphics) = &mut self.graphics {
                 graphics.set_transparency_effects(enabled);
@@ -5000,7 +5053,10 @@ impl App {
         }
     }
     fn present(&mut self, content_changed: bool) -> Result<PresentResult, RenderError> {
-        let background = self.root_color("background", &self.document.window.background);
+        let background = self.root_color(
+            crate::protocol::StyleKey::Background,
+            &self.document.window.background,
+        );
         self.sync_backdrop_appearance(&background);
         let present_started = Instant::now();
         profile_phase("present", true);
@@ -5052,6 +5108,10 @@ impl App {
         }
     }
     fn prepare(&mut self) -> Result<bool, RenderError> {
+        #[cfg(all(test, target_os = "windows"))]
+        if window_open_tests::PREPARE_LOSES_DEVICE.take() {
+            return Err(RenderError::RecoverDevice("device lost (test)".into()));
+        }
         // A renderer made again (a lost device, a restore) starts with spinners turning.
         if self.occluded {
             self.sync_unseen();
@@ -5195,11 +5255,12 @@ impl App {
                 let events = self.surfaces.sync(boxes, scale, host);
                 for event in &events {
                     // A surface gone or no longer presenting frames drops its last picture.
-                    if (event["event"] == "destroyed"
-                        || (event["event"] == "ready" && event["handleType"] != "TarveFrames"))
-                        && let Some(id) = event["id"].as_str()
+                    if let Event::Surface(surface) = event
+                        && (surface.event == "destroyed"
+                            || (surface.event == "ready"
+                                && surface.handle_type != Some("TarveFrames")))
                     {
-                        self.tree.set_surface_frame(id, None, false);
+                        self.tree.set_surface_frame(&surface.id, None, false);
                     }
                 }
                 self.emit(events);
@@ -5292,7 +5353,8 @@ impl App {
         {
             self.updated_since_frame = false;
             let frames = graphics.frames() + 1;
-            self.events.push(json!({"type":"frame", "frames":frames}));
+            self.events
+                .push(Event::Frame(crate::event::Frame { frames }));
         }
         if self.frame_callbacks {
             self.schedule_frame_callbacks(frame_started);
@@ -5356,7 +5418,12 @@ impl App {
                 if !self.ready_emitted {
                     self.ready_emitted = true;
                     self.memory_stages.record("firstFrame");
-                    self.events.push(json!({"type":"ready", "handle": self.window.as_deref().and_then(crate::window_ext::native_handle)}));
+                    self.events.push(Event::Ready(crate::event::Ready {
+                        handle: self
+                            .window
+                            .as_deref()
+                            .and_then(crate::window_ext::native_handle),
+                    }));
                 }
                 self.sync_control_flow(event_loop);
             }
@@ -5374,7 +5441,12 @@ impl App {
                 self.graphics_stable_since = None;
                 if !self.ready_emitted {
                     self.ready_emitted = true;
-                    self.events.push(json!({"type":"ready", "handle": self.window.as_deref().and_then(crate::window_ext::native_handle)}));
+                    self.events.push(Event::Ready(crate::event::Ready {
+                        handle: self
+                            .window
+                            .as_deref()
+                            .and_then(crate::window_ext::native_handle),
+                    }));
                 }
                 self.sync_control_flow(event_loop);
             }
@@ -5406,7 +5478,12 @@ impl App {
                     let mut intrinsic = None;
                     let mut set = false;
                     while let Some(entry) = current {
-                        if let Some(name) = entry.node.style["cursor"].as_str() {
+                        if let Some(name) = crate::protocol::StyleRead::at(
+                            &entry.node.style,
+                            crate::protocol::StyleKey::Cursor,
+                        )
+                        .as_str()
+                        {
                             hidden = name == "none";
                             found = if hidden {
                                 None
@@ -5648,11 +5725,8 @@ impl App {
         let Some(window) = self.window.clone() else {
             return;
         };
-        for event in events.iter().filter_map(Event::json) {
-            if event["type"] != "click" {
-                continue;
-            }
-            let Some(id) = event["id"].as_str() else {
+        for event in events {
+            let Event::Click(crate::event::Click { id, .. }) = event else {
                 continue;
             };
             match self
@@ -5736,7 +5810,11 @@ impl ApplicationHandler<Command> for App {
             .document
             .window_icon
             .as_ref()
-            .map(|data| decode_window_icon(data).and_then(window_icon))
+            .map(|icon| {
+                decode_window_icon(icon).and_then(|pixels| match pixels {
+                    crate::image_data::IconPixels::Rgba(image) => window_icon(image),
+                })
+            })
             .transpose()
         {
             Ok(icon) => icon,
@@ -5812,10 +5890,13 @@ impl ApplicationHandler<Command> for App {
             || std::env::var_os("TARVE_RENDERER").is_some_and(|value| value == "cpu");
         let without_redirection =
             cfg!(target_os = "windows") && options.backdrop.transparent() && !cpu;
+        // The drop target follows the first frame (`register_drop_target`).
         #[cfg(target_os = "windows")]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
-            attributes.with_no_redirection_bitmap(without_redirection)
+            attributes
+                .with_no_redirection_bitmap(without_redirection)
+                .with_drag_and_drop(false)
         };
         let created = self.create_graphics_window_cpu_first(
             event_loop,
@@ -5867,6 +5948,9 @@ impl ApplicationHandler<Command> for App {
                         }
                         if let Err(error) = self.prepare() {
                             self.handle_render_error(event_loop, error);
+                            // No first frame in this pass: the drop target now, before a command
+                            // can put the thread in another COM apartment than OLE's.
+                            self.register_drop_target();
                             return;
                         }
                         crate::stats::trace("prepared");
@@ -5913,6 +5997,7 @@ impl ApplicationHandler<Command> for App {
                             window.set_maximized(true);
                         }
                         self.redraw_frame(event_loop);
+                        self.register_drop_target();
                         if self.document.window.backdrop.blurred() {
                             restore_dwm_transitions(&window);
                         }
@@ -5927,15 +6012,13 @@ impl ApplicationHandler<Command> for App {
         self.flush_pointer_move();
         self.flush_wheel();
         let command = match command {
-            Command::PackedSets(bytes) => {
-                match crate::protocol::wire::decode_sets(&bytes, &mut self.node_handles) {
-                    Ok(command) => command,
-                    Err(message) => {
-                        self.events.push(error(message));
-                        return;
-                    }
+            Command::PackedSets { frame, read } => match read(&frame, &mut self.node_handles) {
+                Ok(command) => command,
+                Err(message) => {
+                    self.events.push(error(message));
+                    return;
                 }
-            }
+            },
             command => command,
         };
         let mut accessibility_changed = false;
@@ -5975,10 +6058,11 @@ impl ApplicationHandler<Command> for App {
             }
             Command::Patch { nodes } => {
                 let chrome_changed = nodes.iter().any(|node| {
-                    node.id == self.tree.root && node.style.get("borderColor").is_some()
+                    node.id == self.tree.root
+                        && node.style.contains(crate::protocol::StyleKey::BorderColor)
                 });
                 if let Err(error) = self.tree.patch_prevalidated(nodes) {
-                    self.events.push(crate::protocol::error(error));
+                    self.events.push(crate::protocol::refused(error));
                 } else {
                     accessibility_changed = true;
                     if chrome_changed {
@@ -5992,13 +6076,12 @@ impl ApplicationHandler<Command> for App {
             Command::SetNodes { nodes } => {
                 let chrome_changed = nodes.iter().any(|node| {
                     *node.id == *self.tree.root
-                        && node
-                            .style
-                            .as_ref()
-                            .is_some_and(|style| style.contains_key("borderColor"))
+                        && node.style.as_ref().is_some_and(|style| {
+                            style.contains_key(crate::protocol::StyleKey::BorderColor)
+                        })
                 });
                 if let Err(error) = self.tree.set_nodes(nodes) {
-                    self.events.push(crate::protocol::error(error));
+                    self.events.push(crate::protocol::refused(error));
                 } else {
                     accessibility_changed = true;
                     if chrome_changed {
@@ -6013,12 +6096,13 @@ impl ApplicationHandler<Command> for App {
                 let chrome_changed = mutations.iter().any(|mutation| match mutation {
                     crate::protocol::TreeMutation::Patch { node }
                     | crate::protocol::TreeMutation::Create { node } => {
-                        node.id == self.tree.root && node.style.get("borderColor").is_some()
+                        node.id == self.tree.root
+                            && node.style.contains(crate::protocol::StyleKey::BorderColor)
                     }
                     _ => false,
                 });
                 if let Err(error) = self.tree.mutate_prevalidated(mutations) {
-                    self.events.push(crate::protocol::error(error));
+                    self.events.push(crate::protocol::refused(error));
                 } else {
                     accessibility_changed = true;
                     if chrome_changed {
@@ -6223,7 +6307,7 @@ impl ApplicationHandler<Command> for App {
                 if let Some(window) = &self.window {
                     let events = self.events.clone();
                     let listener = enabled.then(|| -> crate::window_ext::AppBarListener {
-                        Arc::new(move |event: serde_json::Value| events.push(event))
+                        Arc::new(move |event: Event| events.push(event))
                     });
                     if let Err(message) = crate::window_ext::app_bar_events(window, listener) {
                         self.events.push(crate::protocol::nonfatal_error(format!(
@@ -6240,12 +6324,10 @@ impl ApplicationHandler<Command> for App {
                 let events = self.events.clone();
                 crate::window_ext::taskbar_state(
                     self.window.as_deref(),
+                    request_id,
                     auto_hide,
                     always_on_top,
-                    move |mut answer| {
-                        answer["requestId"] = json!(request_id);
-                        events.push(answer);
-                    },
+                    move |answer| events.push(answer),
                 );
             }
             Command::WindowLimits {
@@ -6273,10 +6355,11 @@ impl ApplicationHandler<Command> for App {
             Command::WindowEvents { enabled } => self.set_window_events(enabled),
             Command::WindowStateChanged => self.sync_window_changes(),
             Command::Screens { request_id } => {
-                let mut answer = crate::window_ext::screens(event_loop, self.window.as_deref());
-                answer["type"] = json!("screens");
-                answer["requestId"] = json!(request_id);
-                self.events.push(answer);
+                self.events.push(crate::window_ext::screens(
+                    event_loop,
+                    self.window.as_deref(),
+                    request_id,
+                ));
             }
             Command::WindowTitle { title } => {
                 if let Some(window) = &self.window {
@@ -6486,6 +6569,31 @@ impl ApplicationHandler<Command> for App {
                 Ok(()) => self.redraw(),
                 Err(message) => self.events.push(error(message)),
             },
+            #[cfg(feature = "rust-host")]
+            Command::CanvasDraw { id, drawing } => {
+                match self.tree.set_canvas_drawing(&id, *drawing) {
+                    Ok(()) => self.redraw(),
+                    Err(message) => self.events.push(error(message)),
+                }
+            }
+            #[cfg(feature = "rust-host")]
+            Command::CanvasSnapshot {
+                request_id,
+                id,
+                image,
+            } => {
+                let error = self.tree.snapshot_canvas(&id, image).err();
+                self.events
+                    .push(Event::CanvasPixels(crate::event::CanvasPixels {
+                        error,
+                        request_id,
+                        rgba: None,
+                    }));
+            }
+            #[cfg(feature = "rust-host")]
+            Command::CanvasRelease { image } => {
+                crate::tree::offscreen::release(image);
+            }
             Command::CanvasRead {
                 request_id,
                 id,
@@ -6494,15 +6602,16 @@ impl ApplicationHandler<Command> for App {
                 width,
                 height,
             } => {
-                let event = match self.tree.read_canvas(&id, x, y, width, height) {
-                    Ok(rgba) => {
-                        json!({"type":"canvasPixels", "requestId":request_id, "rgba":self.events.bytes_value(&rgba)})
-                    }
-                    Err(message) => {
-                        json!({"type":"canvasPixels", "requestId":request_id, "error":message})
-                    }
+                let (rgba, error) = match self.tree.read_canvas(&id, x, y, width, height) {
+                    Ok(rgba) => (Some(rgba.into()), None),
+                    Err(message) => (None, Some(message)),
                 };
-                self.events.push(event);
+                self.events
+                    .push(Event::CanvasPixels(crate::event::CanvasPixels {
+                        error,
+                        request_id,
+                        rgba,
+                    }));
             }
             Command::SystemMedia { session } => {
                 #[cfg(target_os = "windows")]
@@ -6558,11 +6667,11 @@ impl ApplicationHandler<Command> for App {
                 for event in crate::android::media::action(&mut self.media, &action) {
                     self.events.push(event);
                 }
-                let mut event = json!({"type":"systemMedia", "action":action});
-                if let Some(time) = time {
-                    event["time"] = json!(time);
-                }
-                self.events.push(event);
+                self.events
+                    .push(Event::SystemMedia(crate::event::SystemMediaAction {
+                        action,
+                        time,
+                    }));
             }
             Command::Notify(request) => self.notify(request),
             Command::ScheduleNotification(request) => self.schedule_notification(request),
@@ -6598,31 +6707,24 @@ impl ApplicationHandler<Command> for App {
                     self.redraw();
                 }
             }
-            Command::TrayEvent { event } => {
-                if event["type"] == "trayRecreate" {
-                    #[cfg(target_os = "windows")]
-                    if let Some(tray) = self.tray.as_mut() {
-                        for event in tray.publish(true) {
-                            self.events.push(event);
-                        }
+            #[cfg(target_os = "windows")]
+            Command::TrayRecreate => {
+                if let Some(tray) = self.tray.as_mut() {
+                    for event in tray.publish(true) {
+                        self.events.push(event);
                     }
-                } else if event["type"] == "trayEdit" {
-                    if let Some(action) = event["action"]
-                        .as_str()
-                        .and_then(crate::tree::EditAction::from_name)
-                    {
-                        self.run_menu_edit(action);
-                    }
-                } else {
-                    if event["type"] == "notificationClick"
-                        && let Some(window) = self.window.as_ref()
-                        && window.is_visible() != Some(false)
-                    {
-                        window.set_minimized(false);
-                        activation::focus(window);
-                    }
-                    self.events.push(event);
                 }
+            }
+            Command::TrayEdit { action } => self.run_menu_edit(action),
+            Command::TrayEvent { event } => {
+                if matches!(event, Event::NotificationClick(_))
+                    && let Some(window) = self.window.as_ref()
+                    && window.is_visible() != Some(false)
+                {
+                    window.set_minimized(false);
+                    activation::focus(window);
+                }
+                self.events.push(event);
             }
             Command::FrameRate { max_fps } => {
                 // Animation frames per second: the requested rate, or the
@@ -6784,8 +6886,10 @@ impl ApplicationHandler<Command> for App {
                 } else {
                     self.tree.layout_boxes(&ids)
                 };
-                self.events
-                    .push(json!({"type":"layout", "requestId":request_id, "boxes":boxes}));
+                self.events.push(Event::Layout(crate::event::LayoutAnswer {
+                    boxes,
+                    request_id,
+                }));
             }
             Command::Inspect { request_id } => {
                 if let Err(e) = self.prepare() {
@@ -6830,24 +6934,57 @@ impl ApplicationHandler<Command> for App {
                     let popup_menu = self.tree.popup_menu_snapshot();
                     let touch_selection = self.tree.touch_selection_snapshot();
                     // Where the IME's candidate window goes, as `sync_cursor` tells the platform.
-                    let ime = self.ime_target.clone().map(|target| {
-                        let area = self.tree.ime_cursor_area().map(|rect| {
-                            json!({"x":rect.x0, "y":rect.y0, "width":rect.width(), "height":rect.height()})
+                    let ime = self
+                        .ime_target
+                        .clone()
+                        .map(|target| crate::event::ImeSnapshot {
+                            cursor_area: self.tree.ime_cursor_area().map(|rect| {
+                                crate::event::Rect {
+                                    height: rect.height(),
+                                    width: rect.width(),
+                                    x: rect.x0,
+                                    y: rect.y0,
+                                }
+                            }),
+                            enabled: self.ime_enabled,
+                            target,
                         });
-                        json!({"target":target, "enabled":self.ime_enabled, "cursorArea":area})
-                    });
-                    let mut inspected = json!({"type":"inspect", "requestId":request_id, "snapshot": {
-                        "editMenu": edit_menu, "popupMenu": popup_menu, "touchSelection": touch_selection,
-                        "frames": frames, "fps": fps, "layouts":self.tree.layouts, "shapes":self.tree.text.shapes, "paints":self.tree.paints,
-                        "hovered":self.tree.hovered, "focused":self.tree.focused, "nodes":self.tree.snapshots(), "width":size.width, "height":size.height, "scale":scale, "zoom":self.os.zoom,
-                        "layoutNodes":self.tree.layout_node_count(), "layoutNodesCreated":self.tree.layout_nodes_created, "measureCalls":self.tree.measure_calls, "paintedNodes":self.tree.painted_nodes,
-                        "activeMotions":self.tree.active_motion_count(), "glyphRasterizations": glyph_rasterizations,
-                        "videoLayers": video_layers.0, "videoLayerError": video_layers.1, "windowAlpha": window_alpha, "renderer": renderer,
-                        "composedSpins": self.tree.composed_spin_count(), "turningSpins": turning_spins,
-                        "transparencyEffects": transparency_effects_enabled()
-                    }});
-                    inspected["snapshot"]["ime"] = ime.into();
-                    self.events.push(inspected);
+                    let snapshot = crate::event::InspectSnapshot {
+                        active_motions: self.tree.active_motion_count(),
+                        composed_spins: Some(self.tree.composed_spin_count()),
+                        edit_menu,
+                        focused: self.tree.focused.clone(),
+                        fps,
+                        frames,
+                        glyph_rasterizations,
+                        height: size.height,
+                        hovered: self.tree.hovered.clone(),
+                        ime: Some(ime),
+                        layout_nodes: self.tree.layout_node_count(),
+                        layout_nodes_created: self.tree.layout_nodes_created,
+                        layouts: self.tree.layouts,
+                        measure_calls: self.tree.measure_calls,
+                        nodes: self.tree.snapshots(),
+                        painted_nodes: self.tree.painted_nodes,
+                        paints: self.tree.paints,
+                        popup_menu: Some(popup_menu),
+                        renderer: Some(renderer),
+                        scale,
+                        shapes: self.tree.text.shapes,
+                        touch_selection,
+                        transparency_effects: Some(transparency_effects_enabled()),
+                        turning_spins: Some(turning_spins),
+                        video_layer_error: Some(video_layers.1),
+                        video_layers: Some(video_layers.0),
+                        width: size.width,
+                        window_alpha: Some(window_alpha),
+                        zoom: Some(self.os.zoom),
+                    };
+                    self.events
+                        .push(Event::Inspect(Box::new(crate::event::InspectAnswer {
+                            request_id,
+                            snapshot,
+                        })));
                 }
             }
             Command::Resize { width, height } if self.document.window.debug => {
@@ -6870,8 +7007,10 @@ impl ApplicationHandler<Command> for App {
                     self.parked = false;
                     self.restore_graphics();
                 }
-                let background =
-                    color(&self.root_color("background", &self.document.window.background));
+                let background = color(&self.root_color(
+                    crate::protocol::StyleKey::Background,
+                    &self.document.window.background,
+                ));
                 let outcome = capture_recovering(
                     self,
                     |app, new_device| app.capture_frame(background, &path, new_device),
@@ -6889,16 +7028,28 @@ impl ApplicationHandler<Command> for App {
                     self.parked = true;
                 }
                 match outcome {
-                    CaptureOutcome::Captured => self
-                        .events
-                        .push(json!({"type":"captured", "requestId":request_id, "path":path})),
+                    CaptureOutcome::Captured => {
+                        self.events.push(Event::Captured(crate::event::Captured {
+                            error: None,
+                            path,
+                            request_id,
+                        }));
+                    }
                     CaptureOutcome::Unrecovered(message) => {
-                        self.events.push(json!({"type":"captured", "requestId":request_id, "path":path, "error":message}));
+                        self.events.push(Event::Captured(crate::event::Captured {
+                            error: Some(message),
+                            path,
+                            request_id,
+                        }));
                         return;
                     }
                     CaptureOutcome::Failed(error) => {
                         let message = error.message().to_string();
-                        self.events.push(json!({"type":"captured", "requestId":request_id, "path":path, "error":message}));
+                        self.events.push(Event::Captured(crate::event::Captured {
+                            error: Some(message),
+                            path,
+                            request_id,
+                        }));
                         match error {
                             CaptureError::RecoverDevice(message) => {
                                 if self.start_graphics_recovery(event_loop, message) {
@@ -6923,24 +7074,27 @@ impl ApplicationHandler<Command> for App {
                 request_id,
             } if self.document.window.debug => {
                 if !milliseconds.is_finite() || !(0.0..=60_000.0).contains(&milliseconds) {
-                    self.events.push(json!({
-                        "type":"motionAdvanced",
-                        "requestId":request_id,
-                        "milliseconds":milliseconds,
-                        "activeMotions":self.tree.active_motion_count(),
-                        "error":"motionAdvance milliseconds must be finite and between 0 and 60000"
-                    }));
+                    self.events
+                        .push(Event::MotionAdvanced(crate::event::MotionAdvanced {
+                            active_motions: self.tree.active_motion_count(),
+                            error: Some(
+                                "motionAdvance milliseconds must be finite and between 0 and 60000",
+                            ),
+                            milliseconds,
+                            request_id,
+                        }));
                 } else {
                     self.motion_test_clock = true;
                     let next = self.tree.motion_time_ms() + milliseconds;
                     self.tree.advance_motion(next);
                     self.emit_motion_events();
-                    self.events.push(json!({
-                        "type":"motionAdvanced",
-                        "requestId":request_id,
-                        "milliseconds":milliseconds,
-                        "activeMotions":self.tree.active_motion_count()
-                    }));
+                    self.events
+                        .push(Event::MotionAdvanced(crate::event::MotionAdvanced {
+                            active_motions: self.tree.active_motion_count(),
+                            error: None,
+                            milliseconds,
+                            request_id,
+                        }));
                 }
             }
             Command::WebSignIn(request) => self.web_sign_in(request),
@@ -7021,13 +7175,19 @@ impl ApplicationHandler<Command> for App {
             Command::ReadContent(request) => {
                 // A document can be a video of hundreds of MB: frames and input go on meanwhile.
                 let events = self.events.clone();
-                let handles = self.events.events.byte_handles();
                 let id = request.request_id.clone();
                 let read = std::thread::Builder::new()
                     .name("tarve-read-content".into())
-                    .spawn(move || events.push(crate::device::read_content(&request, handles)));
+                    .spawn(move || events.push(crate::device::read_content(&request)));
                 if let Err(error) = read {
-                    self.events.push(json!({"type":"readContent", "requestId":id, "supported":true, "error":format!("could not start reading: {error}")}));
+                    self.events.push(crate::event::Event::ReadContent(
+                        crate::event::BytesAnswer {
+                            data: None,
+                            error: Some(format!("could not start reading: {error}")),
+                            request_id: id,
+                            supported: true,
+                        },
+                    ));
                 }
             }
             Command::FileDialog(crate::protocol::requests::FileDialog {
@@ -7061,13 +7221,9 @@ impl ApplicationHandler<Command> for App {
                 }
                 if matches!(action.as_str(), "dragOver" | "drop" | "dragLeave") {
                     let point = (x.unwrap_or(0.0), y.unwrap_or(0.0));
-                    let events = self.tree.scripted_system_drag(
-                        &action,
-                        point,
-                        data.as_deref(),
-                        &effects,
-                        |rgba| self.events.bytes_value(rgba),
-                    );
+                    let events =
+                        self.tree
+                            .scripted_system_drag(&action, point, data.as_deref(), &effects);
                     match events {
                         Ok(events) => self.emit(events),
                         Err(message) => self.events.push(error(message)),
@@ -7334,6 +7490,9 @@ impl ApplicationHandler<Command> for App {
         {
             window.request_redraw();
         }
+        if self.tree.releasing_retired() {
+            self.release_retired_slice();
+        }
         self.sync_control_flow(event_loop);
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -7412,15 +7571,12 @@ impl ApplicationHandler<Command> for App {
             } = &event
         {
             let shortcut = press_shortcut_key(key_event, self.modifiers.shift_key(), self.altgr);
-            dom_events.push(
-                dom_keyboard_event(
-                    key_event,
-                    self.modifiers,
-                    self.tree.focused.as_deref(),
-                    &shortcut,
-                )
-                .into(),
-            );
+            dom_events.push(dom_keyboard_event(
+                key_event,
+                self.modifiers,
+                self.tree.focused.as_deref(),
+                &shortcut,
+            ));
         }
         if self.document.pointer_events
             && let WindowEvent::MouseInput { state, button, .. } = &event
@@ -7595,7 +7751,7 @@ impl ApplicationHandler<Command> for App {
                     });
                 if !still_over {
                     events = self.tree.pointer_leave();
-                    events.extend(self.scenes.pointer_left().into_iter().map(Event::from));
+                    events.extend(self.scenes.pointer_left());
                 }
             }
             WindowEvent::PinchGesture { delta, phase, .. } => events = self.pinch(phase, delta),
@@ -7650,7 +7806,7 @@ impl ApplicationHandler<Command> for App {
                 let (scene_events, moved) = self
                     .scenes
                     .released(&self.tree, crate::scene3d::Button::Right);
-                events.extend(scene_events.into_iter().map(Event::from));
+                events.extend(scene_events);
                 if moved {
                     self.scene_input_frame();
                 }
@@ -7783,7 +7939,7 @@ impl ApplicationHandler<Command> for App {
                 {
                     self.been_focused = true;
                 }
-                events.push(json_event!({"type":"windowFocus", "focused":true}));
+                events.push(Event::WindowFocus(crate::event::WindowFocus::new(true)));
                 // Whether or not its anchor was found.
                 self.os.popup_focused = self.document.window.popup.is_some();
                 self.tree.set_window_focused(true);
@@ -7801,13 +7957,8 @@ impl ApplicationHandler<Command> for App {
                 self.altgr = false;
                 #[cfg(target_os = "windows")]
                 self.edit_menu_deactivated();
-                events.push(activation::blur_event(self.focus_handoff.take()).into());
-                events.extend(
-                    self.tree
-                        .outside_dismissal_on_deactivate()
-                        .into_iter()
-                        .map(Event::from),
-                );
+                events.push(activation::blur_event(self.focus_handoff.take()));
+                events.extend(self.tree.outside_dismissal_on_deactivate());
                 self.ime_enabled = false;
                 // The field blurs below: a `whileEditing` window is non-activating again.
                 if self.ime_target.is_some()
@@ -7834,23 +7985,24 @@ impl ApplicationHandler<Command> for App {
             dom_events.append(&mut events);
             events = dom_events;
         }
-        if holds_for_js && !events.is_empty() && !self.parked {
+        let held = holds_for_js && !events.is_empty() && !self.parked;
+        if held {
             self.input_hold = input_hold_after(
                 self.input_hold,
                 Instant::now(),
                 INPUTS_ANSWERED.load(std::sync::atomic::Ordering::Relaxed),
             );
             self.input_latency.arrived(arrived);
-            // The app answers after the last of them, with an update or an empty patch when
-            // nothing changes, so the hold ends then instead of at its deadline.
-            if let Some(last) = events.last_mut().and_then(Event::as_object_mut) {
-                last.insert("held".into(), serde_json::Value::Bool(true));
-                // When the input came, on the wall clock JS reads too (`Date.now`): JS waits for
-                // a handler's promise only within the hold's first part, counted from then.
-                last.insert("heldAt".into(), json!(wall_clock_ms(arrived)));
-            }
         }
+        // The app answers after the last of them, with an update or an empty patch when nothing
+        // changes, so the hold ends then instead of at its deadline. It carries when the input
+        // came, on the wall clock JS reads too (`Date.now`): JS waits for a handler's promise
+        // only within the hold's first part, counted from then.
+        let last = if held { events.pop() } else { None };
         self.emit(events);
+        if let Some(last) = last {
+            self.events.push_held(last, arrived);
+        }
         if accessibility_changed {
             // A whole-tree accessibility update on a large tree takes milliseconds: done on a
             // press, it held the release (and the app's answer to the click) back.

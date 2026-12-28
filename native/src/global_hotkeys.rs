@@ -23,8 +23,8 @@ mod windows;
 #[cfg(target_os = "linux")]
 mod x11;
 
+use crate::event::{Event, GlobalHotkeyAnswer, GlobalHotkeyPress};
 use crate::protocol::requests::GlobalHotkey as Request;
-use serde_json::{Value, json};
 use std::sync::Arc;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use swash::text::{Codepoint as _, Script};
@@ -32,7 +32,7 @@ use swash::text::{Codepoint as _, Script};
 use winit::keyboard::KeyCode;
 
 /// Where a thread's answers and presses go: the app's event queue.
-pub(crate) type Sink = Arc<dyn Fn(Value) + Send + Sync>;
+pub(crate) type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// Why a hotkey is not registered: the answer's `code`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,30 +79,45 @@ impl Failure {
 
 /// The `globalHotkey` answer to `request_id`: the hotkey is registered (with the keys a Wayland
 /// desktop bound it to), or why not.
-pub(crate) fn answer(request_id: &str, result: Result<Option<String>, Failure>) -> Value {
-    match result {
-        Ok(trigger) => {
-            let mut event = json!({"type":"globalHotkey", "requestId":request_id, "supported":true, "registered":true});
-            if let Some(trigger) = trigger {
-                event["trigger"] = trigger.into();
-            }
-            event
-        }
-        Err(Failure { code, message }) => json!({
-            "type":"globalHotkey", "requestId":request_id, "supported":code != Code::Unsupported,
-            "registered":false, "code":code.name(), "error":message,
-        }),
-    }
+pub(crate) fn answer(request_id: &str, result: Result<Option<String>, Failure>) -> Event {
+    let request_id = request_id.to_string();
+    Event::GlobalHotkey(match result {
+        Ok(trigger) => GlobalHotkeyAnswer {
+            code: None,
+            error: None,
+            registered: true,
+            request_id,
+            supported: true,
+            trigger,
+        },
+        Err(Failure { code, message }) => GlobalHotkeyAnswer {
+            code: Some(code.name()),
+            error: Some(message),
+            registered: false,
+            request_id,
+            supported: code != Code::Unsupported,
+            trigger: None,
+        },
+    })
 }
 
 /// The `globalHotkey` answer to an unregister: what it named holds no keys now.
-pub(crate) fn released(request_id: &str) -> Value {
-    json!({"type":"globalHotkey", "requestId":request_id, "supported":true, "registered":false})
+pub(crate) fn released(request_id: &str) -> Event {
+    Event::GlobalHotkey(GlobalHotkeyAnswer {
+        code: None,
+        error: None,
+        registered: false,
+        request_id: request_id.to_string(),
+        supported: true,
+        trigger: None,
+    })
 }
 
 /// A held hotkey was pressed.
-pub(crate) fn press(accelerator: &str) -> Value {
-    json!({"type":"globalHotkeyPress", "accelerator":accelerator})
+pub(crate) fn press(accelerator: &str) -> Event {
+    Event::GlobalHotkeyPress(GlobalHotkeyPress {
+        accelerator: accelerator.to_string(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -370,7 +385,7 @@ impl<G> Registry<G> {
     }
 
     /// Runs `job` with `grabs`: its answer.
-    pub(crate) fn run<S: Grabs<Grab = G>>(&mut self, grabs: &mut S, job: &Job) -> Value {
+    pub(crate) fn run<S: Grabs<Grab = G>>(&mut self, grabs: &mut S, job: &Job) -> Event {
         match job {
             Job::Register {
                 request_id,

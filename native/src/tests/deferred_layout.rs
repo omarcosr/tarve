@@ -244,16 +244,18 @@ fn a_document_style_table_gives_nodes_their_styles() {
     let document: crate::protocol::Document = serde_json::from_str(json).unwrap();
     crate::protocol::clear_style_table();
     let root = &document.root;
-    assert_eq!(root.style["background"], json!("#fff"));
-    assert_eq!(root.children[0].style["fontSize"], json!(14));
+    assert_eq!(root.style.to_json()["background"], json!("#fff"));
+    assert_eq!(root.children[0].style.to_json()["fontSize"], json!(14));
     // Equal styles are one (interned) whether written by index or inline.
-    assert!(std::sync::Arc::ptr_eq(
-        root.children[0].style.shared(),
-        root.children[1].style.shared()
+    assert!(crate::protocol::NodeStyle::ptr_eq(
+        &root.children[0].style,
+        &root.children[1].style
     ));
     assert_eq!(
-        root.children[0].extra().runs[0]["style"]["fontWeight"],
-        json!(700)
+        root.children[0].extra().runs.as_ref().unwrap()[0]
+            .style
+            .get(crate::protocol::StyleKey::FontWeight),
+        Some(&crate::protocol::StyleValue::Number(700.0))
     );
     // An index past the table is an error, not a default style.
     let bad = json.replace(r#""style":1"#, r#""style":7"#);

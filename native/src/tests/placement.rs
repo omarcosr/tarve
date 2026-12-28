@@ -83,11 +83,9 @@ fn placement_set_in_place_lays_out_as_a_patch() {
             .iter()
             .map(|(id, style)| {
                 let mut node = (*by_patch.entries[*id].node).clone();
-                let mut map = node.style.as_object().cloned().unwrap();
                 for (key, value) in style.as_object().unwrap() {
-                    map.insert(key.clone(), value.clone());
+                    crate::protocol::set_style_json(&mut node.style, key, value.clone());
                 }
-                node.style = crate::protocol::NodeStyle::new(serde_json::Value::Object(map));
                 node
             })
             .collect();
@@ -173,11 +171,9 @@ fn moved_absolute_boxes_land_where_a_full_layout_puts_them() {
             .iter()
             .map(|(id, style)| {
                 let mut node = (*laid_out.entries[id].node).clone();
-                let mut map = node.style.as_object().cloned().unwrap();
                 for (key, value) in style.as_object().unwrap() {
-                    map.insert(key.clone(), value.clone());
+                    crate::protocol::set_style_json(&mut node.style, key, value.clone());
                 }
-                node.style = crate::protocol::NodeStyle::new(serde_json::Value::Object(map));
                 node
             })
             .collect();

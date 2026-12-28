@@ -1,6 +1,6 @@
 import { join, resolve } from "node:path";
 import { hostBuildTarget, targetConfig, type BuildTarget } from "../packages/core/targets";
-import { nativeReleaseProfile } from "../packages/core/native-features";
+import { nativeReleaseProfile, orderNativeLink } from "../packages/core/native-features";
 import { assertNativeRuntimeCompatible, createNativeCompatibilityManifest } from "../packages/core/native-runtime";
 
 const root = resolve(import.meta.dir, "..");
@@ -66,14 +66,16 @@ export async function buildNative(release: boolean, features?: readonly string[]
     throw new Error("Rust Cargo is required to build the Tarve native runtime. Install the stable Rust toolchain from https://rustup.rs and retry.");
   }
   const env = { ...process.env };
+  const targetDirectory = join(root, features ? "native/target-variants" : "native/target");
   // Matches LSMinimumSystemVersion in the .app Info.plist (packages/core/macos-bundle.ts).
   if (config.platform === "darwin") env.MACOSX_DEPLOYMENT_TARGET ??= "11.0";
+  const order = release ? orderNativeLink(target, targetDirectory, env) : undefined;
   if (release && config.platform === "win32") {
     // Keep the CRT inside our DLL; no allocator ownership crosses the C ABI.
-    if (env.CARGO_ENCODED_RUSTFLAGS !== undefined) env.CARGO_ENCODED_RUSTFLAGS += "\u001f-Ctarget-feature=+crt-static";
-    else env.RUSTFLAGS = `${env.RUSTFLAGS ?? ""} -Ctarget-feature=+crt-static`.trim();
+    const flags = ["-Ctarget-feature=+crt-static", ...order ? ["-Clinker-flavor=msvc"] : []];
+    if (env.CARGO_ENCODED_RUSTFLAGS !== undefined) env.CARGO_ENCODED_RUSTFLAGS += flags.map(flag => `\u001f${flag}`).join("");
+    else env.RUSTFLAGS = `${env.RUSTFLAGS ?? ""} ${flags.join(" ")}`.trim();
   }
-  const targetDirectory = join(root, features ? "native/target-variants" : "native/target");
   const profile = release ? nativeReleaseProfile() : "dev";
   const cargo = Bun.spawn([
     cargoExecutable!, "build", "--locked", "--manifest-path", join(root, "native/Cargo.toml"),
@@ -81,5 +83,6 @@ export async function buildNative(release: boolean, features?: readonly string[]
     ...(features ? ["--no-default-features", "--features", ["mimalloc", "fxhash", ...features].join(",")] : []),
   ], { cwd: root, env, stdout: "inherit", stderr: "inherit" });
   if (await cargo.exited !== 0) throw new Error("Native build failed");
+  for (const line of order?.() ?? []) console.log(line);
   return join(targetDirectory, release ? profile : "debug", config.nativeName);
 }

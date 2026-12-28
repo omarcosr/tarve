@@ -457,7 +457,7 @@ pub(crate) fn attach(
         return Err("Expected a Win32 window handle".into());
     };
     let hwnd = handle.hwnd.get() as HWND;
-    // winit already made this an STA thread; this only makes sure.
+    // The shell's objects want an STA thread (winit's OLE comes after the first frame).
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let widget = Box::new(Widget {
         columns: columns as i32,

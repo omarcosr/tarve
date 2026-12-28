@@ -134,6 +134,40 @@ impl HighlightKind {
             Self::Invalid => "invalid",
         }
     }
+
+    /// Every kind, in declaration order: `kind as usize` is its index.
+    pub const ALL: [Self; 25] = [
+        Self::Comment,
+        Self::Keyword,
+        Self::String,
+        Self::StringSpecial,
+        Self::Escape,
+        Self::Number,
+        Self::Boolean,
+        Self::Type,
+        Self::TypeBuiltin,
+        Self::Constructor,
+        Self::Function,
+        Self::FunctionBuiltin,
+        Self::Macro,
+        Self::Property,
+        Self::Constant,
+        Self::Variable,
+        Self::VariableSpecial,
+        Self::Parameter,
+        Self::Operator,
+        Self::Punctuation,
+        Self::Tag,
+        Self::Attribute,
+        Self::Label,
+        Self::Embedded,
+        Self::Invalid,
+    ];
+
+    /// The kind `key` names.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.key() == key)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

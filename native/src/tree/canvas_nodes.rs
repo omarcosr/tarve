@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 
 use super::offscreen::BitmapImage;
 use super::*;
+#[cfg(feature = "rust-host")]
+use crate::canvas::typed::CanvasDrawing;
 use crate::canvas::{Bitmap, CanvasImage, CanvasList, Rasterizer, Shaper};
 use crate::protocol::{CanvasImageSource, CanvasPayload};
 use swash::scale::ScaleContext;
@@ -121,10 +123,8 @@ fn source(image: &CanvasImageSource) -> Result<Source, String> {
             image_node(&|node| node.extra_mut().image = Some(image.clone()))
         }
         CanvasImageSource::Canvas { canvas } => Source::Canvas(canvas.clone()),
-        CanvasImageSource::Bitmap { bitmap } => {
-            bitmap.image()?;
-            Source::Bitmap(bitmap.clone())
-        }
+        // Its pixels as the store holds them now: the handle may go once the command is read.
+        CanvasImageSource::Bitmap { bitmap } => Source::Bitmap(bitmap.resolved()?),
     })
 }
 
@@ -155,8 +155,33 @@ impl Tree {
         self.add_canvas_list(id, payload)
     }
 
+    /// A Rust app's `app.canvas(id)`: a drawing the canvas `id` draws on its bitmap, as a list.
+    #[cfg(feature = "rust-host")]
+    pub(crate) fn set_canvas_drawing(
+        &mut self,
+        id: &str,
+        drawing: CanvasDrawing,
+    ) -> Result<(), String> {
+        match self.entries.get(id) {
+            Some(entry) if entry.node.kind == NodeKind::Canvas => {}
+            _ => return Err(format!("No <canvas> with id '{id}'")),
+        }
+        let (list, images) = CanvasList::typed(drawing)?;
+        if list.image_count > images.len() {
+            return Err("its drawing draws an image it does not name".into());
+        }
+        let sources = images.iter().map(source).collect::<Result<_, _>>()?;
+        self.add_list(id, list, sources);
+        Ok(())
+    }
+
     fn add_canvas_list(&mut self, id: &str, payload: &CanvasPayload) -> Result<(), String> {
         let (list, sources) = list_of(payload)?;
+        self.add_list(id, list, sources);
+        Ok(())
+    }
+
+    fn add_list(&mut self, id: &str, list: CanvasList, sources: Vec<Source>) {
         if let Some(rect) = list.reveal {
             self.canvases
                 .reveals
@@ -185,7 +210,6 @@ impl Tree {
         }
         entry.pending.push_back(Pending { list, sources });
         self.draw_canvas_lists(id);
-        Ok(())
     }
 
     /// Puts the images a canvas draws into the cache.
@@ -346,8 +370,8 @@ impl Tree {
                 continue;
             }
             // The bitmap fills the content box (`paint_canvas`).
-            let pad = entry.node.insets("padding");
-            let border = entry.node.insets("borderWidth");
+            let pad = entry.node.insets(StyleKey::Padding);
+            let border = entry.node.insets(StyleKey::BorderWidth);
             let x0 = shown.x0 + f64::from(pad[3] + border[3]);
             let y0 = shown.y0 + f64::from(pad[0] + border[0]);
             let scale_x = (shown.x1 - f64::from(pad[1] + border[1]) - x0) / f64::from(width);
@@ -406,8 +430,8 @@ impl Tree {
         else {
             return;
         };
-        let pad = node.insets("padding");
-        let border = node.insets("borderWidth");
+        let pad = node.insets(StyleKey::Padding);
+        let border = node.insets(StyleKey::BorderWidth);
         let x0 = rect.x0 + f64::from(pad[3] + border[3]);
         let y0 = rect.y0 + f64::from(pad[0] + border[0]);
         let x1 = rect.x1 - f64::from(pad[1] + border[1]);
@@ -445,6 +469,21 @@ impl Tree {
             .get(id)
             .ok_or_else(|| format!("No <canvas> with id '{id}'"))?;
         entry.bitmap.read(x, y, width, height)
+    }
+
+    /// A Rust app's snapshot of the `<canvas>` `id` (its lists so far drawn first) into the
+    /// reserved image `image` (`offscreen::reserve`): `createPattern` of it, an `OffscreenCanvas`
+    /// drawing it. Without such a canvas the image is transparent, of no size.
+    #[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+    pub(crate) fn snapshot_canvas(&mut self, id: &str, image: u32) -> Result<(), String> {
+        self.draw_canvas_lists(id);
+        let Some(entry) = self.canvases.entries.get_mut(id) else {
+            super::offscreen::fill(image, None, 0, 0);
+            return Err(format!("No <canvas> with id '{id}'"));
+        };
+        let (width, height) = entry.bitmap.size();
+        super::offscreen::fill(image, entry.bitmap.picture().cloned(), width, height);
+        Ok(())
     }
 
     #[cfg(test)]

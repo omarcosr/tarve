@@ -3,7 +3,6 @@
 //! the window's thread, the update is applied, its frame starts, is presented, and the next
 //! vblank (when the compositor latches it, on Windows) comes.
 use crate::stats::Samples;
-use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 /// An input still waiting for its answer, or a stray one: after this its timing is dropped.
@@ -115,19 +114,19 @@ impl InputLatency {
         self.updates.push(f64::from(pending.updates));
     }
 
-    pub(crate) fn summary(&self) -> Value {
-        json!({
-            "wake": self.wake.summary(),
-            "js": self.js.summary(),
-            "apply": self.apply.summary(),
-            "toFrame": self.to_frame.summary(),
-            "frame": self.frame.summary(),
-            "toVblank": self.to_vblank.summary(),
-            "total": self.total.summary(),
-            "updates": self.updates.summary(),
-            "earlyFrames": self.early_frames,
-            "unframed": self.unframed,
-        })
+    pub(crate) fn summary(&self) -> crate::event::InputLatency {
+        crate::event::InputLatency {
+            apply: self.apply.summary(),
+            early_frames: self.early_frames,
+            frame: self.frame.summary(),
+            js: self.js.summary(),
+            to_frame: self.to_frame.summary(),
+            to_vblank: self.to_vblank.summary(),
+            total: self.total.summary(),
+            unframed: self.unframed,
+            updates: self.updates.summary(),
+            wake: self.wake.summary(),
+        }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -181,9 +180,9 @@ mod tests {
         latency.frame_started(Instant::now());
         latency.presented();
         let summary = latency.summary();
-        assert_eq!(summary["total"]["count"], 0);
-        assert_eq!(summary["unframed"], 1);
-        assert_eq!(summary["earlyFrames"], 0);
+        assert_eq!(summary.total.count, 0);
+        assert_eq!(summary.unframed, 1);
+        assert_eq!(summary.early_frames, 0);
     }
 
     #[test]
@@ -194,7 +193,7 @@ mod tests {
         latency.frame_started(Instant::now());
         latency.presented();
         let summary = latency.summary();
-        assert_eq!(summary["total"]["count"], 1);
-        assert_eq!(summary["unframed"], 0);
+        assert_eq!(summary.total.count, 1);
+        assert_eq!(summary.unframed, 0);
     }
 }

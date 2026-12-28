@@ -22,7 +22,8 @@ fn recording() -> (Target, Recording) {
     let target = Target {
         tell: Box::new({
             let told = told.clone();
-            move |event| {
+            move |event: crate::event::Event| {
+                let event: Value = serde_json::from_slice(&event.to_json()).unwrap();
                 told.lock().unwrap().push(event.clone());
                 let _ = sender.lock().unwrap().send(event);
             }

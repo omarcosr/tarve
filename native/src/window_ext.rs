@@ -145,7 +145,7 @@ enum AppBarChange {
 #[cfg(target_os = "windows")]
 impl AppBarChange {
     /// The `appBarChange` event.
-    fn event(self) -> serde_json::Value {
+    fn event(self) -> crate::event::Event {
         let change = match self {
             AppBarChange::FullscreenOpen => "fullscreenOpen",
             AppBarChange::FullscreenClose => "fullscreenClose",
@@ -154,12 +154,12 @@ impl AppBarChange {
             AppBarChange::ArrangeStart => "arrangeStart",
             AppBarChange::ArrangeEnd => "arrangeEnd",
         };
-        serde_json::json!({"type": "appBarChange", "change": change})
+        crate::event::Event::AppBarChange(crate::event::AppBarNotice { change })
     }
 }
 
 /// Takes an AppBar's `appBarChange` events, on the window's thread.
-pub(crate) type AppBarListener = std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+pub(crate) type AppBarListener = std::sync::Arc<dyn Fn(crate::event::Event) + Send + Sync>;
 
 /// Sends an AppBar message to the shell: [`system_shell`] (tests pass a stand-in shell).
 #[cfg(target_os = "windows")]
@@ -404,9 +404,10 @@ fn undock_app_bar(hwnd: usize) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub(crate) fn taskbar_state(
     window: Option<&Window>,
+    request_id: String,
     auto_hide: Option<bool>,
     always_on_top: Option<bool>,
-    answered: impl FnOnce(serde_json::Value) + Send + 'static,
+    answered: impl FnOnce(crate::event::Event) + Send + 'static,
 ) {
     let hwnd = window.and_then(hwnd).map_or(0, |hwnd| hwnd as usize);
     taskbar_state::request(
@@ -414,16 +415,19 @@ pub(crate) fn taskbar_state(
         hwnd,
         [auto_hide, always_on_top],
         move |state| {
-            answered(match state {
-                Ok(state) => serde_json::json!({
-                    "type": "taskbarState", "supported": true,
-                    "autoHide": state.auto_hide, "alwaysOnTop": state.always_on_top,
-                }),
-                Err(message) => serde_json::json!({
-                    "type": "taskbarState", "supported": true,
-                    "autoHide": false, "alwaysOnTop": false, "error": message,
-                }),
-            })
+            let (auto_hide, always_on_top, error) = match state {
+                Ok(state) => (state.auto_hide, state.always_on_top, None),
+                Err(message) => (false, false, Some(message)),
+            };
+            answered(crate::event::Event::TaskbarState(
+                crate::event::TaskbarStateAnswer {
+                    always_on_top,
+                    auto_hide,
+                    error,
+                    request_id,
+                    supported: true,
+                },
+            ));
         },
     );
 }
@@ -431,14 +435,20 @@ pub(crate) fn taskbar_state(
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn taskbar_state(
     _: Option<&Window>,
+    request_id: String,
     _: Option<bool>,
     _: Option<bool>,
-    answered: impl FnOnce(serde_json::Value) + Send + 'static,
+    answered: impl FnOnce(crate::event::Event) + Send + 'static,
 ) {
-    answered(serde_json::json!({
-        "type": "taskbarState", "supported": false, "autoHide": false, "alwaysOnTop": false,
-        "error": "the taskbar state is supported on Windows only",
-    }));
+    answered(crate::event::Event::TaskbarState(
+        crate::event::TaskbarStateAnswer {
+            always_on_top: false,
+            auto_hide: false,
+            error: Some("the taskbar state is supported on Windows only".into()),
+            request_id,
+            supported: false,
+        },
+    ));
 }
 
 /// `setBounds` on a docked AppBar (`None` for other windows): the bounds (physical px, or logical

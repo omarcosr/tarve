@@ -152,4 +152,42 @@ describe("product version policy", () => {
     }
     expect(workspaces["packages/svelte"].dependencies).toEqual({ svelte: "^5.0.0" });
   });
+
+  test("the Rust crates and create-tarve's rust template tag carry the product version", async () => {
+    const root = await fixture();
+    for (const member of ["tarve", "tarve-macros", "parity"]) await mkdir(join(root, "rust", member), { recursive: true });
+    await mkdir(join(root, "packages/create-tarve/templates/rust"), { recursive: true });
+    await Bun.write(join(root, "rust/Cargo.toml"), '[workspace]\nresolver = "3"\nmembers = ["tarve", "tarve-macros", "parity"]\n\n[workspace.package]\nversion = "1.2.2"\nedition = "2024"\n\n[workspace.dependencies]\ntarve = { path = "tarve", version = "9.9.9" }\n');
+    await Bun.write(join(root, "rust/tarve/Cargo.toml"), '[package]\nname = "tarve"\nversion.workspace = true\n');
+    await Bun.write(join(root, "rust/tarve-macros/Cargo.toml"), '[package]\nname = "tarve-macros"\nversion.workspace = true\n');
+    // A member with a version of its own keeps it.
+    await Bun.write(join(root, "rust/parity/Cargo.toml"), '[package]\nname = "tarve-parity"\nversion = "0.0.1"\n');
+    await Bun.write(join(root, "rust/Cargo.lock"), 'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n\n[[package]]\nname = "tarve"\nversion = "1.2.2"\n\n[[package]]\nname = "tarve-macros"\nversion = "1.2.3"\n\n[[package]]\nname = "tarve-parity"\nversion = "0.0.1"\n\n[[package]]\nname = "tarve_native"\nversion = "1.2.1"\n');
+    const template = join(root, "packages/create-tarve/templates/rust/template.json");
+    await Bun.write(template, `${JSON.stringify({ name: "Rust", crates: { git: "https://github.com/omarcosr/tarve", tag: "v1.2.0", withoutCratesThrough: "0.17.3" }, patches: ["taffy"] }, null, 2)}\n`);
+    const drifted = await readProductVersions(root);
+    expect(() => assertVersionsSynchronized(drifted)).toThrow(/^Product version drift: root=1\.2\.3; rust:workspace=1\.2\.2; rustLock:tarve_native=1\.2\.1; rustLock:tarve=1\.2\.2; template:rust=1\.2\.0; template:rustLock=no copy of rust\/Cargo\.lock$/);
+    const templateLock = join(root, "packages/create-tarve/templates/rust/Cargo.lock");
+    await Bun.write(templateLock, "version = 4\n");
+    expect((await readProductVersions(root))["template:rustLock"]).toBe("differs from rust/Cargo.lock");
+    await setProductVersion(root, "1.3.0");
+    expect(assertVersionsSynchronized(await readProductVersions(root))).toBe("1.3.0");
+    const workspace = await Bun.file(join(root, "rust/Cargo.toml")).text();
+    expect(workspace).toContain('[workspace.package]\nversion = "1.3.0"\n');
+    expect(workspace).toContain('tarve = { path = "tarve", version = "9.9.9" }');
+    const lock = await Bun.file(join(root, "rust/Cargo.lock")).text();
+    for (const [crate, version] of [["tarve", "1.3.0"], ["tarve-macros", "1.3.0"], ["tarve_native", "1.3.0"], ["tarve-parity", "0.0.1"], ["serde", "1.0.0"]]) {
+      expect(lock).toContain(`name = "${crate}"\nversion = "${version}"`);
+    }
+    expect((await Bun.file(template).json()).crates).toEqual({ git: "https://github.com/omarcosr/tarve", tag: "v1.3.0", withoutCratesThrough: "0.17.3" });
+    // What create-tarve writes into an app made from the release: rust/Cargo.lock as it is now.
+    expect(await Bun.file(templateLock).text()).toBe(lock);
+    expect(await Bun.file(join(root, "native/Cargo.toml")).text()).toContain('name = "tarve_native"\nversion = "1.3.0"');
+  });
+
+  test("this repository's Rust crates and template tag are at the product version", async () => {
+    const state = await readProductVersions(join(import.meta.dir, ".."));
+    expect(Object.keys(state).filter(key => /^(rust|rustLock|template):/.test(key)).sort()).toEqual(expect.arrayContaining(["rust:workspace", "rustLock:tarve", "rustLock:tarve_native", "template:rust", "template:rustLock"]));
+    for (const key of ["rust:workspace", "rustLock:tarve", "rustLock:tarve_native", "template:rust", "template:rustLock", "native"] as const) expect([key, state[key]]).toEqual([key, state.root]);
+  });
 });

@@ -14,10 +14,10 @@
 //! Requests run on a few worker threads (`POOL`), as the Shell, D-Bus and the disk take their
 //! time; each answer goes to the app's events. Paths are made absolute here (`absolute`), so
 //! every host's spelling of one reaches the system the same.
+pub(crate) use crate::event::Directories;
+use crate::event::{DirectoriesAnswer, Event, FileIconAnswer, RequestAnswer};
 use crate::protocol::requests::{FileIcon, FilePath};
 use crate::runtime::EventSink;
-use serde::Serialize;
-use serde_json::{Value, json};
 
 #[cfg(target_os = "linux")]
 mod directories;
@@ -52,47 +52,67 @@ pub(crate) enum IconTarget {
     Extension(String),
 }
 
-/// The user's directories: the home and temp ones, the user folders (absent where the system has
-/// none set) and the bases of app settings (`config`), data and caches.
-#[derive(Debug, Default, PartialEq, Serialize)]
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", test)),
-    allow(dead_code)
-)]
-pub(crate) struct Directories {
-    pub home: String,
-    pub temp: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub documents: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub downloads: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub desktop: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pictures: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub music: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub videos: Option<String>,
-    pub config: String,
-    pub data: String,
-    pub cache: String,
-}
-
 const UNSUPPORTED: &str = "not available on this platform";
 
+/// A request: its name and its answer's event.
+#[derive(Clone, Copy)]
+struct Kind {
+    name: &'static str,
+    event: fn(RequestAnswer) -> Event,
+}
+
+const SHOW_IN_FOLDER: Kind = Kind {
+    name: "showInFolder",
+    event: Event::ShowInFolder,
+};
+
+const MOVE_TO_TRASH: Kind = Kind {
+    name: "moveToTrash",
+    event: Event::MoveToTrash,
+};
+
+const FILE_ICON: Kind = Kind {
+    name: "fileIcon",
+    event: file_icon_failed,
+};
+
+const STANDARD_DIRECTORIES: Kind = Kind {
+    name: "standardDirectories",
+    event: directories_failed,
+};
+
+fn file_icon_failed(answer: RequestAnswer) -> Event {
+    Event::FileIcon(FileIconAnswer {
+        error: answer.error,
+        height: None,
+        request_id: answer.request_id,
+        rgba: None,
+        supported: answer.supported,
+        width: None,
+    })
+}
+
+fn directories_failed(answer: RequestAnswer) -> Event {
+    Event::StandardDirectories(Box::new(DirectoriesAnswer {
+        directories: None,
+        error: answer.error,
+        request_id: answer.request_id,
+        supported: answer.supported,
+    }))
+}
+
 /// `{ type, requestId, supported }` with `error` for a failure.
-fn answer(kind: &str, id: &str, result: Result<(), &Failure>) -> Value {
-    let mut event = json!({"type":kind, "requestId":id, "supported":true});
-    match result {
-        Ok(()) => {}
-        Err(Failure::Unsupported) => {
-            event["supported"] = json!(false);
-            event["error"] = json!(format!("{kind} is {UNSUPPORTED}"));
-        }
-        Err(Failure::Failed(message)) => event["error"] = json!(message),
-    }
-    event
+fn answer(kind: Kind, id: &str, result: Result<(), &Failure>) -> Event {
+    let (supported, error) = match result {
+        Ok(()) => (true, None),
+        Err(Failure::Unsupported) => (false, Some(format!("{} is {UNSUPPORTED}", kind.name))),
+        Err(Failure::Failed(message)) => (true, Some(message.clone())),
+    };
+    (kind.event)(RequestAnswer {
+        error,
+        request_id: id.to_string(),
+        supported,
+    })
 }
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
@@ -183,15 +203,15 @@ static POOL: Pool = Pool::new("tarve-files", 4);
 
 /// Runs `work` on the pool and pushes what it answers to the `kind` request `id`.
 fn spawn(
-    kind: &'static str,
+    kind: Kind,
     id: String,
     events: EventSink,
-    work: impl FnOnce(&str, &EventSink) -> Value + Send + 'static,
+    work: impl FnOnce(&str) -> Event + Send + 'static,
 ) {
     let sink = events.clone();
     let request = id.clone();
-    if let Err(error) = POOL.run(Box::new(move || sink.push(work(&request, &sink)))) {
-        let failure = Failure::Failed(format!("{kind}: could not start a thread: {error}"));
+    if let Err(error) = POOL.run(Box::new(move || sink.push(work(&request)))) {
+        let failure = Failure::Failed(format!("{}: could not start a thread: {error}", kind.name));
         events.push(answer(kind, &id, Err(&failure)));
     }
 }
@@ -248,18 +268,18 @@ fn existing(path: &str) -> Result<std::path::PathBuf, Failure> {
 /// Opens the system file manager on the folder holding `path`, with `path` selected.
 pub(crate) fn show_in_folder(request: FilePath, events: EventSink) {
     let FilePath { request_id, path } = request;
-    spawn("showInFolder", request_id, events, move |id, _| {
+    spawn(SHOW_IN_FOLDER, request_id, events, move |id| {
         let result = existing(&path).and_then(|path| platform_show_in_folder(&path));
-        answer("showInFolder", id, result.as_ref().map(|_| ()))
+        answer(SHOW_IN_FOLDER, id, result.as_ref().map(|_| ()))
     });
 }
 
 /// Moves `path` to the trash (the Recycle Bin), where the user can restore it.
 pub(crate) fn move_to_trash(request: FilePath, events: EventSink) {
     let FilePath { request_id, path } = request;
-    spawn("moveToTrash", request_id, events, move |id, _| {
+    spawn(MOVE_TO_TRASH, request_id, events, move |id| {
         let result = existing(&path).and_then(|path| platform_trash(&path));
-        answer("moveToTrash", id, result.as_ref().map(|_| ()))
+        answer(MOVE_TO_TRASH, id, result.as_ref().map(|_| ()))
     });
 }
 
@@ -291,12 +311,18 @@ fn icon_target(request: &FileIcon) -> Result<IconTarget, Failure> {
 /// The icon of a file or file type, `size` px square.
 pub(crate) fn file_icon(request: FileIcon, events: EventSink) {
     let id = request.request_id.clone();
-    spawn("fileIcon", id, events, move |id, sink| {
+    spawn(FILE_ICON, id, events, move |id| {
         let size = request.size.clamp(1, MAX_ICON_SIZE);
         match icon_target(&request).and_then(|target| platform_icon(&target, size)) {
-            Ok(icon) => json!({"type":"fileIcon", "requestId":id, "supported":true,
-                "width":icon.size, "height":icon.size, "rgba":sink.bytes_value(&icon.rgba)}),
-            Err(failure) => answer("fileIcon", id, Err(&failure)),
+            Ok(icon) => Event::FileIcon(FileIconAnswer {
+                error: None,
+                height: Some(icon.size),
+                request_id: id.to_string(),
+                rgba: Some(icon.rgba.into()),
+                supported: true,
+                width: Some(icon.size),
+            }),
+            Err(failure) => answer(FILE_ICON, id, Err(&failure)),
         }
     });
 }
@@ -304,13 +330,17 @@ pub(crate) fn file_icon(request: FileIcon, events: EventSink) {
 /// The user's standard directories.
 pub(crate) fn standard_directories(request_id: String, events: EventSink) {
     spawn(
-        "standardDirectories",
+        STANDARD_DIRECTORIES,
         request_id,
         events,
-        move |id, _| match platform_directories() {
-            Ok(directories) => json!({"type":"standardDirectories", "requestId":id,
-                "supported":true, "directories":directories}),
-            Err(failure) => answer("standardDirectories", id, Err(&failure)),
+        move |id| match platform_directories() {
+            Ok(directories) => Event::StandardDirectories(Box::new(DirectoriesAnswer {
+                directories: Some(directories),
+                error: None,
+                request_id: id.to_string(),
+                supported: true,
+            })),
+            Err(failure) => answer(STANDARD_DIRECTORIES, id, Err(&failure)),
         },
     );
 }
@@ -444,6 +474,7 @@ pub(crate) fn escape_path(path: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use crate::protocol::Command;
+    use serde_json::json;
 
     #[test]
     fn file_commands_parse() {
@@ -613,16 +644,16 @@ mod tests {
     #[test]
     fn answers_have_one_shape() {
         assert_eq!(
-            answer("moveToTrash", "r", Ok(())),
+            answer(MOVE_TO_TRASH, "r", Ok(())),
             json!({"type":"moveToTrash", "requestId":"r", "supported":true})
         );
         assert_eq!(
-            answer("showInFolder", "r", Err(&Failure::Unsupported)),
+            answer(SHOW_IN_FOLDER, "r", Err(&Failure::Unsupported)),
             json!({"type":"showInFolder", "requestId":"r", "supported":false,
                 "error":"showInFolder is not available on this platform"})
         );
         assert_eq!(
-            answer("fileIcon", "r", Err(&Failure::Failed("no".into()))),
+            answer(FILE_ICON, "r", Err(&Failure::Failed("no".into()))),
             json!({"type":"fileIcon", "requestId":"r", "supported":true, "error":"no"})
         );
         let directories = Directories {

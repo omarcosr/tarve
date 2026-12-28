@@ -12,7 +12,7 @@
  * runtime cannot be loaded twice in one.
  * The app's console (logcat tag `tarve`) and crashes print here.
  */
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -389,6 +389,52 @@ function adbPath(): string {
   return "adb";
 }
 
+/** adb (the SDK's, else PATH's) on the device `device` picks (adbDeviceArgs). */
+export function adbOn(device: string | undefined): { executable: string; device: string[]; adb: Adb } {
+  const executable = adbPath();
+  const selection = adbDeviceArgs(device);
+  const adb: Adb = (...args: string[]) => new Promise<string>((resolveOutput, reject) => {
+    execFile(executable, [...selection, ...args], { maxBuffer: 16 << 20 }, (error, stdout, stderr) => {
+      if (error) reject(new Error(`adb ${args.join(" ")}: ${(stderr || stdout || error.message).trim()}`));
+      else resolveOutput(stdout);
+    });
+  });
+  return { executable, device: selection, adb };
+}
+
+/** The device's ABI (`ro.product.cpu.abi`), or an error that says how to get a device. */
+export async function deviceAbi(adb: Adb): Promise<string> {
+  return (await adb("shell", "getprop", "ro.product.cpu.abi").catch(error => {
+    throw new Error(`${message(error)}\nConnect a device or start an emulator; with several, pick one with --device <serial> or ANDROID_SERIAL (adb devices).`);
+  })).trim();
+}
+
+/**
+ * Installs `apk` (replacing an installed build) and follows the app's logcat lines (logcatArgs)
+ * from now on, each to `line`: its own once its uid is known, every app's `tarve` lines on
+ * Android 8, whose logcat has no --uid. No `logcat -c`, which would clear the device's log for
+ * everyone else.
+ */
+export async function installAndFollow(on: ReturnType<typeof adbOn>, apk: string, packageName: string, line: (text: string) => void): Promise<ChildProcess> {
+  const { adb } = on;
+  await adb("install", "-r", apk).catch(error => {
+    throw new Error(`${message(error)}${/INCOMPATIBLE|SIGNATURE/.test(message(error)) ? `\nAn APK signed with another key is installed: adb uninstall ${packageName}` : ""}`);
+  });
+  const uid = packageUid(await adb("shell", "pm", "list", "packages", "-U", packageName), packageName);
+  const from = `${(await adb("shell", "date", "+%s")).trim()}.000`;
+  const start = (filter: boolean) => {
+    const child = spawn(on.executable, [...on.device, "logcat", "-T", from, ...logcatArgs(filter ? uid : undefined)], { stdio: ["ignore", "pipe", "pipe"] });
+    createInterface({ input: child.stdout! }).on("line", raw => line(raw.replace(/\r+$/, "")));
+    return child;
+  };
+  let logcat = start(uid !== undefined);
+  if (uid !== undefined && await new Promise(done => { logcat.once("exit", () => done(true)); setTimeout(() => done(false), 1500); })) {
+    logcat = start(false);
+  }
+  logcat.stderr!.pipe(process.stderr);
+  return logcat;
+}
+
 const since = (start: number) => `${Math.round(performance.now() - start)} ms`;
 const digest = (path: string) => createHash("sha1").update(readFileSync(path)).digest("hex");
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -396,17 +442,9 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 export async function devAndroid(options: AndroidDevOptions): Promise<number> {
   const go = isGoApp(options.entrypoint);
   if (!go && !/\.[cm]?[jt]sx?$/i.test(options.entrypoint)) throw new Error("tarve dev --target android needs a JS/TS app entry or a Go app (its main package directory or a .go file).");
-  const adbExecutable = adbPath();
-  const device = adbDeviceArgs(options.device);
-  const adb: Adb = (...args: string[]) => new Promise<string>((resolveOutput, reject) => {
-    execFile(adbExecutable, [...device, ...args], { maxBuffer: 16 << 20 }, (error, stdout, stderr) => {
-      if (error) reject(new Error(`adb ${args.join(" ")}: ${(stderr || stdout || error.message).trim()}`));
-      else resolveOutput(stdout);
-    });
-  });
-  const abi = await adb("shell", "getprop", "ro.product.cpu.abi").catch(error => {
-    throw new Error(`${message(error)}\nConnect a device or start an emulator; with several, pick one with --device <serial> or ANDROID_SERIAL (adb devices).`);
-  });
+  const on = adbOn(options.device);
+  const { adb } = on;
+  const abi = await deviceAbi(adb);
   const target = devTarget(options.target, abi);
   const { metadata, define } = buildMetadata(options.entrypoint, metadataOverrides(options as BuildOptions));
   const packageName = androidPackageName(metadata.appId, metadata.name);
@@ -418,7 +456,7 @@ export async function devAndroid(options: AndroidDevOptions): Promise<number> {
     // A Go app loads no JavaScript plugins (buildAndroid), and its library is built for the device's ABI.
     const pluginNatives = go ? [] : androidPluginNatives(options.entrypoint, abisOf(target));
     const plugins = pluginNatives.map(planned => planned.embed);
-    const goAbi = abisOf(target).find(candidate => candidate === abi.trim()) ?? abisOf(target)[0]!;
+    const goAbi = abisOf(target).find(candidate => candidate === abi) ?? abisOf(target)[0]!;
     const goLibrary = join(temporary, "dev", "libtarveapp.so");
     const root = go ? goWatchRoot(options.entrypoint) : watchRoot(options.entrypoint);
     // A Go app's build inputs; until the go command lists them, any Go source under the root may be one.
@@ -457,35 +495,17 @@ export async function devAndroid(options: AndroidDevOptions): Promise<number> {
     const apk = await buildAndroid({ ...options, target, format: "apk", dev: true, bundled: first, goLibraries: go ? { [goAbi]: goLibrary } : undefined, pluginNatives, outfile: options.outfile ?? join(temporary, "dev.apk") });
     console.log(`tarve dev: built ${packageName} for ${target} (${since(start)})`);
     start = performance.now();
-    await adb("install", "-r", apk).catch(error => {
-      throw new Error(`${message(error)}${/INCOMPATIBLE|SIGNATURE/.test(message(error)) ? `\nAn APK signed with another key is installed: adb uninstall ${packageName}` : ""}`);
+    let savedAt: number | undefined;
+    const logcat = await installAndFollow(on, apk, packageName, line => {
+      console.log(line);
+      if (savedAt !== undefined && line.includes(go ? RELOADED_GO_LINE : RELOADED_LINE)) {
+        console.log(`tarve dev: reloaded ${since(savedAt)} after the save`);
+        savedAt = undefined;
+      }
     });
     console.log(`tarve dev: installed (${since(start)})`);
     // A bundle pushed in an earlier session must not shadow the fresh APK.
     await adb("shell", "rm", "-rf", paths.directory);
-    // This app's lines (--uid: other apps log under `tarve` too) from now on; no `logcat -c`,
-    // which would clear the device's log for everyone else.
-    const uid = packageUid(await adb("shell", "pm", "list", "packages", "-U", packageName), packageName);
-    const since0 = `${(await adb("shell", "date", "+%s")).trim()}.000`;
-    let savedAt: number | undefined;
-    const startLogcat = (filter: boolean) => {
-      const child = spawn(adbExecutable, [...device, "logcat", "-T", since0, ...logcatArgs(filter ? uid : undefined)], { stdio: ["ignore", "pipe", "pipe"] });
-      createInterface({ input: child.stdout! }).on("line", raw => {
-        const line = raw.replace(/\r+$/, "");
-        console.log(line);
-        if (savedAt !== undefined && line.includes(go ? RELOADED_GO_LINE : RELOADED_LINE)) {
-          console.log(`tarve dev: reloaded ${since(savedAt)} after the save`);
-          savedAt = undefined;
-        }
-      });
-      return child;
-    };
-    let logcat = startLogcat(uid !== undefined);
-    // Android 8 logcat has no --uid: every app's `tarve` lines then.
-    if (uid !== undefined && await new Promise(done => { logcat.once("exit", () => done(true)); setTimeout(() => done(false), 1500); })) {
-      logcat = startLogcat(false);
-    }
-    logcat.stderr!.pipe(process.stderr);
     await adb("shell", "am", "start", "-n", activity);
     await listed;
 

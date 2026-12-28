@@ -1,0 +1,48 @@
+# Parity of the Rust runtime with the TypeScript one: every fixture of rust/parity/fixtures rendered
+# headless through `tarve` and compared with what @tarve/core compiles the same markup to.
+#   bun rust/parity/generate.ts                         (first: writes what it compiles; until then its
+#       tests are ignored)
+#   cargo test -p tarve-parity                          (needs bun: it runs rust/parity/dump.tsx and compare.ts)
+#   TARVE_PARITY_FIXTURES=Button,div cargo test -p tarve-parity   (compiles and compares only those fixtures)
+#   cargo run -p tarve-parity --bin tarve-surface       (what rust/parity/coverage.ts reads)
+#   TARVE_PARITY_FIXTURES=Button cargo test -p tarve-parity --features reactive --test reactive
+#       (every value prop bound to a signal follows it; see tests/reactive.rs)
+#   TARVE_PARITY_MATRIX=1 TARVE_PARITY_FIXTURES=div cargo test -p tarve-parity --features reactive
+#       (the style and class matrix instead of the fixtures: every style key, host key and class
+#       family on the target, one instance each; see build.rs)
+#   TARVE_PARITY_EVENTS=1 TARVE_PARITY_FIXTURES=Input,rows cargo test -p tarve-parity --test parity
+#       (the event check instead: each component driven with events, its nodes, focus and documents
+#       followed step by step; see rust/parity/lib/events.ts)
+#   powershell -File rust/parity/run/full-run.ps1      (all four on a frozen copy of this checkout, one table: see its header)
+[package]
+name = "tarve-parity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+tarve = { workspace = true, features = ["testing", "updates"] }
+serde_json = "1"
+
+[[bin]]
+name = "tarve-surface"
+path = "src/bin/surface.rs"
+
+[features]
+# The reactive check (tests/reactive.rs): its cases compile only when asked, so that the parity
+# test's build stays as it was.
+reactive = []
+# Its absent -> value -> absent cases: they need `tarve::Prop::maybe` (src/adapter.rs).
+absent = ["reactive"]
+
+[[test]]
+name = "parity"
+path = "tests/parity.rs"
+harness = true
+
+[[test]]
+name = "reactive"
+path = "tests/reactive.rs"
+required-features = ["reactive"]

@@ -257,7 +257,7 @@ async fn follow_properties<R, Fut>(
 ) -> zbus::Result<()>
 where
     R: Fn(PropertiesProxy<'static>) -> Fut,
-    Fut: Future<Output = serde_json::Value>,
+    Fut: Future<Output = crate::event::Event>,
 {
     let system = zbus::Connection::system().await?;
     let proxy = properties(&system, destination, path).await?;

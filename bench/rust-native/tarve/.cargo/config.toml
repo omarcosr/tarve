@@ -1,0 +1,4 @@
+# The C runtime inside the executable on Windows (no vcruntime DLL beside it), as in Tarve's own
+# runtime library and create-tarve's Rust template.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

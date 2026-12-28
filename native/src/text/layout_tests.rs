@@ -349,7 +349,8 @@ const WRAPPING: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa
 fn hovering_other_text_keeps_the_caret_at_a_soft_wrapped_line_end() {
     let mut link = label("Open the docs", json!({"fontSize": 16}));
     link.id = "para".into();
-    link.extra_mut().runs = json!([{"start": 0, "end": 4, "style": {}, "id": "open"}]);
+    link.extra_mut().runs =
+        crate::protocol::runs_from_json(json!([{"start": 0, "end": 4, "style": {}, "id": "open"}]));
     let mut tree = wrapped_textarea(WRAPPING, vec![link]);
     tree.key("End");
     let end = tree.ime_cursor_area().unwrap();

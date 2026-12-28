@@ -2,6 +2,9 @@
 //! the system shows for them), the drag image of an element dragged out to other apps, and the
 //! auto-scroll every drag gets near a scroll area's edge.
 use super::*;
+use crate::event::{
+    DataDragEnter, DataDragOver, DataDrop, FileDragEnter, FileDrop, ImagePixels, Target,
+};
 pub use crate::protocol::DropEffect;
 
 impl DropEffect {
@@ -167,7 +170,7 @@ impl Tree {
             };
             if entry.node.disabled
                 || entry.node.inert
-                || entry.node.string("display", "flex") == "none"
+                || entry.node.string(StyleKey::Display, "flex") == "none"
             {
                 return false;
             }
@@ -255,26 +258,36 @@ impl Tree {
         }
         if drag.file_over != file_over {
             if let Some(id) = drag.file_over.take() {
-                events.push(json_event!({"type":"fileDragLeave", "id":id}));
+                events.push(Event::FileDragLeave(Target::new(id)));
             }
             if let Some(id) = &file_over {
-                events.push(json_event!({"type":"fileDragEnter", "id":id, "paths":drag.paths}));
+                events.push(Event::FileDragEnter(FileDragEnter {
+                    id: id.clone(),
+                    paths: drag.paths.clone(),
+                }));
             }
             drag.file_over = file_over;
         }
         if drag.over != over {
             if let Some(id) = drag.over.take() {
-                events.push(json_event!({"type":"dataDragLeave", "id":id}));
+                events.push(Event::DataDragLeave(Target::new(id)));
             }
             if let Some(id) = &over {
-                events.push(json_event!({
-                    "type":"dataDragEnter", "id":id, "x":point.0, "y":point.1,
-                    "types":kinds.names(), "effects":effect_names(effects)
+                events.push(Event::DataDragEnter(DataDragEnter {
+                    effects: effect_names(effects),
+                    id: id.clone(),
+                    types: kinds.names(),
+                    x: point.0,
+                    y: point.1,
                 }));
             }
             drag.over = over;
         } else if moved && let Some(id) = &drag.over {
-            events.push(json_event!({"type":"dataDragOver", "id":id, "x":point.0, "y":point.1}));
+            events.push(Event::DataDragOver(DataDragOver {
+                id: id.clone(),
+                x: point.0,
+                y: point.1,
+            }));
         }
         self.arm_auto_scroll();
         events
@@ -286,12 +299,9 @@ impl Tree {
             return vec![];
         };
         drag.file_over
-            .map(|id| json_event!({"type":"fileDragLeave", "id":id}))
+            .map(|id| Event::FileDragLeave(Target::new(id)))
             .into_iter()
-            .chain(
-                drag.over
-                    .map(|id| json_event!({"type":"dataDragLeave", "id":id})),
-            )
+            .chain(drag.over.map(|id| Event::DataDragLeave(Target::new(id))))
             .collect()
     }
 
@@ -327,53 +337,48 @@ impl Tree {
         let mut events = vec![];
         if let Some(drag) = self.system_drag.take() {
             if let Some(id) = drag.file_over.filter(|id| Some(id) != file_over.as_ref()) {
-                events.push(json_event!({"type":"fileDragLeave", "id":id}));
+                events.push(Event::FileDragLeave(Target::new(id)));
             }
             // A target the drag was over hears it leave unless it takes the drop.
             if let Some(id) = drag.over.filter(|id| Some(id) != taker.as_ref()) {
-                events.push(json_event!({"type":"dataDragLeave", "id":id}));
+                events.push(Event::DataDragLeave(Target::new(id)));
             }
         }
         if kinds.files {
-            let mut drop = json!({"type":"fileDrop", "paths":data.paths, "x":point.0, "y":point.1});
-            if let Some(id) = &file_over {
-                drop["id"] = json!(id);
-            }
-            events.push(drop.into());
+            events.push(Event::FileDrop(FileDrop {
+                id: file_over,
+                paths: data.paths.clone(),
+                x: point.0,
+                y: point.1,
+            }));
         }
         if let Some(id) = taker {
-            let mut drop = json!({
-                "type":"dataDrop", "id":id, "x":point.0, "y":point.1, "effect":effect.name()
-            });
-            if let Some(text) = &data.text {
-                drop["text"] = json!(text);
-            }
-            if kinds.urls {
-                drop["urls"] = json!(data.urls);
-            }
-            if kinds.files {
-                drop["paths"] = json!(data.paths);
-            }
-            if let Some(image) = image {
-                drop["image"] = json!({
-                    "width":image.width, "height":image.height, "rgba":(image.bytes)(image.rgba)
-                });
-            }
-            events.push(drop.into());
+            events.push(Event::DataDrop(DataDrop {
+                effect: effect.name(),
+                id,
+                image: image.map(|image| ImagePixels {
+                    height: image.height as usize,
+                    rgba: image.rgba.into(),
+                    width: image.width as usize,
+                }),
+                paths: kinds.files.then(|| data.paths.clone()),
+                text: data.text.clone(),
+                urls: kinds.urls.then(|| data.urls.clone()),
+                x: point.0,
+                y: point.1,
+            }));
         }
         (events, effect)
     }
 
     /// A scripted drag from another app (the `input` command's `dragOver`, `drop` and
-    /// `dragLeave`), handled as the platform's would be; `bytes` makes an event value of a
-    /// dropped image's pixels.
+    /// `dragLeave`), handled as the platform's would be.
     pub fn scripted_system_drag(
         &mut self,
         action: &str,
         point: (f64, f64),
         data: Option<&crate::protocol::DragData>,
         effects: &[String],
-        bytes: impl Fn(&[u8]) -> Value,
     ) -> Result<Vec<Event>, String> {
         let empty = crate::protocol::DragData::default();
         let data = data.unwrap_or(&empty);
@@ -386,7 +391,6 @@ impl Tree {
                     width: *width,
                     height: *height,
                     rgba,
-                    bytes: &bytes,
                 });
                 self.system_drop(point, data, effects, image).0
             }
@@ -667,13 +671,11 @@ pub(crate) struct RenderedElement {
     pub scale: f64,
 }
 
-/// A dropped image's straight RGBA rows, and what makes an event value of them (a byte handle
-/// the host must take): made only for a `dataDrop` that is sent.
+/// A dropped image's straight RGBA rows: copied only into a `dataDrop` that is sent.
 pub struct DroppedImage<'a> {
     pub width: u32,
     pub height: u32,
     pub rgba: &'a [u8],
-    pub bytes: &'a dyn Fn(&[u8]) -> Value,
 }
 
 /// An image source's pixels as straight RGBA rows: its width, height and bytes.

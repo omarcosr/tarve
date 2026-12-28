@@ -41,7 +41,7 @@ fn a_programmatic_replacement_is_one_undo_step_that_reports_like_typing() {
     let events = tree.replace_text("field", "there", Some((6, 11)), SelectMode::Select);
     assert_eq!(
         events,
-        vec![json!({"type":"change", "id":"field", "value":"hello there!"})]
+        vec![json!({"type":"change", "id":"field", "value":"hello there!", "edits":2})]
     );
     assert_eq!(
         tree.text_selection("field"),
@@ -440,7 +440,11 @@ fn a_middle_press_pastes_the_primary_selection_at_the_pointer() {
     let primary = tree.take_primary_selection().unwrap();
     // Before the "b" of the target.
     let rect = tree.entries["target"].rect;
-    let left = f64::from(tree.entries["target"].node.insets("padding")[3]);
+    let left = f64::from(
+        tree.entries["target"]
+            .node
+            .insets(crate::protocol::StyleKey::Padding)[3],
+    );
     tree.pointer_move(rect.x0 + left + 9.0, (rect.y0 + rect.y1) / 2.0);
     let (target, events) = tree.primary_paste_target();
     assert_eq!(target.as_deref(), Some("target"));

@@ -167,17 +167,38 @@ impl ContrastCache {
 
 /// What `tarve_system_appearance` answers; windows report changes from then on.
 pub(crate) fn query() -> serde_json::Value {
-    WATCHING.store(true, Ordering::Relaxed);
-    // Asking is what has the portal followed. Asked before the first document, the answer waits
-    // briefly for its first read, for the first frame to have it.
-    #[cfg(target_os = "linux")]
-    portal::start(!DOCUMENT_STARTED.load(Ordering::Relaxed));
+    watch();
     let mut answer = read().fields();
     contrast().write(&mut answer);
     serde_json::Value::Object(answer)
 }
 
+/// `query` for a Rust app: the colour scheme and accent colour (the contrast settings are
+/// `contrast`'s).
+pub(crate) fn query_typed() -> crate::event::SystemAppearance {
+    watch();
+    read().public()
+}
+
+/// The app asked for the look: windows report its changes from now on.
+fn watch() {
+    WATCHING.store(true, Ordering::Relaxed);
+    // Asking is what has the portal followed. Asked before the first document, the answer waits
+    // briefly for its first read, for the first frame to have it.
+    #[cfg(target_os = "linux")]
+    portal::start(!DOCUMENT_STARTED.load(Ordering::Relaxed));
+}
+
 impl Appearance {
+    pub(crate) fn public(&self) -> crate::event::SystemAppearance {
+        crate::event::SystemAppearance {
+            accent_color: self
+                .accent
+                .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
+            color_scheme: if self.dark { "dark" } else { "light" },
+        }
+    }
+
     fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut fields = serde_json::Map::new();
         fields.insert(
@@ -193,14 +214,40 @@ impl Appearance {
         fields
     }
 
-    pub(crate) fn event(&self) -> serde_json::Value {
-        let mut fields = self.fields();
-        fields.insert("type".into(), "systemAppearance".into());
-        serde_json::Value::Object(fields)
+    pub(crate) fn event(&self) -> crate::event::Event {
+        crate::event::Event::SystemAppearance(self.public())
     }
 }
 
 impl Contrast {
+    pub(crate) fn settings(&self) -> crate::event::ContrastSettings {
+        crate::event::ContrastSettings {
+            forced_colors: self.forced.map(|colors| {
+                let [
+                    canvas,
+                    canvas_text,
+                    highlight,
+                    highlight_text,
+                    button_face,
+                    button_text,
+                    gray_text,
+                    link_text,
+                ] = colors.map(|rgb| format!("#{rgb:06x}"));
+                crate::event::ForcedColors {
+                    button_face,
+                    button_text,
+                    canvas,
+                    canvas_text,
+                    gray_text,
+                    highlight,
+                    highlight_text,
+                    link_text,
+                }
+            }),
+            high_contrast: self.high,
+        }
+    }
+
     /// `highContrast`, and `forcedColors` while a palette is forced.
     pub(crate) fn write(&self, fields: &mut serde_json::Map<String, serde_json::Value>) {
         fields.insert("highContrast".into(), self.high.into());

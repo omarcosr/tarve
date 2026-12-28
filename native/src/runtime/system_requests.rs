@@ -17,15 +17,17 @@ impl App {
             .map(|()| None::<Vec<String>>);
         #[cfg(not(target_os = "android"))]
         let result = run_file_dialog(self.window.as_ref(), mode, options).map(Some);
-        match result {
-            Ok(Some(paths)) => self
-                .events
-                .push(json!({"type":"fileDialog", "requestId":request_id, "paths":paths})),
-            Ok(None) => {}
-            Err(message) => self.events.push(
-                json!({"type":"fileDialog", "requestId":request_id, "paths":[], "error":message}),
-            ),
-        }
+        let (paths, error) = match result {
+            Ok(Some(paths)) => (paths, None),
+            Ok(None) => return,
+            Err(message) => (Vec::new(), Some(message)),
+        };
+        self.events
+            .push(Event::FileDialog(crate::event::FileDialogAnswer {
+                error,
+                paths,
+                request_id,
+            }));
     }
 
     /// Android opens the sign-in page; elsewhere the request fails at once.
@@ -44,7 +46,11 @@ impl App {
         };
         if let Err(message) = started {
             self.events
-                .push(json!({"type":"webSignIn", "requestId":request.request_id, "error":message}));
+                .push(Event::WebSignIn(crate::event::WebSignInAnswer {
+                    cookie: None,
+                    error: Some(message),
+                    request_id: request.request_id,
+                }));
         }
     }
 
@@ -61,26 +67,28 @@ impl App {
             other => Err(format!("unknown permissions action {other}")),
         };
         #[cfg(not(target_os = "android"))]
-        let result: Result<Option<serde_json::Map<String, serde_json::Value>>, String> =
+        let result: Result<Option<std::collections::BTreeMap<String, String>>, String> =
             match request.action.as_str() {
                 "check" | "request" => Ok(Some(
                     request
                         .permissions
                         .iter()
-                        .map(|name| (name.clone(), json!("granted")))
+                        .map(|name| (name.clone(), "granted".to_string()))
                         .collect(),
                 )),
                 other => Err(format!("unknown permissions action {other}")),
             };
-        match result {
-            Ok(Some(results)) => self.events.push(
-                json!({"type":"permissions", "requestId":request.request_id, "results":results}),
-            ),
-            Ok(None) => {}
-            Err(message) => self.events.push(
-                json!({"type":"permissions", "requestId":request.request_id, "results":{}, "error":message}),
-            ),
-        }
+        let (results, error) = match result {
+            Ok(Some(results)) => (results, None),
+            Ok(None) => return,
+            Err(message) => (Default::default(), Some(message)),
+        };
+        self.events
+            .push(Event::Permissions(crate::event::PermissionsAnswer {
+                error,
+                request_id: request.request_id,
+                results,
+            }));
     }
 
     /// The app's MPRIS player (crate::mpris), named by its identity, else its title; its
@@ -115,19 +123,21 @@ impl App {
     /// The system share sheet (crate::device): answered once it is shown, or with
     /// `supported: false` where the platform has none.
     pub(super) fn share(&mut self, request: crate::protocol::requests::Share) {
-        let mut event = json!({"type":"share", "requestId":request.request_id, "supported":true});
-        match crate::device::share(self.window.as_deref(), &request) {
-            Ok(true) => {}
-            Ok(false) => event["supported"] = json!(false),
-            Err(message) => event["error"] = json!(message),
-        }
-        self.events.push(event);
+        let (supported, error) = match crate::device::share(self.window.as_deref(), &request) {
+            Ok(supported) => (supported, None),
+            Err(message) => (true, Some(message)),
+        };
+        self.events.push(Event::Share(crate::event::ShareAnswer {
+            error,
+            request_id: request.request_id,
+            supported,
+        }));
     }
 
     /// `setSystemBars` (crate::device). Laying out edge to edge (or no longer) moves the UI at once.
     pub(super) fn system_bars(&mut self, request: &crate::protocol::requests::SystemBars) {
         let event = crate::device::system_bars(request);
-        if event["supported"] == json!(true)
+        if matches!(&event, Event::SystemBars(answer) if answer.supported)
             && request.edge_to_edge.is_some()
             && let Some(window) = &self.window
         {
@@ -158,7 +168,10 @@ impl App {
         let (decoded, encoded) = self.tree.image_memory();
         let mb = |bytes: usize| (bytes as f64 / 1048576.0 * 10.0).round() / 10.0;
         let phases = self.frame_stats.summary();
-        let images = json!({"decodedMb": mb(decoded), "encodedMb": mb(encoded)});
+        let images = crate::event::ImageMemory {
+            decoded_mb: mb(decoded),
+            encoded_mb: mb(encoded),
+        };
         let input = self.input_latency.summary();
         if reset {
             self.frame_stats.reset();
@@ -169,9 +182,15 @@ impl App {
             self.memory_stages.summary(),
             crate::stats::process_video_memory,
             move |memory| {
-                events.push(json!({"type":"stats", "requestId":request_id, "stats": {
-                    "phases": phases, "memory": memory, "images": images, "input": input,
-                }}));
+                events.push(Event::Stats(Box::new(crate::event::StatsAnswer {
+                    request_id,
+                    stats: crate::event::Stats {
+                        images: Some(images),
+                        input: Some(input),
+                        memory: Some(memory),
+                        phases: Some(phases),
+                    },
+                })));
             },
         );
     }

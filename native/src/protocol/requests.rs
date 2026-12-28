@@ -175,7 +175,7 @@ pub struct Clipboard {
     #[serde(default)]
     pub html: Option<String>,
     #[serde(default)]
-    pub image: Option<Box<crate::protocol::ImageSource>>,
+    pub image: Option<crate::protocol::SystemImage>,
     #[serde(default)]
     pub files: Option<Vec<String>>,
     #[serde(default)]

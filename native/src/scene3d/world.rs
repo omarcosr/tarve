@@ -4,6 +4,7 @@ use super::gpu::{self, Stage};
 use super::orbit::Orbit;
 use super::props;
 use super::shader::{self, ShaderMaterial};
+use crate::event::{Event, SceneEvent};
 use crate::protocol::Node;
 use crate::tree::Tree;
 use bevy::app::{FixedMain, PanicHandlerPlugin, PluginsState, TerminalCtrlCHandlerPlugin};
@@ -42,7 +43,6 @@ use bevy::shader::{ShaderCacheError, ShaderImport};
 use bevy::transform::TransformSystems;
 use bevy::window::{ExitCondition, WindowPlugin};
 use bevy::world_serialization::WorldAsset;
-use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -579,7 +579,7 @@ pub(crate) struct World {
     /// Pipelines compiled or assets loaded by the last render: one more shows them settled.
     busy: bool,
     last_render: Option<Instant>,
-    events: Vec<Value>,
+    events: Vec<Event>,
     /// What the device told of from its Bevy's start until the scenes took the callbacks back
     /// (`TakeFaults`); kept out of the app, which a panic may drop or leave swapped out.
     fault: super::Fault,
@@ -671,13 +671,9 @@ fn material_of(material: &props::Material, texture: Option<Handle<Image>>) -> St
     }
 }
 
-/// A `scene` event: a model's `loaded` or `error`, or the scene's own `error`.
-pub(crate) fn scene_event(id: &str, event: &str, extra: Value) -> Value {
-    let mut value = json!({"type": "scene", "id": id, "event": event});
-    if let (Some(value), Value::Object(extra)) = (value.as_object_mut(), extra) {
-        value.extend(extra);
-    }
-    value
+/// A `scene` event's `error`: a model's, or the scene's own.
+pub(crate) fn scene_error(id: &str, message: impl Into<String>) -> Event {
+    Event::Scene(SceneEvent::error(id, message))
 }
 
 fn build_app(gpu: &Gpu, fault: &super::Fault, setup: Setup) -> App {
@@ -884,7 +880,7 @@ impl World {
             .as_ref()
             .is_none_or(|(seen, _)| !Arc::ptr_eq(seen, &version))
         {
-            let settings = props::Settings::read(&version.extra().scene3d);
+            let settings = props::Settings::read(version.extra().scene3d.as_deref());
             let changed = self
                 .settings
                 .as_ref()
@@ -997,8 +993,7 @@ impl World {
         let mut record = match existing {
             Some(mut record) => {
                 let same_copies = !matches!(next.kind, props::Kind::Instances { .. })
-                    || record.version.extra().scene3d["instances"]
-                        == version.extra().scene3d["instances"];
+                    || props::copies(&record.version) == props::copies(&version);
                 if record.props == next && record.parent == parent && same_copies {
                     record.version = version;
                     self.records.insert(id, record);
@@ -1269,8 +1264,7 @@ impl World {
             .as_ref()
             .is_none_or(|(told, said)| told != material || *said != message)
         {
-            self.events
-                .push(scene_event(id, "error", json!({"message": message})));
+            self.events.push(scene_error(id, message.clone()));
         }
         record.shader_failed = Some((material.clone(), message));
         record.material = None;
@@ -1629,7 +1623,7 @@ impl World {
             .settings
             .as_ref()
             .map(|(_, settings)| settings.clone())
-            .unwrap_or_else(|| props::Settings::read(&Value::Null));
+            .unwrap_or_else(|| props::Settings::read(None));
         let camera_props = self
             .camera
             .as_ref()
@@ -1958,10 +1952,9 @@ impl World {
                 model.indices_told = false;
             } else if !model.indices_told {
                 model.indices_told = true;
-                self.events.push(scene_event(
+                self.events.push(scene_error(
                     id,
-                    "error",
-                    json!({"message": format!("indices: the scene has no buffer \"{buffer}\"")}),
+                    format!("indices: the scene has no buffer \"{buffer}\""),
                 ));
             }
         }
@@ -2058,11 +2051,8 @@ impl World {
                     .as_ref()
                     .is_some_and(|state| state.shader == shader)
                 {
-                    self.events.push(scene_event(
-                        id,
-                        "error",
-                        json!({"message": format!("material.shader: {message}")}),
-                    ));
+                    self.events
+                        .push(scene_error(id, format!("material.shader: {message}")));
                 }
             }
         }
@@ -2104,11 +2094,8 @@ impl World {
                     .resource::<AssetServer>()
                     .recursive_dependency_load_state(handle)
             {
-                self.events.push(scene_event(
-                    id,
-                    "error",
-                    json!({"message": format!("texture: {error}")}),
-                ));
+                self.events
+                    .push(scene_error(id, format!("texture: {error}")));
                 *texture = None;
                 // A material waiting on an image never draws: it goes on without one.
                 if let Some(Look::Standard(handle)) = &record.material
@@ -2135,11 +2122,7 @@ impl World {
                         model.loaded = true;
                         self.dirty = true;
                         let Some(gltf) = world.resource::<Assets<Gltf>>().get(&model.gltf) else {
-                            self.events.push(scene_event(
-                                id,
-                                "error",
-                                json!({"message": "the file holds no glTF"}),
-                            ));
+                            self.events.push(scene_error(id, "the file holds no glTF"));
                             continue;
                         };
                         let names: HashMap<AssetId<AnimationClip>, String> = gltf
@@ -2175,17 +2158,13 @@ impl World {
                                 gpu::vertex_count(world, model.content),
                                 gpu::triangle_count(world, model.content),
                             ),
-                            Err(message) => scene_event(id, "error", json!({"message": message})),
+                            Err(message) => scene_error(id, message),
                         });
                         self.indices_due |= model.indices.is_some();
                     }
                     RecursiveDependencyLoadState::Failed(error) => {
                         model.loaded = true;
-                        self.events.push(scene_event(
-                            id,
-                            "error",
-                            json!({"message": error.to_string()}),
-                        ));
+                        self.events.push(scene_error(id, error.to_string()));
                     }
                     _ => {}
                 }
@@ -2249,7 +2228,7 @@ impl World {
         }
     }
 
-    pub(crate) fn take_events(&mut self) -> Vec<Value> {
+    pub(crate) fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
     }
 
@@ -2396,13 +2375,15 @@ pub(crate) fn texture_image(size: (u32, u32)) -> ImageData {
 
 /// A model's `loaded`: its clips' names, how many vertices its meshes hold and how many
 /// triangles `indices` writes.
-fn loaded_event(id: &str, model: &Model, vertices: usize, triangles: usize) -> Value {
-    let clips: Vec<&str> = model.clips.iter().map(|(name, _)| name.as_str()).collect();
-    scene_event(
-        id,
-        "loaded",
-        json!({"clips": clips, "vertices": vertices, "triangles": triangles}),
-    )
+fn loaded_event(id: &str, model: &Model, vertices: usize, triangles: usize) -> Event {
+    Event::Scene(SceneEvent {
+        clips: Some(model.clips.iter().map(|(name, _)| name.clone()).collect()),
+        event: "loaded",
+        id: id.to_string(),
+        message: None,
+        triangles: Some(triangles),
+        vertices: Some(vertices),
+    })
 }
 
 /// Spawns a glTF file's `scene` under `content` as Bevy's world spawner does, telling why it

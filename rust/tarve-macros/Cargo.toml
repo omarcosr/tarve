@@ -1,0 +1,18 @@
+[package]
+name = "tarve-macros"
+description = "view! and #[component] for tarve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[features]
+# Hot reload of a dev build (`tarve/hot`, which `tarve dev` turns on): `view!` reads its literals
+# through slots and marks its nodes (src/hot.rs), and `__hot!` compares views as built and saved.
+hot = ["tarve-style/json"]
+
+[dependencies]
+tarve-style.workspace = true

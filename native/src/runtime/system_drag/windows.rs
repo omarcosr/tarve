@@ -175,17 +175,16 @@ fn read_urls(data: &IDataObject) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A dropped image as straight RGBA: a PNG, else a device-independent bitmap.
+/// A dropped image as straight RGBA: a PNG, else a device-independent bitmap. Read only once
+/// the app installed the codecs: none of its targets takes images before (`filled_full`).
 fn read_image(data: &IDataObject) -> Option<(u32, u32, Vec<u8>)> {
+    let codecs = crate::image_codecs::filled_full()?;
     let [png, ..] = formats();
     let decoded = if let Some(bytes) = read_global(data, png) {
-        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?
+        (codecs.png_image)(&bytes).ok()?
     } else {
         let bytes = read_global(data, CF_DIBV5.0).or_else(|| read_global(data, CF_DIB.0))?;
-        let decoder =
-            image::codecs::bmp::BmpDecoder::new_without_file_header(std::io::Cursor::new(bytes))
-                .ok()?;
-        image::DynamicImage::from_decoder(decoder).ok()?
+        (codecs.dib_image)(bytes)?
     };
     let rgba = decoded.into_rgba8();
     Some((rgba.width(), rgba.height(), rgba.into_raw()))
@@ -484,17 +483,6 @@ fn dib(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(rgba).ok()?;
-    writer.finish().ok()?;
-    Some(out)
-}
-
 /// Hands `bytes` to `object` in `format`, as global memory it then owns.
 fn put(object: &IDataObject, format: u16, bytes: &[u8]) -> windows::core::Result<()> {
     unsafe {
@@ -539,7 +527,11 @@ fn data_object(outgoing: &Outgoing) -> windows::core::Result<IDataObject> {
         put(&object, CF_HDROP.0, &drop_files(&data.paths))?;
     }
     if let Some((width, height, rgba)) = &outgoing.image {
-        if let Some(bytes) = png(*width, *height, rgba) {
+        // The image came as a `SystemImage`, which installed the codecs.
+        let png = crate::image_codecs::full("dragged image")
+            .ok()
+            .and_then(|codecs| (codecs.png_file)(*width, *height, rgba));
+        if let Some(bytes) = png {
             put(&object, png_format, &bytes)?;
         }
         put(&object, CF_DIB.0, &dib(*width, *height, rgba))?;

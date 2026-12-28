@@ -6,11 +6,13 @@
 //! `supported: false` with why.
 
 use super::fake;
+use crate::event::{BytesAnswer, Event, HapticAnswer, PickMediaAnswer, RequestAnswer};
+#[cfg(any(target_os = "android", test))]
+use crate::event::{Insets, SafeArea};
 use crate::protocol::requests::{
     HapticFeedback, Orientation, PickMedia, ReadContent, SystemBars, Vibrate,
 };
 use crate::runtime::EventSink;
-use serde_json::{Value, json};
 
 /// Android's `HapticFeedbackConstants`, by the names apps pass.
 pub(crate) const HAPTIC_FEEDBACK: [(&str, i32); 19] = [
@@ -169,29 +171,40 @@ pub(crate) fn covered(parts: [[i32; 4]; 3]) -> [i32; 4] {
 /// The `safeArea` event for the system bars, display cutout and keyboard insets (each left,
 /// top, right, bottom in physical pixels), in logical pixels.
 #[cfg(any(target_os = "android", test))]
-pub(crate) fn safe_area_event(parts: [[i32; 4]; 3], scale: f64) -> Value {
+pub(crate) fn safe_area_event(parts: [[i32; 4]; 3], scale: f64) -> Event {
     let edges = |[left, top, right, bottom]: [i32; 4]| {
         let logical = |value: i32| (f64::from(value) / scale * 100.0).round() / 100.0;
-        json!({"top": logical(top), "right": logical(right), "bottom": logical(bottom), "left": logical(left)})
+        Insets {
+            bottom: logical(bottom),
+            left: logical(left),
+            right: logical(right),
+            top: logical(top),
+        }
     };
-    json!({
-        "type": "safeArea",
-        "safeArea": edges(covered(parts)),
-        "systemBars": edges(parts[0]),
-        "displayCutout": edges(parts[1]),
-        "keyboard": edges(parts[2]),
+    Event::SafeArea(SafeArea {
+        display_cutout: edges(parts[1]),
+        keyboard: edges(parts[2]),
+        safe_area: edges(covered(parts)),
+        system_bars: edges(parts[0]),
     })
 }
 
-fn answer(kind: &str, id: &str, outcome: Result<(), String>, supported: bool) -> Value {
-    let mut event = json!({"type": kind, "requestId": id, "supported": supported});
-    if let Err(message) = outcome {
-        event["error"] = json!(message);
+/// A request's answer: the kind's event of what `outcome` says.
+type Kind = fn(RequestAnswer) -> Event;
+
+fn request_answer(id: &str, outcome: Result<(), String>, supported: bool) -> RequestAnswer {
+    RequestAnswer {
+        error: outcome.err(),
+        request_id: id.to_string(),
+        supported,
     }
-    event
 }
 
-fn unsupported(kind: &str, id: &str, what: &str) -> Value {
+fn answer(kind: Kind, id: &str, outcome: Result<(), String>, supported: bool) -> Event {
+    kind(request_answer(id, outcome, supported))
+}
+
+fn unsupported(kind: Kind, id: &str, what: &str) -> Event {
     answer(
         kind,
         id,
@@ -206,7 +219,7 @@ fn desktop() -> bool {
 }
 
 /// A request the checks refused: a desktop says it has no such service instead.
-fn refuse(kind: &str, id: &str, what: &str, message: String) -> Value {
+fn refuse(kind: Kind, id: &str, what: &str, message: String) -> Event {
     if desktop() {
         return unsupported(kind, id, what);
     }
@@ -214,44 +227,42 @@ fn refuse(kind: &str, id: &str, what: &str, message: String) -> Value {
 }
 
 /// Plays a vibration pattern (or stops one).
-pub(crate) fn vibrate(request: &Vibrate) -> Value {
+pub(crate) fn vibrate(request: &Vibrate) -> Event {
     let id = &request.request_id;
     let timings = match vibration_timings(&request.pattern) {
         Ok(timings) => timings,
-        Err(message) => return refuse("vibrate", id, "vibrate", message),
+        Err(message) => return refuse(Event::Vibrate, id, "vibrate", message),
     };
     if fake::enabled() {
-        return answer("vibrate", id, Ok(()), true);
+        return answer(Event::Vibrate, id, Ok(()), true);
     }
     #[cfg(target_os = "android")]
     {
         use crate::android::system_ui::Vibration;
         match crate::android::system_ui::vibrate(&timings) {
-            Ok(Vibration::Played) => answer("vibrate", id, Ok(()), true),
-            Ok(Vibration::NoVibrator) => answer(
-                "vibrate",
+            Ok(Vibration::Played) => answer(Event::Vibrate, id, Ok(()), true),
+            Ok(Vibration::NoVibrator) => answer(Event::Vibrate,
                 id,
                 Err("this device has no vibrator".into()),
                 false,
             ),
-            Ok(Vibration::NotDeclared) => answer(
-                "vibrate",
+            Ok(Vibration::NotDeclared) => answer(Event::Vibrate,
                 id,
                 Err("the APK does not declare the VIBRATE permission: add it to package.json tarve.android.permissions".into()),
                 false,
             ),
-            Err(message) => answer("vibrate", id, Err(message), true),
+            Err(message) => answer(Event::Vibrate, id, Err(message), true),
         }
     }
     #[cfg(not(target_os = "android"))]
     {
         let _ = timings;
-        unsupported("vibrate", id, "vibrate")
+        unsupported(Event::Vibrate, id, "vibrate")
     }
 }
 
 /// A system haptic; `performed` is false when the user's settings turned it off.
-pub(crate) fn haptic_feedback(request: &HapticFeedback) -> Value {
+pub(crate) fn haptic_feedback(request: &HapticFeedback) -> Event {
     let (supported, outcome) = match haptic_constant(&request.feedback) {
         None if desktop() => (
             false,
@@ -271,30 +282,29 @@ pub(crate) fn haptic_feedback(request: &HapticFeedback) -> Value {
         ),
     };
     let performed = outcome.as_ref().is_ok_and(|performed| *performed);
-    let mut event = answer(
-        "hapticFeedback",
-        &request.request_id,
-        outcome.map(|_| ()),
-        supported,
-    );
-    event["performed"] = json!(performed);
-    event
+    let answer = request_answer(&request.request_id, outcome.map(|_| ()), supported);
+    Event::HapticFeedback(HapticAnswer {
+        error: answer.error,
+        performed,
+        request_id: answer.request_id,
+        supported: answer.supported,
+    })
 }
 
 /// Locks the screen to an orientation, or lets it follow the device again.
-pub(crate) fn orientation(request: &Orientation) -> Value {
+pub(crate) fn orientation(request: &Orientation) -> Event {
     let id = &request.request_id;
     let constant = match orientation_constant(request.lock.as_deref()) {
         Ok(constant) => constant,
-        Err(message) => return refuse("orientation", id, "lockOrientation", message),
+        Err(message) => return refuse(Event::Orientation, id, "lockOrientation", message),
     };
     if fake::enabled() {
-        return answer("orientation", id, Ok(()), true);
+        return answer(Event::Orientation, id, Ok(()), true);
     }
     #[cfg(target_os = "android")]
     {
         answer(
-            "orientation",
+            Event::Orientation,
             id,
             crate::android::system_ui::orientation(constant),
             true,
@@ -303,25 +313,25 @@ pub(crate) fn orientation(request: &Orientation) -> Value {
     #[cfg(not(target_os = "android"))]
     {
         let _ = constant;
-        unsupported("orientation", id, "lockOrientation")
+        unsupported(Event::Orientation, id, "lockOrientation")
     }
 }
 
 /// Shows or hides the bars, picks their behavior and icon colour, and lays the UI out under
 /// them or not.
-pub(crate) fn system_bars(request: &SystemBars) -> Value {
+pub(crate) fn system_bars(request: &SystemBars) -> Event {
     let id = &request.request_id;
     let bars = match system_bars_request(request) {
         Ok(bars) => bars,
-        Err(message) => return refuse("systemBars", id, "setSystemBars", message),
+        Err(message) => return refuse(Event::SystemBars, id, "setSystemBars", message),
     };
     if fake::enabled() {
-        return answer("systemBars", id, Ok(()), true);
+        return answer(Event::SystemBars, id, Ok(()), true);
     }
     #[cfg(target_os = "android")]
     {
         answer(
-            "systemBars",
+            Event::SystemBars,
             id,
             crate::android::system_ui::system_bars(bars, request.edge_to_edge),
             true,
@@ -330,7 +340,7 @@ pub(crate) fn system_bars(request: &SystemBars) -> Value {
     #[cfg(not(target_os = "android"))]
     {
         let _ = bars;
-        unsupported("systemBars", id, "setSystemBars")
+        unsupported(Event::SystemBars, id, "setSystemBars")
     }
 }
 
@@ -340,12 +350,13 @@ pub(crate) fn pick_media_event(
     uris: &[String],
     error: Option<&str>,
     supported: bool,
-) -> Value {
-    let mut event = json!({"type":"pickMedia", "requestId":id, "supported":supported, "uris":uris});
-    if let Some(error) = error {
-        event["error"] = json!(error);
-    }
-    event
+) -> Event {
+    Event::PickMedia(PickMediaAnswer {
+        error: error.map(str::to_string),
+        request_id: id.to_string(),
+        supported,
+        uris: uris.to_vec(),
+    })
 }
 
 /// Opens the photo picker; the answer goes to `events` once the user picked or canceled.
@@ -389,19 +400,28 @@ pub(crate) fn pick_media(request: PickMedia, events: EventSink) {
     }
 }
 
-/// A `content://` URI's bytes (a byte handle where the host takes them, else base64). It reads
-/// the whole document: the caller runs it off the event loop.
-pub(crate) fn read_content(request: &ReadContent, handles: bool) -> Value {
+fn read_content_failed(answer: RequestAnswer) -> Event {
+    Event::ReadContent(BytesAnswer {
+        data: None,
+        error: answer.error,
+        request_id: answer.request_id,
+        supported: answer.supported,
+    })
+}
+
+/// A `content://` URI's bytes. It reads the whole document: the caller runs it off the event
+/// loop.
+pub(crate) fn read_content(request: &ReadContent) -> Event {
     let id = &request.request_id;
     if !request.uri.starts_with("content://") {
         return refuse(
-            "readContent",
+            read_content_failed,
             id,
             "readContent",
             format!("{} is not a content:// URI", request.uri),
         );
     }
-    let read = if fake::enabled() {
+    let read: Result<std::sync::Arc<[u8]>, String> = if fake::enabled() {
         fake::read_content(&request.uri).map(std::sync::Arc::from)
     } else {
         #[cfg(target_os = "android")]
@@ -410,17 +430,19 @@ pub(crate) fn read_content(request: &ReadContent, handles: bool) -> Value {
         }
         #[cfg(not(target_os = "android"))]
         {
-            return unsupported("readContent", id, "readContent");
+            return unsupported(read_content_failed, id, "readContent");
         }
     };
-    match read {
-        Ok(bytes) => {
-            let mut event = answer("readContent", id, Ok(()), true);
-            event["data"] = crate::byte_handles::event_shared(bytes, handles);
-            event
-        }
-        Err(message) => answer("readContent", id, Err(message), true),
-    }
+    let (data, error) = match read {
+        Ok(bytes) => (Some(bytes.into()), None),
+        Err(message) => (None, Some(message)),
+    };
+    Event::ReadContent(BytesAnswer {
+        data,
+        error,
+        request_id: id.to_string(),
+        supported: true,
+    })
 }
 
 #[cfg(test)]

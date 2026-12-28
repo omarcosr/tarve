@@ -1,5 +1,6 @@
 use super::*;
 use crate::protocol::Command;
+use serde_json::{Value, json};
 
 #[test]
 fn haptics_and_orientations_name_androids_constants() {
@@ -185,23 +186,17 @@ fn desktops_answer_unsupported_even_to_bad_requests() {
         );
     }
     assert_eq!(
-        read_content(
-            &ReadContent {
-                request_id: id(),
-                uri: "content://media/1".into()
-            },
-            false
-        ),
+        read_content(&ReadContent {
+            request_id: id(),
+            uri: "content://media/1".into()
+        }),
         json!({"type":"readContent", "requestId":"r", "supported":false, "error":"readContent is available on Android only"})
     );
     assert_eq!(
-        read_content(
-            &ReadContent {
-                request_id: id(),
-                uri: "/etc/passwd".into()
-            },
-            false
-        ),
+        read_content(&ReadContent {
+            request_id: id(),
+            uri: "/etc/passwd".into()
+        }),
         json!({"type":"readContent", "requestId":"r", "supported":false, "error":"readContent is available on Android only"})
     );
 }

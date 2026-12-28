@@ -7,7 +7,7 @@
 //! within that dwData only the one whose data holds a given u32 at a given offset, e.g.
 //! Shell_NotifyIconGetRect's two requests (dwData 3, dwMessage at offset 4: 1 or 2).
 use super::payload::{CopyData, WM_COPYDATA};
-use super::{MessageName, resolve, wide};
+use super::{ChildWindowInfo, MessageName, resolve, wide};
 use serde::Deserialize;
 use std::{collections::HashMap, ffi::c_void, ptr, sync::Mutex};
 use windows_sys::Win32::{
@@ -29,7 +29,7 @@ const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 /// `equals` at byte `offset`.
 #[derive(Deserialize, Clone)]
 #[serde(untagged)]
-pub(crate) enum ReplyEntry {
+pub enum ReplyEntry {
     Matched(MessageName, i64, u32, String, u32, u32),
     Keyed(MessageName, i64, u32, String),
     Plain(MessageName, i64),
@@ -194,9 +194,10 @@ impl Replies {
     }
 }
 
+/// A child window of the tree (`children` of the options), made on the window's thread.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Child {
+pub struct Child {
     pub class_name: String,
     pub window_name: Option<String>,
     pub style: Option<u32>,
@@ -328,7 +329,7 @@ impl Build<'_> {
         &mut self,
         children: &[Child],
         parent: HWND,
-        info: &mut Vec<serde_json::Value>,
+        info: &mut Vec<ChildWindowInfo>,
     ) -> Result<(), String> {
         for child in children {
             let class = self.class(&child.class_name)?;
@@ -361,12 +362,12 @@ impl Build<'_> {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .fill(hwnd as usize, &child.replies, self.named)?;
-            info.push(serde_json::json!({
-                "hwnd": (hwnd as u64).to_string(),
-                "parent": (parent as u64).to_string(),
-                "className": child.class_name,
-                "windowName": child.window_name.as_deref().unwrap_or(""),
-            }));
+            info.push(ChildWindowInfo {
+                hwnd: hwnd as u64,
+                parent: parent as u64,
+                class_name: child.class_name.clone(),
+                window_name: child.window_name.clone().unwrap_or_default(),
+            });
             self.create(&child.children, hwnd, info)?;
         }
         Ok(())

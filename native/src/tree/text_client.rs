@@ -5,6 +5,7 @@
 //! takes raw keys (`keys: "raw"`) gets its keys as they come instead (`runtime::raw_key_down`).
 //! Its caret (`TextClient::caret`) is where the IME's candidate window goes.
 use super::*;
+use crate::event::TextCommand;
 use crate::protocol::text_client::{ClientKeys, ClientSelection, TextClient};
 
 /// The command a key name (`runtime::tree_key_name`) gives a text client, and whether it extends
@@ -53,8 +54,31 @@ fn edits(command: &str) -> bool {
         || matches!(command, "undo" | "redo" | "cut" | "paste")
 }
 
-fn command_event(id: &str, command: &str, extend: bool) -> Event {
-    json_event!({"type":"textCommand", "id":id, "command":command, "extend":extend})
+fn command_event(id: &str, command: &'static str, extend: bool) -> Event {
+    Event::TextCommand(TextCommand {
+        anchor: None,
+        command,
+        extend,
+        focus: None,
+        id: id.to_string(),
+        text: None,
+    })
+}
+
+fn text_input(id: &str, text: String) -> Event {
+    Event::TextInput(crate::event::TextEntry {
+        id: id.to_string(),
+        text,
+    })
+}
+
+/// A composition's end in text client `id`.
+fn composition_end(id: &str) -> Event {
+    Event::Composition(crate::event::Composition {
+        cursor: None,
+        id: id.to_string(),
+        text: String::new(),
+    })
 }
 
 impl Tree {
@@ -186,7 +210,7 @@ impl Tree {
         if text.is_empty() {
             return vec![];
         }
-        vec![json_event!({"type":"textInput", "id":id, "text":text})]
+        vec![text_input(id, text)]
     }
 
     /// The IME's composition in text client `id`, `text` empty once it ends; `cursor` the IME's
@@ -203,8 +227,7 @@ impl Tree {
                 .take_if(|(target, _)| target == id)
                 .is_some()
             {
-                self.pending_interaction_events
-                    .push(json_event!({"type":"composition", "id":id, "text":"", "cursor":null}));
+                self.pending_interaction_events.push(composition_end(id));
             }
             return;
         }
@@ -217,7 +240,11 @@ impl Tree {
             ]
         });
         self.pending_interaction_events
-            .push(json_event!({"type":"composition", "id":id, "text":text, "cursor":cursor}));
+            .push(Event::Composition(crate::event::Composition {
+                cursor,
+                id: id.to_string(),
+                text: text.to_string(),
+            }));
     }
 
     /// The IME committed `text` in text client `id`: it replaces the composition (which ends) or,
@@ -247,10 +274,7 @@ impl Tree {
     pub(super) fn text_client_finish(&mut self) -> Option<Vec<Event>> {
         let (target, text) = self.client_composition.take()?;
         let events = if self.entries.contains_key(target.as_str()) {
-            vec![
-                json_event!({"type":"composition", "id":target, "text":"", "cursor":null}),
-                json_event!({"type":"textInput", "id":target, "text":text}),
-            ]
+            vec![composition_end(&target), text_input(&target, text.clone())]
         } else {
             vec![]
         };
@@ -270,7 +294,7 @@ impl Tree {
     pub(super) fn text_client_cancel(&mut self) {
         if let Some((target, _)) = self.client_composition.take() {
             self.pending_interaction_events
-                .push(json_event!({"type":"composition", "id":target, "text":"", "cursor":null}));
+                .push(composition_end(&target));
             self.ime_blocked = Some(ImeBlock {
                 target,
                 boundary_seen: false,
@@ -298,10 +322,14 @@ impl Tree {
                     .filter(|text| !text.is_empty())
                     .map(|text| {
                         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                        vec![
-                            json_event!({"type":"textCommand", "id":id, "command":"paste",
-                        "extend":false, "text":text}),
-                        ]
+                        vec![Event::TextCommand(TextCommand {
+                            anchor: None,
+                            command: "paste",
+                            extend: false,
+                            focus: None,
+                            id: id.clone(),
+                            text: Some(text),
+                        })]
                     })
             }
             _ => Some(vec![]),
@@ -342,9 +370,13 @@ impl Tree {
             client.document_unit(text_api::byte_to_utf16(value, byte))
         };
         let (anchor, focus) = (unit(anchor), unit(focus));
-        vec![
-            json_event!({"type":"textCommand", "id":id, "command":"setSelection",
-            "extend":false, "anchor":anchor, "focus":focus}),
-        ]
+        vec![Event::TextCommand(TextCommand {
+            anchor: Some(anchor),
+            command: "setSelection",
+            extend: false,
+            focus: Some(focus),
+            id: id.to_string(),
+            text: None,
+        })]
     }
 }

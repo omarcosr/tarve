@@ -1,8 +1,16 @@
 use crate::{
     byte_handles::{Bytes, Payload},
-    event::{Event, Frequent, json_event},
+    event::{
+        Click, Context, DiffLineClick, DiffShowMore, DiffToggleFile, DragDrop, DragStart, Escape,
+        Event, Frequent, Highlight, Hover, ImageError, Key, MarkdownLink, MotionComplete,
+        MotionSettled, RowHeight, Target, TextValue, ValueChange, VirtualListFocus,
+        VirtualListRows, WindowFocus,
+    },
     paint::{GradientGeometry, PaintGradient, PaintTarget, inner_corner_radii},
-    protocol::{ImageSource, Node, NodeKind, ScrollOrientation, TreeMutation},
+    protocol::{
+        ImageSource, Node, NodeKind, NodeStyle, ScrollOrientation, StyleKey, StyleRead, StyleValue,
+        TreeMutation, View,
+    },
     rich::{self, DiffRow, DiffRowKind, RichContent},
     text::{
         AccessibilityTextLine, DiffPaintArea, DiffPaintDecorations, TEXT_KEYS, TextEngine,
@@ -11,7 +19,8 @@ use crate::{
 };
 #[cfg(feature = "fxhash")]
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
 #[cfg(not(feature = "fxhash"))]
 use std::collections::{HashMap, HashSet};
 use std::{
@@ -53,6 +62,8 @@ mod image_animations;
 mod image_cache;
 mod image_decode;
 mod image_frames;
+pub(crate) use image_decode::{raster_oriented, raster_sized, read_file_dimensions, read_header};
+pub(crate) use image_frames::FrameReader;
 #[cfg(test)]
 pub(crate) use image_frames::testing as animated_image_files;
 mod image_load;
@@ -111,49 +122,49 @@ pub const FRAME_OVERLAY_SAMPLES: usize = 120;
 const FRAME_OVERLAY_CEILING_MS: f64 = 1000.0 / 30.0;
 const FRAME_OVERLAY_BUDGET_MS: f64 = 1000.0 / 60.0;
 
-const LAYOUT_KEYS: &[&str] = &[
-    "width",
-    "height",
-    "minWidth",
-    "minHeight",
-    "maxWidth",
-    "maxHeight",
-    "overflow",
-    "flex",
-    "grow",
-    "basis",
-    "shrink",
-    "aspectRatio",
-    "boxSizing",
-    "direction",
-    "wrap",
-    "gap",
-    "rowGap",
-    "columnGap",
-    "padding",
-    "margin",
-    "align",
-    "justify",
-    "alignSelf",
-    "alignContent",
-    "justifyItems",
-    "justifySelf",
-    "display",
-    "columns",
-    "rows",
-    "autoRows",
-    "autoColumns",
-    "gridColumn",
-    "gridRow",
-    "autoFlow",
-    "order",
-    "borderWidth",
-    "position",
-    "top",
-    "right",
-    "bottom",
-    "left",
-    "textDirection",
+const LAYOUT_KEYS: &[StyleKey] = &[
+    StyleKey::Width,
+    StyleKey::Height,
+    StyleKey::MinWidth,
+    StyleKey::MinHeight,
+    StyleKey::MaxWidth,
+    StyleKey::MaxHeight,
+    StyleKey::Overflow,
+    StyleKey::Flex,
+    StyleKey::Grow,
+    StyleKey::Basis,
+    StyleKey::Shrink,
+    StyleKey::AspectRatio,
+    StyleKey::BoxSizing,
+    StyleKey::Direction,
+    StyleKey::Wrap,
+    StyleKey::Gap,
+    StyleKey::RowGap,
+    StyleKey::ColumnGap,
+    StyleKey::Padding,
+    StyleKey::Margin,
+    StyleKey::Align,
+    StyleKey::Justify,
+    StyleKey::AlignSelf,
+    StyleKey::AlignContent,
+    StyleKey::JustifyItems,
+    StyleKey::JustifySelf,
+    StyleKey::Display,
+    StyleKey::Columns,
+    StyleKey::Rows,
+    StyleKey::AutoRows,
+    StyleKey::AutoColumns,
+    StyleKey::GridColumn,
+    StyleKey::GridRow,
+    StyleKey::AutoFlow,
+    StyleKey::Order,
+    StyleKey::BorderWidth,
+    StyleKey::Position,
+    StyleKey::Top,
+    StyleKey::Right,
+    StyleKey::Bottom,
+    StyleKey::Left,
+    StyleKey::TextDirection,
 ];
 
 /// Node kinds whose paint depends only on their own state, their ancestors' and their
@@ -182,33 +193,16 @@ fn paints_retained(entry: &Entry) -> bool {
 /// Whether a `LAYOUT_KEYS` and whether a `TEXT_KEYS` value differs between two styles (an
 /// absent key reads as null). Interned equal styles share one allocation; otherwise only
 /// the keys the styles have are compared, not a lookup in both per known key.
-fn style_key_changes(
-    next: &crate::protocol::NodeStyle,
-    previous: &crate::protocol::NodeStyle,
-) -> (bool, bool) {
-    if std::ptr::eq::<Value>(&**next, &**previous) {
+fn style_key_changes(next: &NodeStyle, previous: &NodeStyle) -> (bool, bool) {
+    if NodeStyle::ptr_eq(next, previous) {
         return (false, false);
     }
-    let (Some(next_map), Some(previous_map)) = (next.as_object(), previous.as_object()) else {
-        let differs = |key: &&str| next[*key] != previous[*key];
-        return (
-            LAYOUT_KEYS.iter().any(differs),
-            TEXT_KEYS.iter().any(differs),
-        );
-    };
     let (mut layout, mut text) = (false, false);
-    let mut note = |key: &str| {
-        layout |= LAYOUT_KEYS.contains(&key);
-        text |= TEXT_KEYS.contains(&key);
-    };
-    for (key, value) in next_map {
-        if previous_map.get(key).unwrap_or(&Value::Null) != value {
-            note(key);
-        }
-    }
-    for (key, value) in previous_map {
-        if !next_map.contains_key(key) && !value.is_null() {
-            note(key);
+    for key in next.keys().union(previous.keys()).iter() {
+        let null = &StyleValue::Null;
+        if next.get(key).unwrap_or(null) != previous.get(key).unwrap_or(null) {
+            layout |= LAYOUT_KEYS.contains(&key);
+            text |= TEXT_KEYS.contains(&key);
         }
     }
     (layout, text)
@@ -513,22 +507,30 @@ impl MotionTrack {
 }
 
 fn motion_transition(node: &Node, property: &str) -> Option<(f64, f64, MotionEasing)> {
-    let transitions = node.style.get("transition")?.as_object()?;
+    let transitions = node.style.field_of(StyleKey::Transition)?;
     let config = transitions
-        .get(property)
-        .or_else(|| transitions.get("all"))?
-        .as_object()?;
-    run_timing(config, 200.0, true)
+        .field(property)
+        .or_else(|| transitions.field("all"))?;
+    config
+        .is_object()
+        .then(|| run_timing(config, 200.0, true))?
 }
 
 /// How a `layout` node moves to a new box: `transition.layout`, else `transition.all`, else a
 /// transition's defaults (200 ms, ease). None: it jumps there.
 fn layout_transition(node: &Node) -> Option<(f64, f64, MotionEasing)> {
-    let transitions = node.style.get("transition").and_then(Value::as_object);
-    match transitions
-        .and_then(|transitions| transitions.get("layout").or_else(|| transitions.get("all")))
-    {
-        Some(config) => run_timing(config.as_object()?, 200.0, true),
+    let transitions = node
+        .style
+        .field_of(StyleKey::Transition)
+        .filter(|transitions| transitions.is_object());
+    match transitions.and_then(|transitions| {
+        transitions
+            .field("layout")
+            .or_else(|| transitions.field("all"))
+    }) {
+        Some(config) => config
+            .is_object()
+            .then(|| run_timing(config, 200.0, true))?,
         None => Some((200.0, 0.0, MotionEasing::Ease)),
     }
 }
@@ -540,16 +542,18 @@ fn hex_of(colour: Color) -> String {
 
 /// Corner radii in CSS order (top-left, top-right, bottom-right, bottom-left):
 /// a number rounds every corner, an object names each corner.
-pub(crate) fn corner_radii(value: &Value) -> Option<[f32; 4]> {
+pub(crate) fn corner_radii(value: View<'_>) -> Option<[f32; 4]> {
     if let Some(radius) = value.as_f64() {
         return radius.is_finite().then(|| [radius.max(0.0) as f32; 4]);
     }
-    let object = value.as_object()?;
+    if !value.is_object() {
+        return None;
+    }
     Some(
         ["topLeft", "topRight", "bottomRight", "bottomLeft"].map(|corner| {
-            object
-                .get(corner)
-                .and_then(Value::as_f64)
+            value
+                .field(corner)
+                .and_then(View::as_f64)
                 .filter(|radius| radius.is_finite())
                 .unwrap_or(0.0)
                 .max(0.0) as f32
@@ -566,12 +570,23 @@ pub(crate) fn next_frame_after(time_ms: f64, frame_ms: f64) -> f64 {
 /// A transform as a motion vector: x, y, scaleX, scaleY, rotate (deg), skewX (deg),
 /// skewY (deg), originX, originY (fractions of the box), xPercent, yPercent (CSS
 /// `translate(%)`: percents of the box's own width / height); identity where unset.
-fn transform_vector(transform: Option<&serde_json::Map<String, Value>>) -> Vec<f32> {
-    let number = |key: &str| {
-        transform
-            .and_then(|transform| transform.get(key))
-            .and_then(Value::as_f64)
-    };
+fn transform_vector(transform: View<'_>) -> Vec<f32> {
+    match transform.value() {
+        Some(StyleValue::Transform(typed)) => {
+            let fields = typed.fields();
+            transform_vector_with(|key| {
+                tarve_style::Transform::NAMES
+                    .iter()
+                    .position(|name| *name == key)
+                    .and_then(|index| fields[index])
+            })
+        }
+        _ => transform_vector_with(|key| transform.field(key).and_then(View::as_f64)),
+    }
+}
+
+/// `transform_vector` of a transform whose fields `number` reads by name.
+fn transform_vector_with(number: impl Fn(&str) -> Option<f64>) -> Vec<f32> {
     let scale = number("scale").unwrap_or(1.0);
     vec![
         number("x").unwrap_or(0.0) as f32,
@@ -591,14 +606,20 @@ fn transform_vector(transform: Option<&serde_json::Map<String, Value>>) -> Vec<f
 /// The value a property resolves to for `state`, as a motion vector.
 fn motion_value(node: &Node, property: &str, state: VisualState) -> Option<Vec<f32>> {
     match property {
-        "radius" => corner_radii(visual_value(node, "radius", state)).map(|radii| radii.to_vec()),
-        "background" => Some(background_vector(visual_value(node, "background", state))),
+        "radius" => {
+            corner_radii(visual_value(node, StyleKey::Radius, state)).map(|radii| radii.to_vec())
+        }
+        "background" => Some(background_vector(visual_value(
+            node,
+            StyleKey::Background,
+            state,
+        ))),
         "borderColor" => Some(paint_vector(
-            visual_value(node, "borderColor", state),
+            visual_value(node, StyleKey::BorderColor, state),
             "#e4e4e7",
         )),
         "foreground" => {
-            let value = visual_value(node, "foreground", state);
+            let value = visual_value(node, StyleKey::Foreground, state);
             (value.is_string() || value.is_object()).then(|| paint_vector(value, "#18181b"))
         }
         "boxShadow" => Some(
@@ -622,13 +643,15 @@ fn motion_value(node: &Node, property: &str, state: VisualState) -> Option<Vec<f
         ),
         // x, y, scaleX, scaleY, rotate (deg), skewX (deg), skewY (deg), originX, originY
         // (fractions of the box), xPercent, yPercent.
-        "transform" => Some(transform_vector(
-            visual_value(node, "transform", state).as_object(),
-        )),
+        "transform" => Some(transform_vector(visual_value(
+            node,
+            StyleKey::Transform,
+            state,
+        ))),
         // The lens of a glass box: blur, saturate, refraction, highlight, magnify, then each
         // backdrop colour function as (its index in `ColorFunction::ALL`, its amount). A box with
         // no glass in a state has nothing to move from or to (the merge key never animates).
-        "glass" => glass_params(visual_value(node, "glass", state)).map(|glass| {
+        "glass" => glass_params(visual_value(node, StyleKey::Glass, state)).map(|glass| {
             let mut values = vec![
                 glass.blur,
                 glass.saturate,
@@ -654,12 +677,17 @@ fn motion_value(node: &Node, property: &str, state: VisualState) -> Option<Vec<f
                 .unwrap_or_default(),
         ),
         // 1 visible, 0 hidden: shown while the run is between them (`Tree::own_hidden`).
-        "visibility" => match visual_value(node, "visibility", state).as_str() {
-            Some("hidden") => Some(vec![0.0]),
-            Some("visible") => Some(vec![1.0]),
-            _ => None,
-        },
-        _ => visual_value(node, property, state)
+        "visibility" => {
+            let visibility = visual_value(node, StyleKey::Visibility, state);
+            if visibility.is_str("hidden") {
+                Some(vec![0.0])
+            } else if visibility.is_str("visible") {
+                Some(vec![1.0])
+            } else {
+                None
+            }
+        }
+        _ => visual_value(node, StyleKey::from_name(property)?, state)
             .as_f64()
             .map(|value| value as f32)
             .filter(|value| value.is_finite())
@@ -766,6 +794,9 @@ fn motion_is_layout(property: &str) -> bool {
 }
 const MAX_SVG_RASTER_DIMENSION: u32 = 4096;
 const MAX_VIRTUAL_MEASUREMENTS_PER_LIST: usize = 100_000;
+/// Removed entries a frame may leave before the bound acts (`remove_entries`), and those that
+/// may wait for the slices before a slice frees at least what was made (`release_retired_slice`).
+const RETIRED_MAX: usize = 50_000;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_DECODED_BYTES: usize = 64 * 1024 * 1024;
@@ -1203,109 +1234,94 @@ pub(crate) enum AccessibilityScrollAlignment {
     Bottom,
 }
 
-fn visual_value<'a>(node: &'a Node, key: &str, state: VisualState) -> &'a Value {
-    let mut value = &node.style[key];
+/// `key` in the state style `state_key` (`hover`, …), unless it is null there (a null in a state
+/// style leaves the key as it was).
+#[inline]
+fn state_value(node: &Node, state_key: StyleKey, key: StyleKey) -> Option<&StyleValue> {
+    style_state_value(&node.style, state_key, key)
+}
 
-    if state.group_hovered
-        && !state.disabled
-        && let Some(candidate) = node
-            .style
-            .get("groupHover")
-            .and_then(|style| style.get(key))
-        && !candidate.is_null()
-    {
-        value = candidate;
-    }
+#[inline]
+fn style_state_value(style: &NodeStyle, state_key: StyleKey, key: StyleKey) -> Option<&StyleValue> {
+    style
+        .get(state_key)?
+        .as_style()?
+        .get(key)
+        .filter(|value| !matches!(value, StyleValue::Null))
+}
 
-    if state.group_active
-        && !state.disabled
-        && let Some(candidate) = node
-            .style
-            .get_key(crate::protocol::StyleKey::GroupActive)
-            .and_then(|style| style.get(key))
-        && !candidate.is_null()
-    {
-        value = candidate;
-    }
+#[inline]
+fn visual_value(node: &Node, key: StyleKey, state: VisualState) -> View<'_> {
+    visual_value_of(&node.style, key, state)
+}
 
-    if state.inactive
-        && let Some(candidate) = node
-            .style
-            .get_key(crate::protocol::StyleKey::Inactive)
-            .and_then(|style| style.get(key))
-        && !candidate.is_null()
-    {
-        value = candidate;
-    }
-
-    if state.hovered
-        && !state.disabled
-        && let Some(candidate) = node.style.get("hover").and_then(|style| style.get(key))
-        && !candidate.is_null()
-    {
-        value = candidate;
-    }
-
-    if state.focus_within
-        && let Some(candidate) = node
-            .style
-            .get("focusWithin")
-            .and_then(|style| style.get(key))
-        && !candidate.is_null()
-    {
-        value = candidate;
-    }
-
-    if state.active
-        && !state.disabled
-        && let Some(candidate) = node.style.get("active").and_then(|style| style.get(key))
-        && !candidate.is_null()
-    {
-        value = candidate;
-    }
-
-    if state.focused
-        && let Some(candidate) = node.style.get("focus").and_then(|style| style.get(key))
-        && !candidate.is_null()
-    {
-        value = candidate;
-    }
-
-    if state.focus_visible
-        && let Some(candidate) = node
-            .style
-            .get("focusVisible")
-            .and_then(|style| style.get(key))
-        && !candidate.is_null()
-    {
-        value = candidate;
-    }
-
-    if state.disabled
-        && let Some(candidate) = node.style.get("disabled").and_then(|style| style.get(key))
-        && !candidate.is_null()
-    {
-        value = candidate;
-    }
-
-    value
+/// `visual_value` of a style.
+fn visual_value_of(style: &NodeStyle, key: StyleKey, state: VisualState) -> View<'_> {
+    let mut value = style.get(key);
+    let mut over = |on: bool, state_key: StyleKey| {
+        if on && let Some(candidate) = style_state_value(style, state_key, key) {
+            value = Some(candidate);
+        }
+    };
+    over(state.group_hovered && !state.disabled, StyleKey::GroupHover);
+    over(state.group_active && !state.disabled, StyleKey::GroupActive);
+    over(state.inactive, StyleKey::Inactive);
+    over(state.hovered && !state.disabled, StyleKey::Hover);
+    over(state.focus_within, StyleKey::FocusWithin);
+    over(state.active && !state.disabled, StyleKey::Active);
+    over(state.focused, StyleKey::Focus);
+    over(state.focus_visible, StyleKey::FocusVisible);
+    over(state.disabled, StyleKey::Disabled);
+    View::of(value, key)
 }
 
 /// Whether the node's style sets `key` directly or in any of its state styles.
-fn style_sets_anywhere(node: &Node, key: crate::protocol::StyleKey) -> bool {
-    // By interned keys (their filter bits worked out once): most styles have no state style.
-    node.style.get_key(key).is_some()
+fn style_sets_anywhere(node: &Node, key: StyleKey) -> bool {
+    node.style.contains(key)
         || crate::protocol::schema::STATE_STYLE_KEYS
             .iter()
             .any(|state| {
                 node.style
-                    .get_key(*state)
-                    .is_some_and(|style| style.get(key.name()).is_some())
+                    .get(*state)
+                    .and_then(StyleValue::as_style)
+                    .is_some_and(|style| style.contains(key))
             })
 }
 
-fn visual_string<'a>(node: &'a Node, key: &str, fallback: &'a str, state: VisualState) -> &'a str {
+fn visual_string<'a>(
+    node: &'a Node,
+    key: StyleKey,
+    fallback: &'a str,
+    state: VisualState,
+) -> &'a str {
+    debug_assert!(
+        crate::protocol::keyword_key(key),
+        "{} holds typed strings",
+        key.name()
+    );
     visual_value(node, key, state).as_str().unwrap_or(fallback)
+}
+
+/// A colour key's colour for `state`: what `color` reads of its string, `fallback`'s for a value
+/// that is no string.
+fn visual_color(node: &Node, key: StyleKey, fallback: &str, state: VisualState) -> Color {
+    style_color(visual_value(node, key, state), fallback)
+}
+
+/// The node's own `foreground` for `state`, as `current_foreground` takes it: `None` for
+/// `currentColor`; a value that is no string reads as `fallback`.
+fn own_foreground(node: &Node, fallback: &str, state: VisualState) -> Option<Color> {
+    let value = visual_value(node, StyleKey::Foreground, state);
+    if !value.is_string() {
+        return (!fallback.eq_ignore_ascii_case("currentColor")).then(|| color(fallback));
+    }
+    if value
+        .as_str()
+        .is_some_and(|value| value.eq_ignore_ascii_case("currentColor"))
+    {
+        return None;
+    }
+    string_color(value)
 }
 
 /// The selection colour of a node that sets none.
@@ -1315,17 +1331,16 @@ const DEFAULT_SELECTION: &str = "#dbeafe";
 /// the node's `inactive.selectionColor` says otherwise, as in Chrome; the default one turns to
 /// `window`'s (the root's) `inactive.selectionColor`, else to its grey, as systems draw it.
 fn selection_color(node: &Node, state: VisualState, window: Option<&Node>) -> Color {
-    if let Some(authored) = visual_value(node, "selectionColor", state).as_str() {
-        return color(authored);
+    if let Some(authored) = string_color(visual_value(node, StyleKey::SelectionColor, state)) {
+        return authored;
     }
     if !state.inactive {
         return color(DEFAULT_SELECTION);
     }
     window
-        .and_then(|window| window.style.get_key(crate::protocol::StyleKey::Inactive))
-        .and_then(|style| style.get("selectionColor"))
-        .and_then(Value::as_str)
-        .map_or_else(|| inactive_selection(color(DEFAULT_SELECTION)), color)
+        .and_then(|window| window.style.get(StyleKey::Inactive)?.as_style())
+        .and_then(|style| string_color(style.at(StyleKey::SelectionColor)))
+        .unwrap_or_else(|| inactive_selection(color(DEFAULT_SELECTION)))
 }
 
 /// `active` as the grey of the same relative luminance: text keeps its contrast on it.
@@ -1362,7 +1377,7 @@ fn an_inactive_selection_keeps_its_relative_luminance() {
     );
 }
 
-fn visual_number(node: &Node, key: &str, fallback: f32, state: VisualState) -> f32 {
+fn visual_number(node: &Node, key: StyleKey, fallback: f32, state: VisualState) -> f32 {
     visual_value(node, key, state)
         .as_f64()
         .map(|value| value as f32)
@@ -1370,71 +1385,23 @@ fn visual_number(node: &Node, key: &str, fallback: f32, state: VisualState) -> f
         .unwrap_or(fallback)
 }
 
-fn visual_state_overrides(node: &Node, key: &str, state: VisualState) -> bool {
-    (state.hovered
-        && !state.disabled
-        && node
-            .style
-            .get("hover")
-            .and_then(|style| style.get(key))
-            .is_some_and(|value| !value.is_null()))
-        || (state.group_hovered
-            && !state.disabled
-            && node
-                .style
-                .get("groupHover")
-                .and_then(|style| style.get(key))
-                .is_some_and(|value| !value.is_null()))
-        || (state.group_active
-            && !state.disabled
-            && node
-                .style
-                .get_key(crate::protocol::StyleKey::GroupActive)
-                .and_then(|style| style.get(key))
-                .is_some_and(|value| !value.is_null()))
-        || (state.inactive
-            && node
-                .style
-                .get_key(crate::protocol::StyleKey::Inactive)
-                .and_then(|style| style.get(key))
-                .is_some_and(|value| !value.is_null()))
-        || (state.focus_within
-            && node
-                .style
-                .get("focusWithin")
-                .and_then(|style| style.get(key))
-                .is_some_and(|value| !value.is_null()))
-        || (state.active
-            && !state.disabled
-            && node
-                .style
-                .get("active")
-                .and_then(|style| style.get(key))
-                .is_some_and(|value| !value.is_null()))
-        || (state.focused
-            && node
-                .style
-                .get("focus")
-                .and_then(|style| style.get(key))
-                .is_some_and(|value| !value.is_null()))
-        || (state.focus_visible
-            && node
-                .style
-                .get("focusVisible")
-                .and_then(|style| style.get(key))
-                .is_some_and(|value| !value.is_null()))
-        || (state.disabled
-            && node
-                .style
-                .get("disabled")
-                .and_then(|style| style.get(key))
-                .is_some_and(|value| !value.is_null()))
+fn visual_state_overrides(node: &Node, key: StyleKey, state: VisualState) -> bool {
+    let sets = |on: bool, state_key: StyleKey| on && state_value(node, state_key, key).is_some();
+    sets(state.hovered && !state.disabled, StyleKey::Hover)
+        || sets(state.group_hovered && !state.disabled, StyleKey::GroupHover)
+        || sets(state.group_active && !state.disabled, StyleKey::GroupActive)
+        || sets(state.inactive, StyleKey::Inactive)
+        || sets(state.focus_within, StyleKey::FocusWithin)
+        || sets(state.active && !state.disabled, StyleKey::Active)
+        || sets(state.focused, StyleKey::Focus)
+        || sets(state.focus_visible, StyleKey::FocusVisible)
+        || sets(state.disabled, StyleKey::Disabled)
 }
 
 /// The running transition or animation of `key` that shows, unless `state`'s style replaces it.
-fn visual_motion<'a>(entry: &'a Entry, key: &str, state: VisualState) -> Option<&'a MotionTrack> {
+fn visual_motion(entry: &Entry, key: StyleKey, state: VisualState) -> Option<&MotionTrack> {
     entry
-        .motion(key)
+        .motion(key.name())
         .filter(|track| track.state_driven || !visual_state_overrides(&entry.node, key, state))
 }
 
@@ -1442,11 +1409,11 @@ fn visual_motion<'a>(entry: &'a Entry, key: &str, state: VisualState) -> Option<
 /// (`active`, `groupActive`) sets `key`, `state` leaves out what the pointer turns on and off
 /// (that look, `hover`, `groupHover`) and no transition to or from them shows, so the box takes
 /// the pointer as it rests and what the press shrinks or moves keeps it.
-fn resting_motion<'a>(
-    entry: &'a Entry,
-    key: &str,
+fn resting_motion(
+    entry: &Entry,
+    key: StyleKey,
     state: VisualState,
-) -> (VisualState, Option<&'a MotionTrack>) {
+) -> (VisualState, Option<&MotionTrack>) {
     let press = VisualState {
         active: true,
         group_active: true,
@@ -1463,7 +1430,7 @@ fn resting_motion<'a>(
         ..state
     };
     let track = entry
-        .motion(key)
+        .motion(key.name())
         .filter(|track| !track.state_driven && !visual_state_overrides(&entry.node, key, rest));
     (rest, track)
 }
@@ -1500,25 +1467,25 @@ fn holds(ids: &[String], id: &str) -> bool {
     ids.binary_search_by(|probe| probe.as_str().cmp(id)).is_ok()
 }
 
-fn visual_motion_number(entry: &Entry, key: &str, fallback: f32, state: VisualState) -> f32 {
+fn visual_motion_number(entry: &Entry, key: StyleKey, fallback: f32, state: VisualState) -> f32 {
     visual_motion(entry, key, state)
         .and_then(|track| track.current.first().copied())
         .unwrap_or_else(|| visual_number(&entry.node, key, fallback, state))
 }
 
-fn visual_optional_number(node: &Node, key: &str, state: VisualState) -> Option<f64> {
+fn visual_optional_number(node: &Node, key: StyleKey, state: VisualState) -> Option<f64> {
     visual_value(node, key, state).as_f64()
 }
 
 /// The box's four corner radii for `state`, following a running `radius` transition.
 fn visual_corner_radii(entry: &Entry, state: VisualState) -> [f64; 4] {
-    corner_radii_with(entry, visual_motion(entry, "radius", state), state)
+    corner_radii_with(entry, visual_motion(entry, StyleKey::Radius, state), state)
 }
 
 /// The box's four corner radii for `state`, at `track`'s value while it runs.
 fn corner_radii_with(entry: &Entry, track: Option<&MotionTrack>, state: VisualState) -> [f64; 4] {
     let animated = track.and_then(|track| <[f32; 4]>::try_from(track.current.as_slice()).ok());
-    let value = visual_value(&entry.node, "radius", state);
+    let value = visual_value(&entry.node, StyleKey::Radius, state);
     animated
         .or_else(|| corner_radii(value))
         .or_else(|| {
@@ -1532,21 +1499,26 @@ fn corner_radii_with(entry: &Entry, track: Option<&MotionTrack>, state: VisualSt
 /// `border-radius: 50%` (per corner too): a percentage of the box. CSS rounds each corner as an
 /// ellipse of its width and height percentages; a circle of the shorter side is the same on a
 /// square and a pill on a longer box, as CSS draws it once radii are scaled to fit.
-pub(crate) fn percent_corner_radii(value: &Value, side: f64) -> Option<[f32; 4]> {
-    let one = |value: &Value| -> Option<f32> {
+pub(crate) fn percent_corner_radii(value: View<'_>, side: f64) -> Option<[f32; 4]> {
+    let one = |value: View<'_>| -> Option<f32> {
         if let Some(number) = value.as_f64() {
             return Some(number.max(0.0) as f32);
         }
-        let percent: f64 = value.as_str()?.trim().strip_suffix('%')?.parse().ok()?;
+        let percent: f64 = match value.value() {
+            Some(&StyleValue::Length(percent, tarve_style::Unit::Percent)) => percent,
+            _ => value.as_str()?.trim().strip_suffix('%')?.parse().ok()?,
+        };
         Some((side * percent / 100.0).max(0.0) as f32)
     };
     if value.is_string() {
         return one(value).map(|radius| [radius; 4]);
     }
-    let object = value.as_object()?;
+    if !value.is_object() {
+        return None;
+    }
     Some(
         ["topLeft", "topRight", "bottomRight", "bottomLeft"]
-            .map(|corner| object.get(corner).and_then(one).unwrap_or(0.0)),
+            .map(|corner| value.field(corner).and_then(one).unwrap_or(0.0)),
     )
 }
 
@@ -1674,8 +1646,8 @@ impl SharedNode {
             return style;
         }
         let style = SimpleStyle {
-            radii: corner_radii(&self.0.style["radius"]).unwrap_or([0.0; 4]),
-            padding: self.0.insets("padding"),
+            radii: corner_radii(self.0.style.at(StyleKey::Radius)).unwrap_or([0.0; 4]),
+            padding: self.0.insets(StyleKey::Padding),
             font_size: self.0.font_size(14.0),
         };
         self.2.set(Some(style));
@@ -1722,56 +1694,67 @@ impl std::ops::DerefMut for SharedNode {
 /// Style keys a plain box or text may set and still paint through `paint_simple`: layout,
 /// a solid background and corner radius, and the font. Anything else (borders, shadows,
 /// state styles, transforms, opacity, motion…) takes the full paint.
-const SIMPLE_PAINT_KEYS: &[&str] = &[
-    "width",
-    "height",
-    "minWidth",
-    "minHeight",
-    "maxWidth",
-    "maxHeight",
-    "flex",
-    "grow",
-    "basis",
-    "shrink",
-    "aspectRatio",
-    "boxSizing",
-    "direction",
-    "wrap",
-    "gap",
-    "rowGap",
-    "columnGap",
-    "padding",
-    "margin",
-    "align",
-    "justify",
-    "alignSelf",
-    "alignContent",
-    "justifyItems",
-    "justifySelf",
-    "columns",
-    "rows",
-    "autoRows",
-    "autoColumns",
-    "gridColumn",
-    "gridRow",
-    "autoFlow",
-    "order",
-    "position",
-    "top",
-    "right",
-    "bottom",
-    "left",
-    "background",
-    "radius",
-    "foreground",
-    "fontSize",
-    "fontWeight",
-    "fontFamily",
-    "lineHeight",
-    "textAlign",
-    "textDirection",
-    "cursor",
+const SIMPLE_PAINT_KEYS: &[StyleKey] = &[
+    StyleKey::Width,
+    StyleKey::Height,
+    StyleKey::MinWidth,
+    StyleKey::MinHeight,
+    StyleKey::MaxWidth,
+    StyleKey::MaxHeight,
+    StyleKey::Flex,
+    StyleKey::Grow,
+    StyleKey::Basis,
+    StyleKey::Shrink,
+    StyleKey::AspectRatio,
+    StyleKey::BoxSizing,
+    StyleKey::Direction,
+    StyleKey::Wrap,
+    StyleKey::Gap,
+    StyleKey::RowGap,
+    StyleKey::ColumnGap,
+    StyleKey::Padding,
+    StyleKey::Margin,
+    StyleKey::Align,
+    StyleKey::Justify,
+    StyleKey::AlignSelf,
+    StyleKey::AlignContent,
+    StyleKey::JustifyItems,
+    StyleKey::JustifySelf,
+    StyleKey::Columns,
+    StyleKey::Rows,
+    StyleKey::AutoRows,
+    StyleKey::AutoColumns,
+    StyleKey::GridColumn,
+    StyleKey::GridRow,
+    StyleKey::AutoFlow,
+    StyleKey::Order,
+    StyleKey::Position,
+    StyleKey::Top,
+    StyleKey::Right,
+    StyleKey::Bottom,
+    StyleKey::Left,
+    StyleKey::Background,
+    StyleKey::Radius,
+    StyleKey::Foreground,
+    StyleKey::FontSize,
+    StyleKey::FontWeight,
+    StyleKey::FontFamily,
+    StyleKey::LineHeight,
+    StyleKey::TextAlign,
+    StyleKey::TextDirection,
+    StyleKey::Cursor,
 ];
+
+/// A solid colour a plain box paints: not a gradient, theme object, function or currentColor.
+fn plain_colour(value: &StyleValue) -> bool {
+    match value {
+        StyleValue::Color(_) => true,
+        StyleValue::Str(colour) => {
+            !colour.contains('(') && !colour.eq_ignore_ascii_case("currentColor")
+        }
+        _ => false,
+    }
+}
 
 /// A view, row, column or plain text whose paint is its background and its text alone.
 fn simple_paint(node: &Node) -> bool {
@@ -1780,22 +1763,16 @@ fn simple_paint(node: &Node) -> bool {
         || node.portal
         || node.extra().highlight.is_some()
         || node.rich.is_some()
-        || !node.extra().runs.is_null()
+        || node.extra().runs.is_some()
         || node.disabled
     {
         return false;
     }
-    let Some(style) = node.style.as_object() else {
-        return node.style.is_null();
-    };
-    style.iter().all(|(key, value)| {
-        SIMPLE_PAINT_KEYS.contains(&key.as_str())
-            && match key.as_str() {
-                // A colour, not a gradient, theme object or currentColor.
-                "background" | "foreground" => value.as_str().is_some_and(|colour| {
-                    !colour.contains('(') && !colour.eq_ignore_ascii_case("currentColor")
-                }),
-                "radius" => value.is_number(),
+    node.style.iter().all(|(key, value)| {
+        SIMPLE_PAINT_KEYS.contains(&key)
+            && match key {
+                StyleKey::Background | StyleKey::Foreground => plain_colour(value),
+                StyleKey::Radius => matches!(value, StyleValue::Number(_)),
                 _ => true,
             }
     })
@@ -1846,6 +1823,11 @@ struct EntryRare {
     virtual_initial_layout: bool,
     virtual_scroll_generation: u64,
     motions: HashMap<String, MotionTrack>,
+    /// A node whose colours read `currentcolor` (`NodeFlags::CURRENT_COLOR`): its style as it
+    /// came, while the node holds it resolved (`Tree::resolve_current_colours`).
+    authored_style: Option<NodeStyle>,
+    /// What that resolution read: its parent's colour, the scheme and its state.
+    current: Option<(tarve_style::Rgba, bool, VisualState)>,
 }
 
 impl EntryRare {
@@ -1858,6 +1840,8 @@ impl EntryRare {
             && !self.virtual_initial_layout
             && self.virtual_scroll_generation == 0
             && self.motions.capacity() == 0
+            && self.authored_style.is_none()
+            && self.current.is_none()
     }
 }
 
@@ -1878,6 +1862,14 @@ impl Entry {
 
     fn rare_mut(&mut self) -> &mut EntryRare {
         self.rare.get_or_insert_with(Box::default)
+    }
+
+    /// Its node's style as it came: before `Tree::resolve_current_colours` resolved its colours.
+    fn authored_style(&self) -> &NodeStyle {
+        self.rare
+            .as_deref()
+            .and_then(|rare| rare.authored_style.as_ref())
+            .unwrap_or(&self.node.style)
     }
 
     /// Sideways scroll of a single-line `Input`'s text in its content box (`Tree::input_scroll_x`);
@@ -2038,14 +2030,10 @@ fn motion_tracks_for_node(
     // Every track is one of MOTION_PROPERTIES and needs a `transition` to start or survive an
     // update, or an `animation`: without either there is none, and no style value need be read.
     // A `layout` node's move (`animate_layout_moves`) goes on while it keeps `layout`.
-    if node
-        .style
-        .get("transition")
-        .and_then(Value::as_object)
-        .is_none()
+    if !node.style.at(StyleKey::Transition).is_object()
         && node
             .style
-            .get("animation")
+            .field_of(StyleKey::Animation)
             .is_none_or(|value| !value.is_object())
     {
         return previous
@@ -2105,28 +2093,29 @@ fn motion_tracks_for_node(
                 motions.insert((*property).to_string(), track);
             }
         } else {
+            let motion_from = node.extra().motion_from.as_deref();
             let from = if *property == "transform" {
                 // Unset fields of a from-transform take the target's (its origin, mostly).
-                node.extra()
-                    .motion_from
-                    .get("transform")
-                    .and_then(Value::as_object)
+                motion_from
+                    .and_then(|from| match &from.transform {
+                        Some(crate::protocol::MotionTransform::Fields(from)) => Some(from),
+                        _ => None,
+                    })
                     .map(|from| {
-                        let mut merged = visual_value(node, "transform", base)
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default();
-                        merged.extend(from.clone());
-                        transform_vector(Some(&merged))
+                        let own = visual_value(node, StyleKey::Transform, base);
+                        transform_vector_with(|key| {
+                            match crate::protocol::MotionFrom::transform_field(from, key) {
+                                Some(value) => value,
+                                None => own.field(key)?.as_f64(),
+                            }
+                        })
                     })
             } else {
                 None
             };
             let from = from.or_else(|| {
-                node.extra()
-                    .motion_from
-                    .get(*property)
-                    .and_then(Value::as_f64)
+                motion_from
+                    .and_then(|from| from.number(property))
                     .map(|value| value as f32)
                     .filter(|value| value.is_finite())
                     .map(|value| {
@@ -2397,6 +2386,8 @@ pub struct Tree {
     motion_frame_ms: f64,
     caret_activity_ms: f64,
     edit_history: HashMap<String, EditHistory>,
+    /// Each text field's count of the user's edits (`TextValue::edits`).
+    edits: HashMap<String, u32>,
     /// The edit menu of text fields and selectable text, from the first one asked for on.
     edit_menu: Option<Box<edit_menu::EditMenuState>>,
     /// The popup menu the app opened, while the tree draws it (`popup_menu`).
@@ -2453,6 +2444,18 @@ pub struct Tree {
     /// list's worth of them would hold up the update that removed them.
     #[expect(clippy::vec_box, reason = "removed entries are not moved")]
     retired_entries: Vec<Box<Entry>>,
+    /// Removed entries a frame has gone past, freed a slice at a time between events
+    /// (`release_retired_slice`): freeing ten thousand rows at once held input back for tens
+    /// of milliseconds.
+    #[expect(clippy::vec_box, reason = "removed entries are not moved")]
+    releasing: Vec<Box<Entry>>,
+    /// Entries made since the last slice: over the bound, a slice frees at least as many.
+    made: usize,
+    /// The window loop frees removed entries in slices (it retires frames, `retire_frame`).
+    sliced: bool,
+    /// How many removed entries may wait before the bound acts (`RETIRED_MAX`; tests set their
+    /// own).
+    pub(crate) retired_max: usize,
     /// Removed texts whose text engine state is still to drop, with their kind.
     text_forget: HashMap<NodeKey, NodeKind>,
     /// Subtrees the last whole layout left as they were (`defer_offscreen_subtrees`), and when.
@@ -2666,8 +2669,8 @@ pub struct Tree {
 /// Period in milliseconds of a node's continuous `spin` rotation, if it has one.
 fn spin_period(node: &Node) -> Option<f64> {
     node.style
-        .get_key(crate::protocol::StyleKey::Spin)
-        .and_then(Value::as_f64)
+        .get(StyleKey::Spin)
+        .and_then(StyleValue::as_f64)
         .filter(|period| period.is_finite() && *period > 0.0)
 }
 
@@ -2734,8 +2737,8 @@ fn has_clickable_run(node: &Node) -> bool {
         && node
             .extra()
             .runs
-            .as_array()
-            .is_some_and(|runs| runs.iter().any(|run| run["id"].is_string()))
+            .as_ref()
+            .is_some_and(|runs| runs.iter().any(|run| run.id.is_some()))
 }
 
 /// A node that reads its own box apart from painting and hit testing (size events, a virtual
@@ -2995,8 +2998,8 @@ fn mirrored_arrow(key: &str) -> &str {
 
 /// A textarea's text width and visible height inside its padding and border.
 fn textarea_viewport(node: &Node, rect: BoxRect) -> (f32, f64) {
-    let pad = node.insets("padding");
-    let border = node.insets("borderWidth");
+    let pad = node.insets(StyleKey::Padding);
+    let border = node.insets(StyleKey::BorderWidth);
     let width = (rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
     let height = (rect.height() - (pad[0] + pad[2] + border[0] + border[2]) as f64).max(0.0);
     (width, height)
@@ -3080,24 +3083,23 @@ impl NodeFlags {
     /// A maximize button (`windowAction: "toggleMaximize"`, `Tree::maximize_button_rect`).
     const MAXIMIZE: u32 = 1 << 28;
     const GROUP_ACTIVE: u32 = 1 << 29;
+    /// A colour reads `currentcolor` beyond a plain foreground (`Tree::resolve_current_colours`).
+    const CURRENT_COLOR: u32 = 1 << 30;
 
     fn of(node: &Node) -> Self {
         use crate::protocol::StyleKey;
         use crate::protocol::pointer_handlers;
         use crate::protocol::schema::STATE_STYLE_KEYS;
         let spinning = spin_period(node).is_some();
-        let sticky = node
-            .style
-            .get_key(StyleKey::Position)
-            .is_some_and(|position| position == "sticky");
-        // By interned key (its filter bits worked out once): every created node asks.
-        let transformed = node.style.get_key(StyleKey::Transform).is_some()
-            || node.style.get_key(StyleKey::TransformMatrix).is_some()
+        let sticky = node.style.at(StyleKey::Position).is_str("sticky");
+        let transformed = node.style.contains(StyleKey::Transform)
+            || node.style.contains(StyleKey::TransformMatrix)
             || spinning
             || STATE_STYLE_KEYS.iter().any(|state| {
                 node.style
-                    .get_key(*state)
-                    .is_some_and(|style| style.get("transform").is_some())
+                    .get(*state)
+                    .and_then(StyleValue::as_style)
+                    .is_some_and(|style| style.contains(StyleKey::Transform))
             });
         let bits = [
             (spinning, Self::SPIN),
@@ -3119,15 +3121,11 @@ impl NodeFlags {
             (node.kind == NodeKind::Scene, Self::SCENE),
             (node.report_pointer, Self::REPORT_POINTER),
             (
-                node.style
-                    .get_key(StyleKey::GroupHover)
-                    .is_some_and(Value::is_object),
+                node.style.at(StyleKey::GroupHover).is_object(),
                 Self::GROUP_HOVER,
             ),
             (
-                node.style
-                    .get_key(StyleKey::GroupActive)
-                    .is_some_and(Value::is_object),
+                node.style.at(StyleKey::GroupActive).is_object(),
                 Self::GROUP_ACTIVE,
             ),
             (
@@ -3152,9 +3150,14 @@ impl NodeFlags {
             (node.extra().layout, Self::LAYOUT),
             (
                 node.style
-                    .get_key(StyleKey::Inactive)
-                    .and_then(Value::as_object)
-                    .is_some_and(|style| style.keys().any(|key| key != "selectionColor")),
+                    .get(StyleKey::Inactive)
+                    .and_then(StyleValue::as_style)
+                    .is_some_and(|style| {
+                        style
+                            .keys()
+                            .iter()
+                            .any(|key| key != StyleKey::SelectionColor)
+                    }),
                 Self::INACTIVE,
             ),
             (
@@ -3167,14 +3170,15 @@ impl NodeFlags {
                 node.extra().window_action == "toggleMaximize",
                 Self::MAXIMIZE,
             ),
+            (node.style.reads_current_color(), Self::CURRENT_COLOR),
         ]
         .into_iter()
         .filter(|(on, _)| *on)
         .fold(0, |bits, (_, bit)| bits | bit);
         let z_index = node
             .style
-            .get_key(StyleKey::ZIndex)
-            .and_then(Value::as_f64)
+            .get(StyleKey::ZIndex)
+            .and_then(StyleValue::as_f64)
             .map(|n| n as f32)
             .filter(|n| n.is_finite())
             .unwrap_or(0.0);
@@ -3217,6 +3221,7 @@ pub(crate) struct NodeIndex {
     sticky: HashSet<String>,
     ordered: HashSet<String>,
     maximize_buttons: HashSet<String>,
+    current_colored: HashSet<String>,
     /// Nodes with a non-zero `zIndex`, and it.
     z_index: HashMap<String, f32>,
 }
@@ -3262,6 +3267,7 @@ impl Tree {
             (NodeFlags::STICKY, &mut index.sticky),
             (NodeFlags::ORDERED, &mut index.ordered),
             (NodeFlags::MAXIMIZE, &mut index.maximize_buttons),
+            (NodeFlags::CURRENT_COLOR, &mut index.current_colored),
         ] {
             if changed & bit == 0 {
                 continue;
@@ -3300,7 +3306,8 @@ impl Tree {
             | NodeFlags::LAYOUT
             | NodeFlags::INACTIVE
             | NodeFlags::VISIBILITY
-            | NodeFlags::MAXIMIZE;
+            | NodeFlags::MAXIMIZE
+            | NodeFlags::CURRENT_COLOR;
         if old.z_index != new.z_index || changed & !unstacked != 0 {
             self.stacking_stale = true;
         }
@@ -3453,7 +3460,7 @@ impl Tree {
                     !entry.node.portal
                         && !self.index.z_index.contains_key(&entry.node.id)
                         && (entry.flags.bits & NodeFlags::STICKY != 0
-                            || entry.node.string("position", "relative") == "absolute")
+                            || entry.node.string(StyleKey::Position, "relative") == "absolute")
                 })
                 .collect();
             for &child in &layer {
@@ -3582,7 +3589,7 @@ impl Tree {
         // A block box lays out and paints its children in document order.
         let ordered = !self.ordered_parents.is_empty()
             && self.ordered_parents.contains(&key)
-            && self.entries[key].node.string("display", "flex") != "block";
+            && self.entries[key].node.string(StyleKey::Display, "flex") != "block";
         if ordered || (!self.stacked_parents.is_empty() && self.stacked_parents.contains(&key)) {
             let level = |child: &NodeKey| self.stacking.get(child).copied().unwrap_or(0.0);
             let order = |child: &NodeKey| {
@@ -3618,8 +3625,8 @@ impl Tree {
                 return true;
             };
             let style = &entry.node.style;
-            (entry.bounds.y1 >= from || !style["top"].is_null())
-                && (entry.bounds.y0 <= to || !style["bottom"].is_null())
+            (entry.bounds.y1 >= from || !style.at(StyleKey::Top).is_null())
+                && (entry.bounds.y0 <= to || !style.at(StyleKey::Bottom).is_null())
         };
         std::borrow::Cow::Owned(
             reached
@@ -3748,6 +3755,7 @@ impl Tree {
             motion_frame_ms: MOTION_FRAME_MS,
             caret_activity_ms: 0.0,
             edit_history: HashMap::default(),
+            edits: HashMap::default(),
             edit_menu: None,
             popup_menu: None,
             popup_choices: Vec::new(),
@@ -3775,6 +3783,10 @@ impl Tree {
             layout_pinned: HashSet::default(),
             dirty_entries: HashSet::default(),
             retired_entries: Vec::new(),
+            releasing: Vec::new(),
+            made: 0,
+            sliced: false,
+            retired_max: RETIRED_MAX,
             text_forget: HashMap::default(),
             deferred_subtrees: Vec::new(),
             deferred_subtrees_at: None,
@@ -4012,7 +4024,7 @@ impl Tree {
                 }
             }
             self.pending_motion_events
-                .push(json_event!({"type":"motionComplete", "id":id, "property":property}));
+                .push(Event::MotionComplete(MotionComplete { id, property }));
         }
         if layout_ended {
             self.refresh_layout_hosts();
@@ -4155,7 +4167,7 @@ impl Tree {
             }
             let mut started = Vec::new();
             let mut stopped = Vec::new();
-            if entry.node.style.get("transition").is_some() {
+            if entry.node.style.contains(StyleKey::Transition) {
                 for property in STATE_MOTION_PROPERTIES {
                     // A running `style.animation` owns its properties.
                     if entry
@@ -4263,7 +4275,10 @@ impl Tree {
                     .is_some_and(|track| track.repeat.is_none())
             });
             if !running {
-                events.push(json_event!({"type":"motionSettled", "id":id, "key":wait.key}));
+                events.push(Event::MotionSettled(MotionSettled {
+                    id: id.clone(),
+                    key: wait.key,
+                }));
             }
             running
         });
@@ -4444,11 +4459,14 @@ impl Tree {
     /// A handle for a new node that nothing still holds: not an entry of `old` (an update's
     /// tree, moving over), nor a removed node's waiting to be freed after the frame.
     fn allocate_key(&mut self, old: Option<&Entries>) -> NodeKey {
+        self.made += 1;
         let (retired, forget) = (&self.retired_entries, &self.text_forget);
+        let releasing = &self.releasing;
         self.entries.allocate(|key| {
             old.is_some_and(|old| old.contains_key(key))
                 || forget.contains_key(&key)
                 || retired.iter().any(|entry| entry.node.key == key)
+                || releasing.iter().any(|entry| entry.node.key == key)
         })
     }
     fn insert(&mut self, mut node: Node, key: NodeKey, old: &mut Entries, parent: Option<NodeKey>) {
@@ -4481,10 +4499,19 @@ impl Tree {
         mut node: Node,
         key: NodeKey,
         child_ids: Vec<NodeKey>,
-        previous: Option<Entry>,
+        mut previous: Option<Entry>,
         listed: bool,
     ) {
         node.key = key;
+        // What came before is compared as it came, not as its `currentcolor` resolved.
+        if let Some(prev) = &mut previous
+            && let Some(authored) = prev
+                .rare
+                .as_deref_mut()
+                .and_then(|rare| rare.authored_style.take())
+        {
+            prev.node.style = authored;
+        }
         // The text engine finds a node's state by the kind it was kept for (`TextEngine::forget`):
         // a removal later looks only by the new kind.
         if let Some(prev) = &previous
@@ -4501,6 +4528,24 @@ impl Tree {
         {
             self.reported_sizes.remove(&node.id);
             self.dirty.layout = true;
+        }
+        // A value the app sent before it saw the user's latest edit: what was typed since stays,
+        // and that edit's `change` takes it to the app (`NodeExtra::seen_edits`).
+        let seen = node.extra().seen_edits;
+        if let Some(seen) = seen {
+            let stale = previous.as_ref().filter(|prev| {
+                prev.node.kind == node.kind
+                    && self
+                        .edits
+                        .get(&node.id)
+                        .is_some_and(|&latest| latest > seen)
+            });
+            let extra = node.extra_mut();
+            extra.seen_edits = None;
+            if let Some(prev) = stale {
+                extra.value.clone_from(&prev.node.extra().value);
+                extra.runs.clone_from(&prev.node.extra().runs);
+            }
         }
         // Any external value change invalidates undo history immediately, so a
         // controlled value that later returns to an old string (A -> B -> A)
@@ -4613,7 +4658,14 @@ impl Tree {
         let mut measure_dirty = true;
         if let Some(prev) = &previous {
             let syntax_theme_changed = node.extra().syntax_theme != prev.node.extra().syntax_theme;
-            if let Some(incoming) = node.extra().value.as_deref()
+            let rebased = seen.is_some()
+                && node
+                    .extra()
+                    .value
+                    .as_deref()
+                    .is_some_and(|incoming| self.rebase_ime(&node.id, incoming));
+            if !rebased
+                && let Some(incoming) = node.extra().value.as_deref()
                 && let Some(ime) = self
                     .ime
                     .as_ref()
@@ -4718,20 +4770,28 @@ impl Tree {
                         // The node hears it (`onError`); the host reports it to the app only
                         // when no handler takes it.
                         if previous.is_none() || source_changed {
-                            self.pending_layout_events.push(json_event!({
-                                "type":"imageError", "id":node.id, "src":node.extra().src, "message":e
-                            }));
+                            self.pending_layout_events
+                                .push(Event::ImageError(ImageError {
+                                    id: node.id.clone(),
+                                    message: e,
+                                    src: node.extra().src.as_str().to_owned(),
+                                }));
                         } else {
                             self.warnings.push(format!("Image '{}': {e}", node.id));
                         }
                     }
                 }
             } else if is_remote_image(&node) && (previous.is_none() || source_changed) {
-                if self.remote_images.get(&node.extra().src) == Some(&RemoteImageState::Failed) {
+                if self.remote_images.get(node.extra().src.as_str())
+                    == Some(&RemoteImageState::Failed)
+                {
                     // Failed before (another node, an earlier mount): it is not fetched again.
-                    self.pending_layout_events.push(json_event!({
-                        "type":"imageError", "id":node.id, "src":node.extra().src, "message":"image failed to load"
-                    }));
+                    self.pending_layout_events
+                        .push(Event::ImageError(ImageError {
+                            id: node.id.clone(),
+                            message: "image failed to load".into(),
+                            src: node.extra().src.as_str().to_owned(),
+                        }));
                 } else if !self.images.contains_key(&key) {
                     // Fetched once painted.
                     (self.remote_image_named)(&node.extra().src);
@@ -4857,9 +4917,9 @@ impl Tree {
         if let Some(prev) = &previous
             && let Some(parent) = prev.parent
             && ((prev.flags.bits ^ flags.bits) & NodeFlags::TRANSFORM != 0
-                || prev.node.style.get("filter") != node.style.get("filter")
-                || style_sets_anywhere(&prev.node, crate::protocol::StyleKey::Filter)
-                    != style_sets_anywhere(&node, crate::protocol::StyleKey::Filter))
+                || prev.node.style.get(StyleKey::Filter) != node.style.get(StyleKey::Filter)
+                || style_sets_anywhere(&prev.node, StyleKey::Filter)
+                    != style_sets_anywhere(&node, StyleKey::Filter))
         {
             self.child_ranges.get_mut().remove(&parent);
         }
@@ -4868,7 +4928,7 @@ impl Tree {
             && prev
                 .parent
                 .is_some_and(|parent| self.sticky_layers.contains_key(&parent))
-            && prev.node.style.get("position") != node.style.get("position")
+            && prev.node.style.get(StyleKey::Position) != node.style.get(StyleKey::Position)
         {
             self.stacking_stale = true;
         }
@@ -4886,6 +4946,8 @@ impl Tree {
             virtual_initial_layout,
             virtual_scroll_generation,
             motions,
+            authored_style: None,
+            current: None,
         };
         let entry = Entry {
             node: SharedNode::new(node),
@@ -4991,11 +5053,7 @@ impl Tree {
             if let Some(&at) = patched.get(&key) {
                 let node = &mut nodes[at];
                 if let Some(style) = set.style {
-                    let mut map = node.style.as_object().cloned().unwrap_or_default();
-                    for (key, value) in style {
-                        map.insert(key.into_owned(), value);
-                    }
-                    node.style = crate::protocol::NodeStyle::new(Value::Object(map));
+                    node.style = crate::protocol::merge_set(&node.style, style);
                 }
                 if let Some(text) = set.text {
                     node.text = text;
@@ -5009,12 +5067,15 @@ impl Tree {
             let entry = &self.entries[key];
             let mut node = (*entry.node).clone();
             node.children = Vec::new();
+            if let Some(authored) = entry
+                .rare
+                .as_deref()
+                .and_then(|rare| rare.authored_style.as_ref())
+            {
+                node.style = authored.clone();
+            }
             if let Some(style) = set.style {
-                let mut map = node.style.as_object().cloned().unwrap_or_default();
-                for (key, value) in style {
-                    map.insert(key.into_owned(), value);
-                }
-                node.style = crate::protocol::NodeStyle::new(Value::Object(map));
+                node.style = crate::protocol::merge_set(&node.style, style);
             }
             if let Some(text) = set.text {
                 node.text = text;
@@ -5034,15 +5095,23 @@ impl Tree {
     /// another layout key, rich text…).
     /// Takes the style and text it applies.
     fn set_node_in_place(&mut self, set: &mut crate::protocol::NodeSet, key: NodeKey) -> bool {
-        const PAINT_ONLY: &[&str] = &["background", "foreground", "borderColor", "opacity"];
-        const PLACEMENT: &[&str] = &["left", "top", "right", "bottom", "width", "height"];
+        use StyleKey::{Bottom, Height, Left, Right, Top, Width};
+        const PAINT_ONLY: &[StyleKey] = &[
+            StyleKey::Background,
+            StyleKey::Foreground,
+            StyleKey::BorderColor,
+            StyleKey::Opacity,
+        ];
+        const PLACEMENT: &[StyleKey] = &[Left, Top, Right, Bottom, Width, Height];
         let Some(entry) = self.entries.get_mut(key) else {
             return false;
         };
         let node = &entry.node;
-        if node.style.get("transition").is_some()
-            || node.style.get("animation").is_some()
+        // A node whose colours read `currentcolor` holds them resolved, its style as it came apart.
+        if node.style.contains(StyleKey::Transition)
+            || node.style.contains(StyleKey::Animation)
             || entry.animates()
+            || entry.flags.bits & NodeFlags::CURRENT_COLOR != 0
         {
             return false;
         }
@@ -5051,7 +5120,7 @@ impl Tree {
                 (!PAINT_ONLY.contains(&key) && !PLACEMENT.contains(&key))
                     // A sticky box's insets move where it paints, not where it lays out.
                     || (entry.flags.bits & NodeFlags::STICKY != 0
-                        && matches!(key, "left" | "top" | "right" | "bottom"))
+                        && matches!(key, Left | Top | Right | Bottom))
             })
         {
             return false;
@@ -5060,7 +5129,7 @@ impl Tree {
         if text_changed
             && (node.kind != "text"
                 || node.rich.is_some()
-                || !node.extra().runs.is_null()
+                || node.extra().runs.is_some()
                 || node.extra().highlight.is_some())
         {
             return false;
@@ -5073,16 +5142,13 @@ impl Tree {
         });
         let resized = set.style.as_ref().is_some_and(|style| {
             style.iter().any(|(key, value)| {
-                matches!(key, "width" | "height") && node.style.get(key) != Some(value)
+                matches!(key, Width | Height) && node.style.get(key) != Some(value)
             })
         });
         let known_simple = (entry.node.1.get(), entry.node.2.get());
         let keeps_simple = set.style.as_ref().is_none_or(|style| {
             style.iter().all(|(key, value)| {
-                matches!(key, "background" | "foreground")
-                    && value.as_str().is_some_and(|colour| {
-                        !colour.contains('(') && !colour.eq_ignore_ascii_case("currentColor")
-                    })
+                matches!(key, StyleKey::Background | StyleKey::Foreground) && plain_colour(value)
             })
         });
         // Insets alone move the box: the layout that places it tells the paint how.
@@ -5093,10 +5159,11 @@ impl Tree {
                 .any(|(key, value)| node.style.get(key) != Some(value))
         {
             looks |= style.iter().any(|(key, value)| {
-                !matches!(key, "left" | "top" | "right" | "bottom")
-                    && node.style.get(key) != Some(value)
+                !matches!(key, Left | Top | Right | Bottom) && node.style.get(key) != Some(value)
             });
-            entry.node.style.set_keys(std::mem::take(style));
+            for (key, value) in std::mem::take(style) {
+                entry.node.style.set_typed(key, value);
+            }
             changed = true;
         }
         if placed || text_changed {
@@ -5507,7 +5574,7 @@ impl Tree {
     }
 
     /// Takes a validated batch's removed nodes (`remove_keys`, the subtrees of `roots`) out of
-    /// the tree, to be freed after the frame (`release_retired_entries`).
+    /// the tree, to be freed after the frame (`retire_frame`).
     fn remove_entries(
         &mut self,
         remove_keys: &HashSet<NodeKey>,
@@ -5516,9 +5583,16 @@ impl Tree {
         if remove_keys.is_empty() {
             return Ok(());
         }
-        // Bounded, should no frame come to free them (a hidden window).
-        if self.retired_entries.len() + remove_keys.len() > 50_000 {
-            self.release_retired_entries();
+        // Bounded, should no frame come to retire them: over the bound, this frame's removed
+        // entries go to the slices where the window loop frees them, else they are freed now.
+        // What already waits for the slices is not counted: no removal frees what another left
+        // (the slices keep it bounded, `release_retired_slice`).
+        if self.retired_entries.len() + remove_keys.len() > self.retired_max {
+            if self.sliced {
+                self.releasing.append(&mut self.retired_entries);
+            } else {
+                self.release_retired_entries();
+            }
         }
         // The layout lists that lose nodes are emptied first (their new lists are set at the
         // next layout): removing each node from a long list one by one searched the list.
@@ -5565,7 +5639,7 @@ impl Tree {
             }
             self.reindex(id, removed.flags, NodeFlags::default());
             // Only texts (and diffs) hold anything in the text engine; forgotten after the
-            // frame too (`release_retired_text`).
+            // frame too (`release_retired_slice`).
             if removed.node.is_text() || removed.node.kind == "diff" {
                 self.text_forget.insert(key, removed.node.kind);
                 // Not left for the layouts until then to look over (`shape_unshaped`).
@@ -5593,7 +5667,7 @@ impl Tree {
             if !self.rich_pending.is_empty() {
                 self.forget_rich(id);
             }
-            // Out of every list now: freed after the frame (`release_retired_text`).
+            // Out of every list now: freed after the frame (`release_retired_slice`).
             self.retired_entries.push(removed);
         }
         // What the last layout left for after the frame (`finish_deferred_layout`) or out
@@ -6084,14 +6158,18 @@ impl Tree {
                 .as_ref()
                 .is_none_or(|(next_list, _)| next_list != previous_list)
         {
-            self.pending_interaction_events.push(json_event!({
-                "type":"virtualListFocus", "id":previous_list, "key":Value::Null
-            }));
+            self.pending_interaction_events
+                .push(Event::VirtualListFocus(VirtualListFocus {
+                    id: previous_list.clone(),
+                    key: None,
+                }));
         }
         if let Some((list_id, key)) = &next {
-            self.pending_interaction_events.push(json_event!({
-                "type":"virtualListFocus", "id":list_id, "key":key
-            }));
+            self.pending_interaction_events
+                .push(Event::VirtualListFocus(VirtualListFocus {
+                    id: list_id.clone(),
+                    key: Some(key.clone()),
+                }));
         }
         self.virtual_focus = next;
     }
@@ -6347,12 +6425,14 @@ impl Tree {
                     cache.remove(&oldest);
                 }
                 cache.insert(key.clone(), height);
-                changed.push(json!({"key":key,"height":height}));
+                changed.push(RowHeight { height, key });
             }
             if !changed.is_empty() {
-                self.pending_layout_events.push(json_event!({
-                    "type":"virtualListLayout", "id":list_id, "items":changed
-                }));
+                self.pending_layout_events
+                    .push(Event::VirtualListLayout(VirtualListRows {
+                        id: list_id,
+                        items: changed,
+                    }));
             }
         }
     }
@@ -6942,32 +7022,41 @@ impl Tree {
     }
     /// The boxes of these nodes as of the last layout, shaped like their `size`
     /// events: the content box and where the border box sits in the window.
-    pub fn layout_boxes(&self, ids: &[String]) -> serde_json::Map<String, Value> {
+    pub fn layout_boxes(
+        &self,
+        ids: &[String],
+    ) -> std::collections::BTreeMap<String, crate::event::LayoutBox> {
         let round = |value: f64| (value * 100.0).round() / 100.0;
-        let mut boxes = serde_json::Map::new();
+        let mut boxes = std::collections::BTreeMap::new();
         for id in ids {
             let Some(entry) = self.entries.get(id) else {
                 continue;
             };
-            let pad = entry.node.insets("padding");
-            let border = entry.node.insets("borderWidth");
+            let pad = entry.node.insets(StyleKey::Padding);
+            let border = entry.node.insets(StyleKey::BorderWidth);
             let width =
                 (entry.rect.width() - f64::from(pad[1] + pad[3] + border[1] + border[3])).max(0.0);
             let height =
                 (entry.rect.height() - f64::from(pad[0] + pad[2] + border[0] + border[2])).max(0.0);
-            let mut layout_box = json!({
-                "width":round(width), "height":round(height),
-                "x":round(entry.rect.x0 - self.rtl_shift_above(entry)), "y":round(entry.rect.y0),
-                "borderWidth":round(entry.rect.width()), "borderHeight":round(entry.rect.height())
-            });
             // A scroll area's offsets and reach (DOM scrollLeft, scrollTop, scrollHeight), after any scrollTo.
-            if entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0 || entry.node.kind == "scroll" {
-                layout_box["scrollX"] = json!(round(entry.scroll_x - rtl_scroll_shift(entry)));
-                layout_box["scrollY"] = json!(round(entry.scroll));
-                layout_box["scrollMaxX"] = json!(round(entry.scroll_max_x));
-                layout_box["scrollMaxY"] = json!(round(entry.scroll_max));
-            }
-            boxes.insert(id.clone(), layout_box);
+            let scroll =
+                entry.scroll_max > 0.0 || entry.scroll_max_x > 0.0 || entry.node.kind == "scroll";
+            boxes.insert(
+                id.clone(),
+                crate::event::LayoutBox {
+                    border_height: round(entry.rect.height()),
+                    border_width: round(entry.rect.width()),
+                    detail: None,
+                    height: round(height),
+                    scroll_max_x: scroll.then(|| round(entry.scroll_max_x)),
+                    scroll_max_y: scroll.then(|| round(entry.scroll_max)),
+                    scroll_x: scroll.then(|| round(entry.scroll_x - rtl_scroll_shift(entry))),
+                    scroll_y: scroll.then(|| round(entry.scroll)),
+                    width: round(width),
+                    x: round(entry.rect.x0 - self.rtl_shift_above(entry)),
+                    y: round(entry.rect.y0),
+                },
+            );
         }
         boxes
     }
@@ -6975,9 +7064,17 @@ impl Tree {
     /// padding as laid out, and a grid container's track edges and in-flow items' areas from
     /// the top-left corner of its border box. Taffy keeps no tracks, so the grid lays out once
     /// more, with the way down to it, recording them; the boxes come out as they were.
-    pub fn layout_details(&mut self, ids: &[String]) -> serde_json::Map<String, Value> {
+    pub fn layout_details(
+        &mut self,
+        ids: &[String],
+    ) -> std::collections::BTreeMap<String, crate::event::LayoutBox> {
         let round = |value: f32| (f64::from(value) * 100.0).round() / 100.0;
-        let sides = |rect: taffy::geometry::Rect<f32>| json!({"top":round(rect.top),"right":round(rect.right),"bottom":round(rect.bottom),"left":round(rect.left)});
+        let sides = |rect: taffy::geometry::Rect<f32>| crate::event::Insets {
+            bottom: round(rect.bottom),
+            left: round(rect.left),
+            right: round(rect.right),
+            top: round(rect.top),
+        };
         let mut boxes = self.layout_boxes(ids);
         for id in ids {
             let Some(layout_id) = self.entries.get(id).and_then(|entry| entry.layout_id) else {
@@ -6986,25 +7083,26 @@ impl Tree {
             let Ok(layout) = self.layout.layout(layout_id) else {
                 continue;
             };
-            let mut detail = json!({
-                "margin":sides(layout.margin), "border":sides(layout.border), "padding":sides(layout.padding)
-            });
+            let mut detail = crate::event::LayoutDetail {
+                border: sides(layout.border),
+                grid: None,
+                margin: sides(layout.margin),
+                padding: sides(layout.padding),
+            };
             let grid = self
                 .layout
                 .style(layout_id)
                 .is_ok_and(|style| style.display == Display::Grid);
-            if let Some(tracks) = grid.then(|| self.grid_tracks(layout_id)).flatten() {
-                detail["grid"] = tracks;
-            }
+            detail.grid = grid.then(|| self.grid_tracks(layout_id)).flatten();
             if let Some(layout_box) = boxes.get_mut(id) {
-                layout_box["detail"] = detail;
+                layout_box.detail = Some(detail);
             }
         }
         boxes
     }
     /// The grid `layout_id`'s tracks and items' areas (`layout_details`), from a layout of the
     /// root with it marked dirty: the same inputs as the last layout, so the same boxes.
-    fn grid_tracks(&mut self, layout_id: NodeId) -> Option<Value> {
+    fn grid_tracks(&mut self, layout_id: NodeId) -> Option<crate::event::GridTracks> {
         let (width, height) = self.laid_out_size?;
         let root = self.entries.get(self.root_key())?.layout_id?;
         self.layout.request_grid_tracks(Some(layout_id));
@@ -7021,22 +7119,29 @@ impl Tree {
         let edges = |lines: &[taffy::geometry::Line<f32>]| {
             lines
                 .iter()
-                .map(|line| json!([round(line.start), round(line.end)]))
+                .map(|line| [round(line.start), round(line.end)])
                 .collect::<Vec<_>>()
         };
-        let items: Vec<Value> = tracks
+        let items = tracks
             .items
             .iter()
             .filter_map(|(node, area)| {
                 let key = *self.layout.get_node_context(*node)?;
                 let entry = self.entries.get(key)?;
-                Some(json!({
-                    "id":entry.node.id, "x":round(area.left), "y":round(area.top),
-                    "width":round(area.right - area.left), "height":round(area.bottom - area.top)
-                }))
+                Some(crate::event::GridItem {
+                    height: round(area.bottom - area.top),
+                    id: entry.node.id.to_string(),
+                    width: round(area.right - area.left),
+                    x: round(area.left),
+                    y: round(area.top),
+                })
             })
             .collect();
-        Some(json!({"columns":edges(&tracks.columns), "rows":edges(&tracks.rows), "items":items}))
+        Some(crate::event::GridTracks {
+            columns: edges(&tracks.columns),
+            items,
+            rows: edges(&tracks.rows),
+        })
     }
     /// `size` events for nodes that asked for their size, like a ResizeObserver
     /// on the content box: sent on first layout and whenever it changes.
@@ -7047,8 +7152,8 @@ impl Tree {
                 continue;
             };
             seen.insert(id.clone());
-            let pad = entry.node.insets("padding");
-            let border = entry.node.insets("borderWidth");
+            let pad = entry.node.insets(StyleKey::Padding);
+            let border = entry.node.insets(StyleKey::BorderWidth);
             let width =
                 (entry.rect.width() - f64::from(pad[1] + pad[3] + border[1] + border[3])).max(0.0);
             let height =
@@ -7234,8 +7339,8 @@ impl Tree {
             ) {
             layout.scroll_width() as f64
         } else if entry.node.kind == NodeKind::Code {
-            let pad = entry.node.insets("padding");
-            let border = entry.node.insets("borderWidth");
+            let pad = entry.node.insets(StyleKey::Padding);
+            let border = entry.node.insets(StyleKey::BorderWidth);
             let viewport =
                 (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0);
             (self.text.measure(id, None).0 as f64
@@ -7512,18 +7617,24 @@ impl Tree {
                 || self.highlight_count_queries.get(id) != queries.get(id)
             {
                 let (query, case_sensitive, whole_word) = &queries[id];
-                self.pending_layout_events.push(json_event!({
-                    "type":"highlight", "id":id, "matchCount":count,
-                    "query":query, "caseSensitive":case_sensitive, "wholeWord":whole_word
+                self.pending_layout_events.push(Event::Highlight(Highlight {
+                    case_sensitive: *case_sensitive,
+                    id: id.clone(),
+                    match_count: *count,
+                    query: query.clone(),
+                    whole_word: *whole_word,
                 }));
             }
         }
         for id in self.highlight_counts.keys() {
             if !counts.contains_key(id) && self.entries.contains_key(id) {
                 let (query, case_sensitive, whole_word) = &self.highlight_count_queries[id];
-                self.pending_layout_events.push(json_event!({
-                    "type":"highlight", "id":id, "matchCount":0,
-                    "query":query, "caseSensitive":case_sensitive, "wholeWord":whole_word
+                self.pending_layout_events.push(Event::Highlight(Highlight {
+                    case_sensitive: *case_sensitive,
+                    id: id.clone(),
+                    match_count: 0,
+                    query: query.clone(),
+                    whole_word: *whole_word,
                 }));
             }
         }
@@ -7549,8 +7660,8 @@ impl Tree {
         };
         let node = entry.node.clone();
         let rect = entry.rect;
-        let pad = node.insets("padding");
-        let border = node.insets("borderWidth");
+        let pad = node.insets(StyleKey::Padding);
+        let border = node.insets(StyleKey::BorderWidth);
         let (left, top, right, bottom) = if node.kind == "diff" {
             let Some(RichContent::Diff { rows, .. }) = node.rich.as_deref() else {
                 return;
@@ -7683,6 +7794,12 @@ impl Tree {
         if !self.index.sticky.is_empty() || !self.sticky_painted.is_empty() {
             self.mark_sticky_moved();
         }
+        // A colour `currentcolor` gives changes only with what paints differently.
+        if !self.index.current_colored.is_empty()
+            && (self.dirty.full_paint || self.paint_changed_most || !self.paint_changed.is_empty())
+        {
+            self.resolve_current_colours();
+        }
         self.paint_moves = target.moves_spans();
         if !self.paint_moves {
             for key in std::mem::take(&mut self.paint_moved) {
@@ -7806,8 +7923,8 @@ impl Tree {
         while let Some(key) = current {
             let entry = &self.entries[key];
             let state = self.visual_state_for(&entry.node.id, &entry.node);
-            if visual_motion(entry, "opacity", state).is_none()
-                && visual_number(&entry.node, "opacity", 1.0, state) <= 0.0
+            if visual_motion(entry, StyleKey::Opacity, state).is_none()
+                && visual_number(&entry.node, StyleKey::Opacity, 1.0, state) <= 0.0
             {
                 return true;
             }
@@ -7817,7 +7934,7 @@ impl Tree {
     }
     /// The solid background of a TitleBar laid out at the top of the viewport, if there is one:
     /// on Android the app's top bar, which the status bar above it takes the colour of.
-    pub(crate) fn top_bar_background(&self) -> Option<&str> {
+    pub(crate) fn top_bar_background(&self) -> Option<std::borrow::Cow<'_, str>> {
         if self.viewport.1 <= 0.0 || self.index.titlebars.is_empty() {
             return None;
         }
@@ -7827,8 +7944,7 @@ impl Tree {
             .iter()
             .filter_map(|id| self.entries.get(id))
             .filter(|entry| entry.node.kind == "titlebar" && (entry.rect.y0 - top).abs() < 0.5)
-            .map(|entry| entry.node.string("background", ""))
-            .find(|background| background.starts_with('#'))
+            .find_map(|entry| hex_background(&entry.node))
     }
     /// The laid-out box of a TitleBar's maximize button (`windowAction: "toggleMaximize"`) in
     /// window coordinates: Windows answers the hit test there as for the system's maximize
@@ -7857,7 +7973,7 @@ impl Tree {
         target.fill(
             Fill::NonZero,
             Affine::scale(scale),
-            color(background),
+            color(&background),
             &BoxRect::new(0.0, 0.0, right, f64::from(self.viewport.1) + 1.0),
         );
     }
@@ -7978,7 +8094,7 @@ impl Tree {
             control.value.max(0.0) as usize == caret_slot.min(max_slot)
         });
         let delegate_focused = self.delegate_focused(id);
-        let focus_within = node.style.get("focusWithin").is_some_and(Value::is_object)
+        let focus_within = node.style.at(StyleKey::FocusWithin).is_object()
             && self
                 .focused
                 .as_deref()
@@ -8037,16 +8153,12 @@ impl Tree {
         if self.window_focused == focused {
             return vec![];
         }
-        let mut events = vec![json_event!({"type":"windowFocus", "focused":focused})];
+        let mut events = vec![Event::WindowFocus(WindowFocus::new(focused))];
         if !focused {
-            events.extend(
-                self.outside_dismissal_on_deactivate()
-                    .into_iter()
-                    .map(Event::from),
-            );
+            events.extend(self.outside_dismissal_on_deactivate());
             events.extend(self.cancel_pointer_drag());
             if let Some(blurred) = self.blur() {
-                events.push(json_event!({"type":"blur", "id":blurred}));
+                events.push(Event::Blur(Target::new(blurred)));
             }
         }
         self.set_window_focused(focused);
@@ -8064,12 +8176,13 @@ impl Tree {
                 break;
             };
             // Most boxes set no decoration in any state: skip working out their state.
-            if !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::TextDecoration) {
+            if !style_sets_anywhere(&entry.node, StyleKey::TextDecoration) {
                 current = self.entries.parent_of(entry);
                 continue;
             }
             let state = self.visual_state_for(current_id, &entry.node);
-            if let Some(value) = visual_value(&entry.node, "textDecoration", state).as_str() {
+            if let Some(value) = visual_value(&entry.node, StyleKey::TextDecoration, state).as_str()
+            {
                 return value.to_string();
             }
             current = self.entries.parent_of(entry);
@@ -8085,24 +8198,24 @@ impl Tree {
             let Some(entry) = self.entries.get(current_id) else {
                 break;
             };
-            if !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::TextDecoration) {
+            if !style_sets_anywhere(&entry.node, StyleKey::TextDecoration) {
                 current = self.entries.parent_of(entry);
                 continue;
             }
             let state = self.visual_state_for(current_id, &entry.node);
             let node = &entry.node;
-            if visual_value(node, "textDecoration", state).is_string() {
+            if visual_value(node, StyleKey::TextDecoration, state).is_string() {
                 return DecorationPaint {
-                    style: node.style["textDecorationStyle"]
+                    style: node
+                        .style
+                        .at(StyleKey::TextDecorationStyle)
                         .as_str()
                         .map_or_else(Default::default, crate::text::DecorationStyle::parse),
-                    color: visual_value(node, "textDecorationColor", state)
-                        .as_str()
-                        .map(color),
-                    thickness: visual_value(node, "textDecorationThickness", state)
+                    color: string_color(visual_value(node, StyleKey::TextDecorationColor, state)),
+                    thickness: visual_value(node, StyleKey::TextDecorationThickness, state)
                         .as_f64()
                         .filter(|thickness| thickness.is_finite() && *thickness >= 0.0),
-                    offset: visual_value(node, "textUnderlineOffset", state)
+                    offset: visual_value(node, StyleKey::TextUnderlineOffset, state)
                         .as_f64()
                         .filter(|offset| offset.is_finite()),
                 };
@@ -8112,7 +8225,7 @@ impl Tree {
         DecorationPaint::default()
     }
 
-    fn link_foreground_for(&self, id: &str) -> Option<String> {
+    fn link_foreground_for(&self, id: &str) -> Option<Color> {
         // No link anywhere (looked up once per paint): no ancestor walk per text.
         if !self.paint_has_links {
             return None;
@@ -8128,25 +8241,25 @@ impl Tree {
                 .is_some_and(|control| control.role == "link")
             {
                 let state = self.visual_state_for(current_id, &entry.node);
-                return Some(
-                    visual_string(&entry.node, "foreground", "#18181b", state).to_string(),
-                );
+                return Some(visual_color(
+                    &entry.node,
+                    StyleKey::Foreground,
+                    "#18181b",
+                    state,
+                ));
             }
             current = self.entries.parent_of(entry);
         }
         None
     }
 
-    pub(crate) fn resolved_text_foreground(&self, id: &str, fallback: &str) -> String {
+    pub(crate) fn resolved_text_foreground(&self, id: &str, fallback: &str) -> Color {
         if let Some(link_foreground) = self.link_foreground_for(id) {
             return link_foreground;
         }
         let entry = &self.entries[id];
         let state = self.visual_state_for(id, &entry.node);
-        self.current_foreground(
-            id,
-            visual_string(&entry.node, "foreground", fallback, state),
-        )
+        self.current_foreground(id, own_foreground(&entry.node, fallback, state))
     }
     /// `paint_node_content` for a node `simple_paint` accepts: its solid background and its
     /// text, in the same commands the full paint records, without the lookups for everything
@@ -8186,17 +8299,11 @@ impl Tree {
                 clip.y0.max(rect.y0 - ink) - y,
                 clip.y1.min(rect.y1 + ink) - y,
             );
-            // No link anywhere and its own colour: borrowed, not copied, for each label.
-            let foreground: std::borrow::Cow<'_, str> = if self.paint_has_links {
-                self.resolved_text_foreground(id, "#18181b").into()
+            let foreground = if self.paint_has_links {
+                self.resolved_text_foreground(id, "#18181b")
             } else {
                 let state = self.visual_state_for(id, &node);
-                let own = visual_string(&node, "foreground", "#18181b", state);
-                if own.eq_ignore_ascii_case("currentColor") {
-                    self.current_foreground(id, own).into()
-                } else {
-                    own.into()
-                }
+                self.current_foreground(id, own_foreground(&node, "#18181b", state))
             };
             Some((x, y, available_width, visible_y, foreground))
         } else {
@@ -8208,7 +8315,7 @@ impl Tree {
         let scrolled = Vec2::new(entry.scroll_x, entry.scroll) + self.overscroll_of(id);
         let children = self.paint_children(id, offset + scrolled, clip, false);
         self.painted_nodes += 1;
-        let background = colour_from(&background_vector(&node.style["background"]));
+        let background = colour_from(&background_vector(node.style.at(StyleKey::Background)));
         if background.components[3] > 0.0 {
             target.fill(Fill::NonZero, transform, background, &shape);
         }
@@ -8223,7 +8330,7 @@ impl Tree {
                     scroll_x: 0.0,
                     editing: false,
                 },
-                color(&foreground),
+                foreground,
                 scale,
             );
         }
@@ -8377,7 +8484,7 @@ impl Tree {
                 previous = next;
                 in_order
                     && entry.flags.bits & NodeFlags::TRANSFORM == 0
-                    && !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Filter)
+                    && !style_sets_anywhere(&entry.node, StyleKey::Filter)
             })
         });
         if !ordered {
@@ -8401,7 +8508,7 @@ impl Tree {
             || bounds.y0 >= clip.y1)
             && !entry.animates()
             && (self.layout_hosts.is_empty() || !self.layout_hosts.contains(&entry.node.key))
-            && !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Filter)
+            && !style_sets_anywhere(&entry.node, StyleKey::Filter)
             && ((self.animating.is_empty() && self.transformed.is_empty())
                 || self.node_transform(id, offset).is_none())
     }
@@ -8524,7 +8631,10 @@ impl Tree {
         let Some(entry) = self.entries.get(id) else {
             return;
         };
-        let clip_path = entry.node.style["clipPath"]
+        let clip_path = entry
+            .node
+            .style
+            .at(StyleKey::ClipPath)
             .as_str()
             .and_then(parse_css_clip_path)
             .map(|path| (entry.rect, path));
@@ -8559,13 +8669,13 @@ impl Tree {
     }
 
     /// The `filter` `id` paints with now: its own or its state's (`hover`, `focus`, …).
-    fn current_filter(&self, id: &str) -> Option<&Value> {
+    fn current_filter(&self, id: &str) -> Option<View<'_>> {
         let entry = self.entries.get(id)?;
-        if !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Filter) {
+        if !style_sets_anywhere(&entry.node, StyleKey::Filter) {
             return None;
         }
         let state = self.visual_state_for(id, &entry.node);
-        Some(visual_value(&entry.node, "filter", state)).filter(|filter| !filter.is_null())
+        Some(visual_value(&entry.node, StyleKey::Filter, state)).filter(|filter| !filter.is_null())
     }
 
     /// A `filter` the box paint cannot draw itself, in device pixels. A childless box whose
@@ -8586,8 +8696,7 @@ impl Tree {
         // CSS `drop-shadow()` without a colour casts `currentColor`.
         let current = || {
             let state = self.visual_state_for(id, &entry.node);
-            let own = visual_string(&entry.node, "foreground", "currentColor", state);
-            color(&self.current_foreground(id, own))
+            self.current_foreground(id, own_foreground(&entry.node, "currentColor", state))
         };
         let steps = filter_steps(self.current_filter(id)?, scale, current);
         if steps.is_empty() {
@@ -8787,20 +8896,16 @@ impl Tree {
             self.entries.parent_of(self.entries.get(*current)?)
         })
         .any(|current| {
-            self.entries.get(current).is_some_and(|entry| {
-                entry
-                    .node
-                    .style
-                    .get("maskImage")
-                    .is_some_and(|mask| !mask.is_null())
-            })
+            self.entries
+                .get(current)
+                .is_some_and(|entry| !entry.node.style.at(StyleKey::MaskImage).is_null())
         });
         if masked
             || entry.animates()
-            || node.string("display", "flex") == "none"
-            || style_sets_anywhere(node, crate::protocol::StyleKey::Transform)
-            || node.style.get("transformMatrix").is_some()
-            || style_sets_anywhere(node, crate::protocol::StyleKey::Filter)
+            || node.string(StyleKey::Display, "flex") == "none"
+            || style_sets_anywhere(node, StyleKey::Transform)
+            || node.style.contains(StyleKey::TransformMatrix)
+            || style_sets_anywhere(node, StyleKey::Filter)
         {
             return false;
         }
@@ -9021,15 +9126,15 @@ impl Tree {
             return None;
         }
         let (state, track) = if at_rest {
-            self.hit_motion(id, entry, "transform")
+            self.hit_motion(id, entry, StyleKey::Transform)
         } else {
             let state = self.visual_state_for(id, &entry.node);
-            (state, visual_motion(entry, "transform", state))
+            (state, visual_motion(entry, StyleKey::Transform, state))
         };
         let values = track
             .map(|track| track.current.clone())
             .or_else(|| motion_value(&entry.node, "transform", state))
-            .unwrap_or_else(|| transform_vector(None));
+            .unwrap_or_else(|| transform_vector(View::Null));
         let at =
             |index: usize, fallback: f64| values.get(index).map_or(fallback, |v| f64::from(*v));
         // Percent translations are of the box's own size, as in CSS: as it paints.
@@ -9048,10 +9153,13 @@ impl Tree {
                 });
         // `transformMatrix`: CSS `transform: matrix(a, b, c, d, e, f)` with
         // `transform-origin: 0 0`, applied inside the box's other transforms.
-        let matrix = entry.node.style["transformMatrix"]
+        let matrix = entry
+            .node
+            .style
+            .at(StyleKey::TransformMatrix)
             .as_array()
             .and_then(|values| {
-                let values: Vec<f64> = values.iter().filter_map(Value::as_f64).collect();
+                let values: Vec<f64> = values.filter_map(View::as_f64).collect();
                 (values.len() == 6 && values.iter().all(|v| v.is_finite())).then(|| {
                     Affine::new([
                         values[0], values[1], values[2], values[3], values[4], values[5],
@@ -9117,7 +9225,7 @@ impl Tree {
         }
         if !self.spinning.is_empty()
             && self.spinning.contains(id)
-            && self.entries[id].node.string("display", "flex") != "none"
+            && self.entries[id].node.string(StyleKey::Display, "flex") != "none"
         {
             self.spins_shown_now.insert(id.to_string());
             // Its own paint is never added again either: every frame finds it shown.
@@ -9138,7 +9246,7 @@ impl Tree {
         }
         let entry = &self.entries[id];
         let node = entry.node.clone();
-        if node.string("display", "flex") == "none" || node.kind.is_scene_entity() {
+        if node.string(StyleKey::Display, "flex") == "none" || node.kind.is_scene_entity() {
             return;
         }
         let laid_out = entry.rect + Vec2::new(-offset.x, -offset.y);
@@ -9157,7 +9265,11 @@ impl Tree {
             .motions()
             .into_iter()
             .flatten()
-            .filter(|(key, track)| track.state_driven || !visual_state_overrides(&node, key, state))
+            .filter(|(key, track)| {
+                track.state_driven
+                    || !StyleKey::from_name(key)
+                        .is_some_and(|key| visual_state_overrides(&node, key, state))
+            })
             .map(|(key, track)| (key.clone(), track.current.clone()))
             .collect();
         let suppress_root_chrome = self.window_chrome_suppressed && id == self.root;
@@ -9173,14 +9285,15 @@ impl Tree {
         let border = if suppress_root_chrome {
             [0.0; 4]
         } else {
-            node.insets("borderWidth")
+            node.insets(StyleKey::BorderWidth)
                 .map(|value| value.max(0.0) as f64)
         };
         let hidden = self.hidden_in(entry, self.paint_hidden);
-        let mut opacity = visual_motion_number(entry, "opacity", 1.0, state).clamp(0.0, 1.0);
+        let mut opacity =
+            visual_motion_number(entry, StyleKey::Opacity, 1.0, state).clamp(0.0, 1.0);
         // Painted per draw, a filter's `opacity()` is an opacity group: it fades what the box
         // paints together, as `opacity` does (the colour functions leave alpha alone).
-        let filter = visual_value(&node, "filter", state);
+        let filter = visual_value(&node, StyleKey::Filter, state);
         if self.filtering.as_deref() != Some(id) && !filter.is_null() {
             for step in filter_steps(filter, 1.0, || Color::TRANSPARENT) {
                 if let crate::paint::FilterStep::Matrix(matrix) = step {
@@ -9214,7 +9327,7 @@ impl Tree {
         // CSS `mask-image`: a gradient whose alpha the box and its content keep.
         let mask = node
             .style
-            .get("maskImage")
+            .field_of(StyleKey::MaskImage)
             .filter(|value| !value.is_null())
             .and_then(|value| paint_gradient(&background_vector(value), rect));
         if let Some(mask) = &mask {
@@ -9251,22 +9364,17 @@ impl Tree {
         for shadow in shadows.iter().rev().filter(|shadow| !shadow.inset) {
             paint_outer_shadow(target, transform, rect, radius, shape, shadow);
         }
-        if node
-            .style
-            .get("windowBackdrop")
-            .and_then(|value| value.as_str())
-            == Some("blur")
-        {
+        if node.style.at(StyleKey::WindowBackdrop).is_str("blur") {
             target.window_backdrop(transform, rect, radius);
         }
         let background = animated.get("background").map_or_else(
-            || background_vector(visual_value(&node, "background", state)),
+            || background_vector(visual_value(&node, StyleKey::Background, state)),
             |values| values.to_vec(),
         );
         let glass = if suppress_root_chrome {
             None
         } else {
-            let glass = glass_params(visual_value(&node, "glass", state));
+            let glass = glass_params(visual_value(&node, StyleKey::Glass, state));
             match (glass, animated.get("glass")) {
                 (Some(mut glass), Some(lens)) if lens.len() >= 5 => {
                     glass.blur = lens[0].clamp(0.0, 64.0);
@@ -9292,7 +9400,7 @@ impl Tree {
         let blur = if self.filtering.as_deref() == Some(id) {
             0.0
         } else {
-            filter_blur(visual_value(&node, "filter", state))
+            filter_blur(visual_value(&node, StyleKey::Filter, state))
         };
         if let Some(gradient) = paint_gradient(&background, rect) {
             if let Some(glass) = glass {
@@ -9312,10 +9420,8 @@ impl Tree {
             }
         }
         // CSS multiple backgrounds: `backgroundLayers` lie over `background`, the first on top.
-        if !suppress_root_chrome
-            && let Some(layers) = visual_value(&node, "backgroundLayers", state).as_array()
-        {
-            for layer in layers.iter().rev() {
+        if let Some(layers) = visual_value(&node, StyleKey::BackgroundLayers, state).as_array() {
+            for layer in layers.rev() {
                 let vector = background_vector(layer);
                 if let Some(gradient) = paint_gradient(&vector, rect) {
                     target.fill_gradient(transform, &gradient, &shape);
@@ -9347,13 +9453,15 @@ impl Tree {
         }
         if border.iter().any(|width| *width > 0.0) {
             let border_vector = animated.get("borderColor").map_or_else(
-                || paint_vector(visual_value(&node, "borderColor", state), "#e4e4e7"),
+                || paint_vector(visual_value(&node, StyleKey::BorderColor, state), "#e4e4e7"),
                 |values| values.to_vec(),
             );
             let border_gradient = paint_gradient(&border_vector, rect);
             let border_color = vector_colour(&border_vector);
-            let border_hex = hex_of(border_color);
-            let border_style = visual_string(&node, "borderStyle", "solid", state);
+            let border_rgba = border_color.to_rgba8();
+            let border_quantized =
+                Color::from_rgba8(border_rgba.r, border_rgba.g, border_rgba.b, border_rgba.a);
+            let border_style = visual_string(&node, StyleKey::BorderStyle, "solid", state);
             let uniform = border
                 .iter()
                 .all(|width| (*width - border[0]).abs() < f64::EPSILON);
@@ -9400,13 +9508,14 @@ impl Tree {
                         width: border[0],
                         offset: -border[0],
                         radius_override: None,
-                        color: &border_hex,
+                        color: border_quantized,
                         style: border_style,
                     },
                 );
-            } else if let Some(sides) =
-                side_colors(visual_value(&node, "borderColors", state), border_color)
-                && border_style == "solid"
+            } else if let Some(sides) = side_colors(
+                visual_value(&node, StyleKey::BorderColors, state),
+                border_color,
+            ) && border_style == "solid"
             {
                 paint_side_coloured_border(target, transform, &shape, border, sides);
             } else if uniform {
@@ -9438,7 +9547,7 @@ impl Tree {
             state
         };
         let outline_width =
-            visual_number(&node, "outlineWidth", 0.0, outline_state).max(0.0) as f64;
+            visual_number(&node, StyleKey::OutlineWidth, 0.0, outline_state).max(0.0) as f64;
         if outline_width > 0.0 {
             paint_outline(
                 target,
@@ -9447,10 +9556,15 @@ impl Tree {
                 radius,
                 Outline {
                     width: outline_width,
-                    offset: visual_number(&node, "outlineOffset", 0.0, outline_state) as f64,
-                    radius_override: visual_optional_number(&node, "outlineRadius", outline_state),
-                    color: visual_string(&node, "outlineColor", "#a1a1aa", outline_state),
-                    style: visual_string(&node, "outlineStyle", "solid", outline_state),
+                    offset: visual_number(&node, StyleKey::OutlineOffset, 0.0, outline_state)
+                        as f64,
+                    radius_override: visual_optional_number(
+                        &node,
+                        StyleKey::OutlineRadius,
+                        outline_state,
+                    ),
+                    color: visual_color(&node, StyleKey::OutlineColor, "#a1a1aa", outline_state),
+                    style: visual_string(&node, StyleKey::OutlineStyle, "solid", outline_state),
                 },
             );
         }
@@ -9462,7 +9576,7 @@ impl Tree {
             if ime_display.is_some() {
                 self.text.prepare(render_node);
             }
-            let pad = node.insets("padding");
+            let pad = node.insets(StyleKey::Padding);
             let available_width =
                 (rect.width() - pad[1] as f64 - pad[3] as f64 - border[1] - border[3]).max(0.0)
                     as f32;
@@ -9502,7 +9616,7 @@ impl Tree {
                 x = rect.x0 + (rect.width() - tw as f64) / 2.0;
             }
             let foreground_vector = animated.get("foreground").cloned().or_else(|| {
-                let value = visual_value(&node, "foreground", state);
+                let value = visual_value(&node, StyleKey::Foreground, state);
                 value.is_object().then(|| background_vector(value))
             });
             let foreground_gradient = foreground_vector
@@ -9512,7 +9626,7 @@ impl Tree {
                 })
                 .and_then(|values| paint_gradient(values, rect));
             let foreground = if let Some(values) = &foreground_vector {
-                hex_of(vector_colour(values))
+                color(&hex_of(vector_colour(values)))
             } else if matches!(node.kind.as_str(), "input" | "textarea")
                 && render_node
                     .extra()
@@ -9521,11 +9635,11 @@ impl Tree {
                     .unwrap_or("")
                     .is_empty()
             {
-                visual_string(&node, "placeholderColor", "#a1a1aa", state).to_string()
+                visual_color(&node, StyleKey::PlaceholderColor, "#a1a1aa", state)
             } else if matches!(node.kind.as_str(), "text" | "markdown" | "code") {
                 self.resolved_text_foreground(id, "#18181b")
             } else {
-                visual_string(&node, "foreground", "#18181b", state).to_string()
+                visual_color(&node, StyleKey::Foreground, "#18181b", state)
             };
             // The shadow is ink overflow: it may extend past the text box by its
             // own offset, so it gets a clip grown by that offset instead of the
@@ -9714,7 +9828,7 @@ impl Tree {
                     target.fill(
                         Fill::NonZero,
                         transform,
-                        color(visual_string(&node, "caretColor", "#18181b", state)),
+                        visual_color(&node, StyleKey::CaretColor, "#18181b", state),
                         &BoxRect::new(x + marked.x0, underline_y, x + marked.x1, underline_y + 1.0),
                     );
                 }
@@ -9738,7 +9852,7 @@ impl Tree {
                     .draw_gradient(target, render_node, text_area, gradient, transform, scale);
             } else {
                 self.text
-                    .draw(target, render_node, text_area, color(&foreground), scale);
+                    .draw(target, render_node, text_area, foreground, scale);
             }
             let decoration = self.text_decoration_for(id);
             if decoration != "none" {
@@ -9756,7 +9870,7 @@ impl Tree {
                     let thickness = paint.thickness.unwrap_or_else(|| {
                         f64::from((node.font_size(14.0) * 0.06).clamp(1.0, 2.0))
                     });
-                    let line_color = paint.color.unwrap_or_else(|| color(&foreground));
+                    let line_color = paint.color.unwrap_or(foreground);
                     for line in
                         self.text
                             .range_rects(render_node.key, 0, display_text.len(), wrap_width)
@@ -9826,7 +9940,7 @@ impl Tree {
                         target.fill(
                             Fill::NonZero,
                             transform,
-                            color(visual_string(&node, "caretColor", "#18181b", state)),
+                            visual_color(&node, StyleKey::CaretColor, "#18181b", state),
                             &BoxRect::new(cx, cy0, cx + 1.0, cy1.max(cy0 + 1.0)),
                         );
                     }
@@ -9843,12 +9957,7 @@ impl Tree {
                 target,
                 &scene,
                 rect,
-                color(
-                    &self.current_foreground(
-                        id,
-                        visual_string(&node, "foreground", "#18181b", state),
-                    ),
-                ),
+                self.current_foreground(id, own_foreground(&node, "#18181b", state)),
                 self.dark_scheme,
                 scale,
                 self.svg_frame,
@@ -9906,14 +10015,12 @@ impl Tree {
                     .filter(|_| !self.svg_images.is_empty())
                     .and_then(|(key, image, ..)| {
                         let scene = self.svg_images.get(key)?;
-                        let foreground = self.current_foreground(
-                            id,
-                            visual_string(&node, "foreground", "currentColor", state),
-                        );
+                        let foreground = self
+                            .current_foreground(id, own_foreground(&node, "currentColor", state));
                         crate::svg::image_variant(
                             scene,
                             (image.width, image.height),
-                            color(&foreground),
+                            foreground,
                             self.dark_scheme,
                             self.svg_frame,
                         )
@@ -9975,12 +10082,7 @@ impl Tree {
                 target.fill(
                     Fill::NonZero,
                     transform,
-                    color(visual_string(
-                        &node,
-                        "placeholderBackground",
-                        "#f4f4f5",
-                        state,
-                    )),
+                    visual_color(&node, StyleKey::PlaceholderBackground, "#f4f4f5", state),
                     &shape,
                 );
             }
@@ -10110,7 +10212,7 @@ impl Tree {
             target,
         );
         if node.kind == "diff" {
-            let pad = node.insets("padding");
+            let pad = node.insets(StyleKey::Padding);
             let inner = (
                 rect.x0 + pad[3] as f64 + border[3],
                 rect.y0 + pad[0] as f64 + border[0],
@@ -10124,7 +10226,7 @@ impl Tree {
                     clip: clip.intersect(rect),
                     origin: inner,
                 },
-                color(visual_string(&node, "foreground", "#18181b", state)),
+                visual_color(&node, StyleKey::Foreground, "#18181b", state),
                 DiffPaintDecorations {
                     selection: self.static_selection_range_for(id),
                     selection_color: self.selection_paint(&node, state),
@@ -10153,7 +10255,7 @@ impl Tree {
             target.fill(
                 Fill::NonZero,
                 transform,
-                color(visual_string(&node, "scrollbarColor", "#d4d4d8", state)),
+                visual_color(&node, StyleKey::ScrollbarColor, "#d4d4d8", state),
                 &RoundedRect::new(x0, top, x0 + bar, top + thumb, bar / 2.0),
             );
         }
@@ -10166,7 +10268,7 @@ impl Tree {
             target.fill(
                 Fill::NonZero,
                 transform,
-                color(visual_string(&node, "scrollbarColor", "#d4d4d8", state)),
+                visual_color(&node, StyleKey::ScrollbarColor, "#d4d4d8", state),
                 &RoundedRect::new(
                     left,
                     rect.y1 - 3.0 - bar,
@@ -10181,14 +10283,14 @@ impl Tree {
         // inside its edge, over what it shows (a page-wide area has no room outside).
         if self.focus_visible
             && self.is_focus_stop(id)
-            && visual_number(&node, "outlineWidth", 0.0, state) <= 0.0
+            && visual_number(&node, StyleKey::OutlineWidth, 0.0, state) <= 0.0
         {
             let window = &self.entries[&self.root].node;
             let ring = VisualState {
                 focus_visible: true,
                 ..VisualState::default()
             };
-            let width = visual_number(window, "outlineWidth", 0.0, ring).max(0.0) as f64;
+            let width = visual_number(window, StyleKey::OutlineWidth, 0.0, ring).max(0.0) as f64;
             if width > 0.0 {
                 paint_outline(
                     target,
@@ -10198,9 +10300,13 @@ impl Tree {
                     Outline {
                         width,
                         offset: -width,
-                        radius_override: visual_optional_number(window, "outlineRadius", ring),
-                        color: visual_string(window, "outlineColor", "#a1a1aa", ring),
-                        style: visual_string(window, "outlineStyle", "solid", ring),
+                        radius_override: visual_optional_number(
+                            window,
+                            StyleKey::OutlineRadius,
+                            ring,
+                        ),
+                        color: visual_color(window, StyleKey::OutlineColor, "#a1a1aa", ring),
+                        style: visual_string(window, StyleKey::OutlineStyle, "solid", ring),
                     },
                 );
             }
@@ -10265,7 +10371,7 @@ impl Tree {
                 open = index;
                 break;
             }
-            if entry.node.style.get("hover").is_some_and(Value::is_object) {
+            if entry.node.style.at(StyleKey::Hover).is_object() {
                 next.push(id.clone());
             }
         }
@@ -10283,19 +10389,14 @@ impl Tree {
                 let Some(group) = self
                     .entries
                     .get(id)
-                    .filter(|entry| entry.node.style["group"].as_bool() == Some(true))
+                    .filter(|entry| entry.node.style.at(StyleKey::Group).as_bool() == Some(true))
                 else {
                     continue;
                 };
                 let mut stack = vec![group.node.key];
                 while let Some(current) = stack.pop() {
                     if let Some(entry) = self.entries.get(current) {
-                        if entry
-                            .node
-                            .style
-                            .get("groupHover")
-                            .is_some_and(Value::is_object)
-                        {
+                        if entry.node.style.at(StyleKey::GroupHover).is_object() {
                             groups.push(entry.node.id.clone());
                         }
                         stack.extend(&entry.children);
@@ -10382,7 +10483,7 @@ impl Tree {
         if !self.may_hold(entry, offset, mouse)
             || skip == Some(entry.node.key)
             || entry.node.inert
-            || entry.node.string("display", "flex") == "none"
+            || entry.node.string(StyleKey::Display, "flex") == "none"
             || entry.node.kind.is_scene_entity()
         {
             return None;
@@ -10493,7 +10594,7 @@ impl Tree {
         if !(entry.bounds + Vec2::new(-offset.x, -offset.y)).contains(self.mouse)
             || entry.node.disabled
             || entry.node.inert
-            || entry.node.string("display", "flex") == "none"
+            || entry.node.string(StyleKey::Display, "flex") == "none"
         {
             return SelectableTextHit::Miss;
         }
@@ -10536,7 +10637,7 @@ impl Tree {
         }
         if rect.contains(self.mouse)
             && (entry.node.interactive()
-                || entry.node.string("pointerEvents", "auto") == "block"
+                || entry.node.string(StyleKey::PointerEvents, "auto") == "block"
                 || entry.node.modal)
         {
             return SelectableTextHit::Blocked;
@@ -10568,7 +10669,9 @@ impl Tree {
         if !self.may_hold(entry, offset, mouse) {
             return None;
         }
-        if entry.node.disabled || entry.node.inert || entry.node.string("display", "flex") == "none"
+        if entry.node.disabled
+            || entry.node.inert
+            || entry.node.string(StyleKey::Display, "flex") == "none"
         {
             return None;
         }
@@ -10599,7 +10702,7 @@ impl Tree {
         if pass.passes() {
             return None;
         }
-        let blocks_pointer = entry.node.string("pointerEvents", "auto") == "block";
+        let blocks_pointer = entry.node.string(StyleKey::PointerEvents, "auto") == "block";
         if !scroll_only
             && rect.contains(mouse)
             && let Some(target) = self.pointer_delegate(id)
@@ -10629,10 +10732,10 @@ impl Tree {
     /// a round button does not take a press in the corners of its box.
     fn rounded_contains(&self, id: &str, rect: BoxRect, mouse: vello::kurbo::Point) -> bool {
         let entry = &self.entries[id];
-        if !style_sets_anywhere(&entry.node, crate::protocol::StyleKey::Radius) {
+        if !style_sets_anywhere(&entry.node, StyleKey::Radius) {
             return true;
         }
-        let (state, track) = self.hit_motion(id, entry, "radius");
+        let (state, track) = self.hit_motion(id, entry, StyleKey::Radius);
         let [a, b, c, d] = corner_radii_with(entry, track, state);
         vello::kurbo::Shape::contains(&RoundedRect::from_rect(rect, (a, b, c, d)), mouse)
     }
@@ -10643,7 +10746,7 @@ impl Tree {
         &self,
         id: &str,
         entry: &'a Entry,
-        key: &str,
+        key: StyleKey,
     ) -> (VisualState, Option<&'a MotionTrack>) {
         let state = self.visual_state_for(id, &entry.node);
         if self.press_may_style(id, &entry.node) {
@@ -10656,7 +10759,7 @@ impl Tree {
     /// enabled input or textarea, as a click on an HTML label reaches its field.
     fn pointer_delegate(&self, id: &str) -> Option<String> {
         let entry = self.entries.get(id)?;
-        if entry.node.string("pointerEvents", "auto") != "delegate" {
+        if entry.node.string(StyleKey::PointerEvents, "auto") != "delegate" {
             return None;
         }
         let mut stack: Vec<NodeKey> = entry.children.iter().rev().copied().collect();
@@ -10666,7 +10769,7 @@ impl Tree {
             };
             if node.node.disabled
                 || node.node.inert
-                || node.node.string("display", "flex") == "none"
+                || node.node.string(StyleKey::Display, "flex") == "none"
             {
                 continue;
             }
@@ -10702,7 +10805,7 @@ impl Tree {
             };
             if entry.node.disabled
                 || entry.node.inert
-                || entry.node.string("display", "flex") == "none"
+                || entry.node.string(StyleKey::Display, "flex") == "none"
             {
                 return false;
             }
@@ -10926,11 +11029,11 @@ impl Tree {
             }
             let mut events: Vec<Event> = self
                 .focus(&target)
-                .map(|blurred| json_event!({"type":"blur", "id":blurred}))
+                .map(|blurred| Event::Blur(Target::new(blurred)))
                 .into_iter()
                 .collect();
             if let Some(key) = extend {
-                events.push(json_event!({"type":"key", "id":target, "key":key}));
+                events.push(Event::Key(Key::new(target, key)));
             }
             return events;
         }
@@ -11014,12 +11117,12 @@ impl Tree {
         let blurred = self.focus(&target);
         // No input follows to carry them: they go with the layout's.
         let mut events: Vec<Event> = blurred
-            .map(|blurred| json_event!({"type":"blur", "id":blurred}))
+            .map(|blurred| Event::Blur(Target::new(blurred)))
             .into_iter()
             .collect();
         events.extend(self.pending_interaction_events.split_off(queued));
         if let Some(key) = pending.extend {
-            events.push(json_event!({"type":"key", "id":target, "key":key}));
+            events.push(Event::Key(Key::new(target, key)));
         }
         self.pending_layout_events.extend(events);
     }
@@ -11285,7 +11388,7 @@ impl Tree {
             let enabled = passed.enabled
                 && !node.disabled
                 && !node.inert
-                && node.string("display", "flex") != "none";
+                && node.string(StyleKey::Display, "flex") != "none";
             let hidden = self.own_hidden(entry).unwrap_or(passed.hidden);
             let in_modal = passed.in_modal || Some(key) == modal;
             let parked = passed.parked || (!parked_rows.is_empty() && parked_rows.contains(&key));
@@ -11455,7 +11558,7 @@ impl Tree {
             // caller sends the blur first).
             self.sync_focus_within();
             self.pending_interaction_events
-                .push(json_event!({"type":"focus", "id":id}));
+                .push(Event::Focus(Target::new(id)));
             self.selection_anchor = None;
             self.text_dragging = false;
             self.static_selection = None;
@@ -11568,6 +11671,11 @@ impl Tree {
                 .get(id)
                 .is_some_and(|entry| matches!(entry.node.kind.as_str(), "input" | "textarea"))
         });
+        self.edits.retain(|id, _| {
+            self.entries
+                .get(id)
+                .is_some_and(|entry| matches!(entry.node.kind.as_str(), "input" | "textarea"))
+        });
         let keep_hovered = self
             .hovered
             .as_deref()
@@ -11639,7 +11747,7 @@ impl Tree {
                 .filter(|id| self.entries.contains_key(id.as_str()))
             {
                 self.pending_interaction_events
-                    .push(json_event!({"type":"blur", "id":id}));
+                    .push(Event::Blur(Target::new(id)));
             }
             // Moving focus into a modal keeps the input modality: a mouse-opened
             // dialog must not paint a keyboard ring on its first control.
@@ -11730,7 +11838,7 @@ impl Tree {
         if self.is_inert(entry.node.key) {
             return UserSelectMode::None;
         }
-        match entry.node.string("userSelect", "auto") {
+        match entry.node.string(StyleKey::UserSelect, "auto") {
             "none" => UserSelectMode::None,
             "all" => UserSelectMode::All,
             "text" => UserSelectMode::Text,
@@ -11740,7 +11848,7 @@ impl Tree {
                     let Some(parent_entry) = self.entries.get(parent_id) else {
                         break;
                     };
-                    match parent_entry.node.string("userSelect", "auto") {
+                    match parent_entry.node.string(StyleKey::UserSelect, "auto") {
                         "none" => return UserSelectMode::None,
                         "all" => return UserSelectMode::All,
                         "text" => return UserSelectMode::Text,
@@ -11760,7 +11868,7 @@ impl Tree {
         let mut selected = None;
         while let Some(current_id) = current {
             let entry = self.entries.get(current_id)?;
-            match entry.node.string("userSelect", "auto") {
+            match entry.node.string(StyleKey::UserSelect, "auto") {
                 "all" => selected = Some(current_id.to_string()),
                 "none" | "text" => break,
                 _ => {}
@@ -11800,7 +11908,10 @@ impl Tree {
         // a dashboard's other widgets) is reused while it is dragged.
         self.dirty.paint = true;
         self.mark_paint_changed(id);
-        vec![json_event!({"type":"valueChange", "id":id, "value":next})]
+        vec![Event::ValueChange(ValueChange {
+            id: id.to_string(),
+            value: next,
+        })]
     }
     fn slider_from_pointer(&mut self, id: &str) -> Vec<Event> {
         let Some(rect) = self.visible_rect(id) else {
@@ -11852,8 +11963,8 @@ impl Tree {
         let Some(control) = entry.node.extra().control.as_ref() else {
             return vec![];
         };
-        let pad = parent.node.insets("padding");
-        let border = parent.node.insets("borderWidth");
+        let pad = parent.node.insets(StyleKey::Padding);
+        let border = parent.node.insets(StyleKey::BorderWidth);
         let (pointer, span, handle, inset) = if control.orientation == "vertical" {
             (
                 self.mouse.1,
@@ -12012,7 +12123,7 @@ impl Tree {
             };
             if entry.node.disabled
                 || entry.node.inert
-                || entry.node.string("display", "flex") == "none"
+                || entry.node.string(StyleKey::Display, "flex") == "none"
             {
                 return false;
             }
@@ -12068,7 +12179,11 @@ impl Tree {
             self.static_selection = None;
             self.dirty.paint = true;
             self.dirty.full_paint = true;
-            events.push(json_event!({"type":"dragStart", "id":id, "x":origin_x, "y":origin_y}));
+            events.push(Event::DragStart(DragStart {
+                id,
+                x: origin_x,
+                y: origin_y,
+            }));
         }
         let id = self.pointer_drag.as_ref()?.id.clone();
         let over = self.drop_target_at_pointer(&id);
@@ -12086,10 +12201,18 @@ impl Tree {
         let mut events = vec![];
         if next != self.hovered {
             if let Some(id) = &self.hovered {
-                events.push(json_event!({"type":"hover", "id":id, "entered":false}));
+                events.push(Event::Hover(Hover {
+                    entered: false,
+                    id: id.into(),
+                    index: None,
+                }));
             }
             if let Some(id) = &next {
-                events.push(json_event!({"type":"hover", "id":id, "entered":true}));
+                events.push(Event::Hover(Hover {
+                    entered: true,
+                    id: id.into(),
+                    index: None,
+                }));
             }
             let previous = self.hovered.take();
             self.invalidate_hover_paint(previous.as_slice(), next.as_slice());
@@ -12192,7 +12315,7 @@ impl Tree {
         let previous = std::mem::take(&mut self.last_pointer_report);
         for (id, ..) in &previous {
             if !targets.contains(id) {
-                events.push(json_event!({"type":"pointerLeave", "id":id}));
+                events.push(Event::PointerLeave(Target::new(id)));
             }
         }
         for id in targets {
@@ -12226,7 +12349,7 @@ impl Tree {
         }
         let mut events = vec![];
         for (id, ..) in std::mem::take(&mut self.last_pointer_report) {
-            events.push(json_event!({"type":"pointerLeave", "id":id}));
+            events.push(Event::PointerLeave(Target::new(id)));
         }
         if self.mouse.0 >= 0.0 {
             self.pointer_left_at = self.mouse;
@@ -12236,7 +12359,11 @@ impl Tree {
         if let Some(id) = self.hovered.take() {
             self.invalidate_hover_paint(std::slice::from_ref(&id), &[]);
             self.invalidate_group_active(Some(&id), None);
-            events.push(json_event!({"type":"hover", "id":id, "entered":false}));
+            events.push(Event::Hover(Hover {
+                entered: false,
+                id,
+                index: None,
+            }));
         }
         events
     }
@@ -12318,7 +12445,7 @@ impl Tree {
     /// (`ime_finish`), then its `blur`.
     pub(crate) fn blur_events(&mut self, blurred: Option<String>) -> Vec<Event> {
         let mut events = std::mem::take(&mut self.ime_ended);
-        events.extend(blurred.map(|blurred| json_event!({"type":"blur", "id":blurred})));
+        events.extend(blurred.map(|blurred| Event::Blur(Target::new(blurred))));
         events
     }
     /// Clears keyboard focus alone (DOM `blur()`, a press on something that cannot take focus):
@@ -12404,7 +12531,9 @@ impl Tree {
         }
         let handled = self.key("Escape");
         if handled.is_empty() {
-            vec![json_event!({"type":"escape", "target":self.focused})]
+            vec![Event::Escape(Escape {
+                target: self.focused.clone(),
+            })]
         } else {
             handled
         }
@@ -12456,7 +12585,7 @@ impl Tree {
             self.pressed = None;
             self.text_dragging = false;
             self.static_text_dragging = false;
-            return vec![json_event!({"type":"outside", "id":id})];
+            return vec![Event::Outside(Target::new(id))];
         }
         if let Some((id, axis, grab)) = self.scrollbar_at_pointer() {
             self.pressed = None;
@@ -12621,13 +12750,7 @@ impl Tree {
         let mut group = None;
         let mut current = self.entries.get(held);
         while let Some(entry) = current {
-            if entry
-                .node
-                .style
-                .get_key(crate::protocol::StyleKey::Group)
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
+            if entry.node.style.at(StyleKey::Group).as_bool() == Some(true) {
                 group = Some(entry.node.id.as_str());
             }
             if entry.node.portal && self.is_portal_root(&entry.node.id) {
@@ -12707,10 +12830,7 @@ impl Tree {
     /// showing `active`.
     fn group_active_for(&self, id: &str, node: &Node) -> bool {
         !self.index.group_active_styled.is_empty()
-            && node
-                .style
-                .get_key(crate::protocol::StyleKey::GroupActive)
-                .is_some_and(Value::is_object)
+            && node.style.at(StyleKey::GroupActive).is_object()
             && self
                 .shown_group_members()
                 .iter()
@@ -12724,10 +12844,7 @@ impl Tree {
             return false;
         }
         self.press_holders().any(|held| held == id)
-            || (node
-                .style
-                .get_key(crate::protocol::StyleKey::GroupActive)
-                .is_some()
+            || (node.style.contains(StyleKey::GroupActive)
                 && self
                     .press_group_members()
                     .iter()
@@ -12786,8 +12903,11 @@ impl Tree {
             self.dirty.paint = true;
             self.dirty.full_paint = true;
             let target = self.drop_target_at_pointer(&drag.id);
-            return vec![json_event!({
-                "type":"drop", "id":drag.id, "target":target, "x":self.mouse.0, "y":self.mouse.1
+            return vec![Event::Drop(DragDrop {
+                id: drag.id,
+                target,
+                x: self.mouse.0,
+                y: self.mouse.1,
             })];
         }
         self.text_dragging = false;
@@ -12842,7 +12962,10 @@ impl Tree {
             && self.selectable_text_hit_root().as_deref() == Some(id.as_str())
             && self.markdown_link_at_pointer(&id).as_deref() == Some(href.as_str())
         {
-            out.push(json_event!({"type":"markdownLink", "id":id, "href":href}));
+            out.push(Event::MarkdownLink(MarkdownLink {
+                href,
+                id: id.to_string(),
+            }));
         }
         if !has_selection
             && let Some((id, pressed_index)) = self.pressed_diff_row.take()
@@ -12853,19 +12976,29 @@ impl Tree {
         {
             if row.file_header {
                 if let Some(path) = &row.file_path {
-                    out.push(json_event!({"type":"diffToggleFile", "id":id, "path":path}));
+                    out.push(Event::DiffToggleFile(DiffToggleFile {
+                        id: id.clone(),
+                        path: path.clone(),
+                    }));
                 }
             } else if row.kind == DiffRowKind::ShowMore {
                 if let Some(hidden) = row.hidden_lines {
-                    out.push(json_event!({"type":"diffShowMore", "id":id, "hidden":hidden, "path":row.file_path}));
+                    out.push(Event::DiffShowMore(DiffShowMore {
+                        hidden,
+                        id: id.clone(),
+                        path: row.file_path.clone(),
+                    }));
                 }
             } else if matches!(
                 row.kind,
                 DiffRowKind::Added | DiffRowKind::Removed | DiffRowKind::Context
             ) {
-                out.push(json_event!({
-                    "type":"diffLineClick", "id":id, "text":row.text,
-                    "oldLine":row.old_line, "newLine":row.new_line, "path":row.file_path
+                out.push(Event::DiffLineClick(DiffLineClick {
+                    id: id.clone(),
+                    new_line: row.new_line,
+                    old_line: row.old_line,
+                    path: row.file_path.clone(),
+                    text: row.text.clone(),
                 }));
             }
         } else {
@@ -13050,13 +13183,14 @@ impl Tree {
                 metadata.item_count
             ));
         }
-        let mut event = json!({
-            "type":"virtualListScrollToItem", "id":id, "index":index, "offset":offset
-        });
-        if smooth {
-            event["smooth"] = json!(true);
-        }
-        Ok(vec![event.into()])
+        Ok(vec![Event::VirtualListScrollToItem(
+            crate::event::VirtualListScrollToItem {
+                id: id.to_string(),
+                index,
+                offset,
+                smooth,
+            },
+        )])
     }
     pub(crate) fn scroll_to_2d(&mut self, id: &str, offset_x: f64, offset_y: f64) -> Vec<Event> {
         if !offset_x.is_finite() || !offset_y.is_finite() {
@@ -13231,8 +13365,8 @@ impl Tree {
             return None;
         }
         let visible = self.visible_rect(id)?;
-        let pad = entry.node.insets("padding");
-        let border = entry.node.insets("borderWidth");
+        let pad = entry.node.insets(StyleKey::Padding);
+        let border = entry.node.insets(StyleKey::BorderWidth);
         let scroll = entry.scroll;
         let multiline = entry.node.kind == "textarea";
         let available_width =
@@ -13306,8 +13440,8 @@ impl Tree {
         if entry.node.kind != "input" {
             return 0.0;
         }
-        let pad = entry.node.insets("padding");
-        let border = entry.node.insets("borderWidth");
+        let pad = entry.node.insets(StyleKey::Padding);
+        let border = entry.node.insets(StyleKey::BorderWidth);
         let width =
             (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0);
         let previous = entry.input_scroll_x();
@@ -13404,8 +13538,8 @@ impl Tree {
             return vec![];
         };
         let entry = &self.entries[&id];
-        let pad = entry.node.insets("padding");
-        let border = entry.node.insets("borderWidth");
+        let pad = entry.node.insets(StyleKey::Padding);
+        let border = entry.node.insets(StyleKey::BorderWidth);
         let available_width =
             (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
         let wrap_width = field_wrap_width(&entry.node, available_width);
@@ -13608,6 +13742,59 @@ impl Tree {
     /// A key went down: what the IME commits now is the user's, not a finished composition's.
     pub(crate) fn forget_finished_composition(&mut self) {
         self.ime_finished = None;
+    }
+
+    /// The app's answer to the user's edits came under a composition on `target` that began
+    /// after them: the composition goes on over `incoming` when what the app changed lies wholly
+    /// before or after the text it replaces. Whether it did.
+    fn rebase_ime(&mut self, target: &str, incoming: &str) -> bool {
+        let Some(ime) = self
+            .ime
+            .as_mut()
+            .filter(|ime| ime.target == target && ime.base_value != incoming)
+        else {
+            return false;
+        };
+        let base = ime.base_value.as_str();
+        let prefix = base
+            .char_indices()
+            .zip(incoming.chars())
+            .find(|((_, ours), theirs)| ours != theirs)
+            .map_or_else(|| base.len().min(incoming.len()), |((at, _), _)| at);
+        let room = base.len().min(incoming.len()) - prefix;
+        let mut suffix = 0;
+        for (ours, theirs) in base[prefix..]
+            .chars()
+            .rev()
+            .zip(incoming[prefix..].chars().rev())
+        {
+            if ours != theirs || suffix + ours.len_utf8() > room {
+                break;
+            }
+            suffix += ours.len_utf8();
+        }
+        let (old_len, changed_end) = (base.len(), base.len() - suffix);
+        if ime.replace_end > prefix && ime.replace_start < changed_end {
+            return false;
+        }
+        let shift = |at: usize| {
+            if at >= changed_end {
+                at + incoming.len() - old_len
+            } else {
+                at
+            }
+        };
+        ime.replace_start = shift(ime.replace_start);
+        ime.replace_end = shift(ime.replace_end);
+        ime.original_caret = shift(ime.original_caret);
+        ime.original_anchor = ime.original_anchor.map(shift);
+        self.caret = shift(self.caret);
+        self.selection_anchor = self.selection_anchor.map(shift);
+        ime.base_value = incoming.to_string();
+        self.clear_ime_layout(target);
+        self.dirty.paint = true;
+        self.dirty.full_paint = true;
+        true
     }
 
     pub(crate) fn ime_cancel(&mut self) {
@@ -13836,7 +14023,7 @@ impl Tree {
             })
         {
             self.pending_interaction_events
-                .push(json_event!({"type":"key", "id":id, "key":key}));
+                .push(Event::Key(Key::new(id, key)));
         }
         self.pending_roving = None;
         if !matches!(
@@ -14009,7 +14196,7 @@ impl Tree {
                 .then_some(key)
             };
             if let Some(key) = forwarded {
-                return vec![json_event!({"type":"key", "id":id, "key":key})];
+                return vec![Event::Key(Key::new(id, key))];
             }
         }
         if let Some(events) = self.multiselect_key(&id, key) {
@@ -14029,7 +14216,7 @@ impl Tree {
                 control.expanded == Some(along == "ArrowLeft")
             })
         {
-            return vec![json_event!({"type":"key", "id":id, "key":key})];
+            return vec![Event::Key(Key::new(id, key))];
         }
         // Menus: a popup trigger (a button with `expanded`) opens on Up/Down, and an item
         // of a vertical menu moves to the next menu or into a submenu on Left/Right.
@@ -14040,7 +14227,7 @@ impl Tree {
                 && matches!(key, "ArrowDown" | "ArrowUp"))
                 || (self.in_vertical_menu(&id) && matches!(key, "ArrowLeft" | "ArrowRight")))
         {
-            return vec![json_event!({"type":"key", "id":id, "key":key})];
+            return vec![Event::Key(Key::new(id, key))];
         }
         if bounded.is_none()
             && self.entries[&id]
@@ -14051,7 +14238,7 @@ impl Tree {
                 .is_some_and(|control| control.role == "select")
             && matches!(key, "ArrowDown" | "ArrowUp" | "Home" | "End" | "Escape")
         {
-            return vec![json_event!({"type":"key", "id":id, "key":key})];
+            return vec![Event::Key(Key::new(id, key))];
         }
         if matches!(key, "Space" | "ShiftSpace") && !editable_focus && self.space_types_ahead(&id) {
             return vec![];
@@ -14065,7 +14252,7 @@ impl Tree {
         if matches!(node.kind.as_str(), "button" | "pressable")
             && (key == "Enter" || (matches!(key, "Space" | "ShiftSpace") && !is_link))
         {
-            return vec![json_event!({"type":"click", "id": id})];
+            return vec![Event::Click(Click::of(id))];
         }
         // Left and Right follow what they show: right to left, the next item (and a larger
         // value) is on the left, as a browser's radio buttons, tabs and range inputs go.
@@ -14159,9 +14346,9 @@ impl Tree {
                 _ => (index + 1) % choices.len(),
             };
             let blurred = self.focus(&choices[next].clone());
-            let mut events = vec![json_event!({"type":"click", "id":choices[next]})];
+            let mut events = vec![Event::Click(Click::of(&choices[next]))];
             if let Some(blurred) = blurred {
-                events.push(json_event!({"type":"blur", "id":blurred}));
+                events.push(Event::Blur(Target::new(blurred)));
             }
             return events;
         }
@@ -14218,10 +14405,10 @@ impl Tree {
                 });
             let blurred = self.focus(&target);
             let mut events: Vec<Event> = chooses
-                .then(|| json_event!({"type":"click", "id":target}))
+                .then(|| Event::Click(Click::of(target)))
                 .into_iter()
                 .collect();
-            events.extend(blurred.map(|blurred| json_event!({"type":"blur", "id":blurred})));
+            events.extend(blurred.map(|blurred| Event::Blur(Target::new(blurred))));
             return events;
         }
         if let Some(group) = self.roving_group(&id).map(str::to_string)
@@ -14304,9 +14491,7 @@ impl Tree {
             };
             return self
                 .focus(&choices[next].clone())
-                .map_or_else(Vec::new, |blurred| {
-                    vec![json_event!({"type":"blur", "id":blurred})]
-                });
+                .map_or_else(Vec::new, |blurred| vec![Event::Blur(Target::new(blurred))]);
         }
         if !matches!(self.entries[&id].node.kind.as_str(), "input" | "textarea") {
             // A focus target with `onKeyDown` takes its keys itself (a terminal, a game).
@@ -14343,7 +14528,11 @@ impl Tree {
             || (submit_on_enter && key == "Enter")
             || (!multiline && key == "ShiftEnter")
         {
-            return vec![json_event!({"type":"submit", "id":id, "value":value})];
+            return vec![Event::Submit(TextValue {
+                id,
+                value,
+                edits: None,
+            })];
         }
         let selecting =
             key.starts_with("Shift") && key != "ShiftEnter" && user_select != UserSelectMode::None;
@@ -14757,7 +14946,21 @@ impl Tree {
         self.dirty.paint = true;
         self.dirty.full_paint = true;
         self.touch_caret();
-        vec![json_event!({"type":"change", "id": id, "value": value})]
+        let edits = match self.edits.get_mut(&id) {
+            Some(edits) => {
+                *edits = edits.saturating_add(1);
+                *edits
+            }
+            None => {
+                self.edits.insert(id.clone(), 1);
+                1
+            }
+        };
+        vec![Event::Change(TextValue {
+            id,
+            value,
+            edits: Some(edits),
+        })]
     }
 
     pub(crate) fn accessibility_text_selection(&self, id: &str) -> Option<(usize, usize)> {
@@ -14797,8 +15000,8 @@ impl Tree {
         let Some(visible) = self.visible_rect(id) else {
             return vec![];
         };
-        let pad = node.insets("padding");
-        let border = node.insets("borderWidth");
+        let pad = node.insets(StyleKey::Padding);
+        let border = node.insets(StyleKey::BorderWidth);
         let multiline = node.kind == "textarea";
         let available_width =
             (rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
@@ -14849,7 +15052,7 @@ impl Tree {
         }
         let node = &self.entries[id].node;
         if matches!(node.kind.as_str(), "button" | "pressable") {
-            vec![json_event!({"type":"click", "id":id})]
+            vec![Event::Click(Click::of(id))]
         } else {
             vec![]
         }
@@ -14862,11 +15065,11 @@ impl Tree {
         let Some(rect) = self.visible_rect(id) else {
             return vec![];
         };
-        vec![json_event!({
-            "type":"context",
-            "id":self.context_menu_owner(id),
-            "x":rect.center().x,
-            "y":rect.center().y
+        vec![Event::Context(Context {
+            id: self.context_menu_owner(id).to_string(),
+            seq: None,
+            x: rect.center().x,
+            y: rect.center().y,
         })]
     }
 
@@ -15232,8 +15435,8 @@ impl Tree {
         let scroll = entry.scroll;
         let rect = entry.rect;
         let visible = self.visible_rect(id)?;
-        let pad = node.insets("padding");
-        let border = node.insets("borderWidth");
+        let pad = node.insets(StyleKey::Padding);
+        let border = node.insets(StyleKey::BorderWidth);
         let multiline = node.kind == "textarea";
         let available_width =
             (rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
@@ -15279,8 +15482,8 @@ impl Tree {
         }
         let node = entry.node.clone();
         let rect = self.visible_rect(id).unwrap_or(entry.rect);
-        let pad = node.insets("padding");
-        let border = node.insets("borderWidth");
+        let pad = node.insets(StyleKey::Padding);
+        let border = node.insets(StyleKey::BorderWidth);
         if node.kind == "diff" {
             let x = (self.mouse.0 - rect.x0 - pad[3] as f64 - border[3] as f64).max(0.0) as f32;
             let y = (self.mouse.1 - rect.y0 - pad[0] as f64 - border[0] as f64).max(0.0) as f32;
@@ -15348,8 +15551,8 @@ impl Tree {
             }
             let entry = &self.entries[&id];
             let node = entry.node.clone();
-            let pad = node.insets("padding");
-            let border = node.insets("borderWidth");
+            let pad = node.insets(StyleKey::Padding);
+            let border = node.insets(StyleKey::BorderWidth);
             let width = (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64)
                 .max(0.0) as f32;
             let x = (self.mouse.0 - rect.x0 - pad[3] as f64 - border[3] as f64) as f32;
@@ -15406,8 +15609,8 @@ impl Tree {
             return None;
         }
         let rect = self.visible_rect(id).unwrap_or(entry.rect);
-        let pad = entry.node.insets("padding");
-        let border = entry.node.insets("borderWidth");
+        let pad = entry.node.insets(StyleKey::Padding);
+        let border = entry.node.insets(StyleKey::BorderWidth);
         let y = self.mouse.1 - rect.y0 - pad[0] as f64 - border[0] as f64;
         if y < 0.0 {
             return None;
@@ -15603,8 +15806,8 @@ impl Tree {
         // The point is in the field's scrolled, aligned line: the same origin paint draws it at.
         let field_scroll = self.input_scroll_x(id);
         let entry = &self.entries[id];
-        let pad = entry.node.insets("padding");
-        let border = entry.node.insets("borderWidth");
+        let pad = entry.node.insets(StyleKey::Padding);
+        let border = entry.node.insets(StyleKey::BorderWidth);
         let rect = self.visible_rect(id).unwrap_or(entry.rect);
         let width =
             (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
@@ -15633,8 +15836,8 @@ impl Tree {
     fn field_index_at(&mut self, id: &str, point: (f64, f64)) -> Option<usize> {
         let field_scroll = self.input_scroll_x(id);
         let entry = &self.entries[id];
-        let pad = entry.node.insets("padding");
-        let border = entry.node.insets("borderWidth");
+        let pad = entry.node.insets(StyleKey::Padding);
+        let border = entry.node.insets(StyleKey::BorderWidth);
         let rect = self.visible_rect(id).unwrap_or(entry.rect);
         let width =
             (entry.rect.width() - (pad[1] + pad[3] + border[1] + border[3]) as f64).max(0.0) as f32;
@@ -15792,12 +15995,12 @@ impl Tree {
         }
     }
 
-    pub fn snapshots(&self) -> Vec<Value> {
+    pub fn snapshots(&self) -> Vec<crate::event::NodeSnapshot> {
         let mut result = vec![];
         self.snapshot_node(&self.root, Vec2::ZERO, Vec2::ZERO, &mut result);
         result
     }
-    fn virtual_list_anchor_snapshot(&self, id: &str) -> Option<Value> {
+    fn virtual_list_anchor_snapshot(&self, id: &str) -> Option<crate::event::VirtualListAnchor> {
         let list = self.entries.get(id)?;
         let metadata = list.node.extra().virtual_list.as_ref()?;
         let rows = self.virtual_rows(id)?;
@@ -15808,34 +16011,50 @@ impl Tree {
                 .is_some_and(|row| row.rect.height() > 0.0 && row.rect.y1 > top + 1e-6)
         })?;
         let row = self.entries.get(row_id)?;
-        Some(json!({
-            "index": metadata.window_start + offset,
-            "key": key,
-            "offset": (top - row.rect.y0).max(0.0)
-        }))
+        Some(crate::event::VirtualListAnchor {
+            index: metadata.window_start + offset,
+            key: key.clone(),
+            offset: (top - row.rect.y0).max(0.0),
+        })
     }
     /// `shift`: how far the `layout` tracks of its ancestors move it from its laid-out box.
-    fn snapshot_node(&self, id: &str, offset: Vec2, shift: Vec2, out: &mut Vec<Value>) {
+    fn snapshot_node(
+        &self,
+        id: &str,
+        offset: Vec2,
+        shift: Vec2,
+        out: &mut Vec<crate::event::NodeSnapshot>,
+    ) {
         let e = &self.entries[id];
         let virtual_list_anchor = self.virtual_list_anchor_snapshot(id);
         let shift = shift + Self::layout_shift(e).unwrap_or(Vec2::ZERO);
-        let mut snapshot = json!({
-            "id":id,"kind":e.node.kind,
-            "x":e.rect.x0-offset.x,"y":e.rect.y0-offset.y,
-            "width":e.rect.width(),"height":e.rect.height(),
-            "scroll":e.scroll,"scrollMax":e.scroll_max,
-            "scrollX":e.scroll_x - rtl_scroll_shift(e),"scrollY":e.scroll,
-            "scrollMaxX":e.scroll_max_x,"scrollMaxY":e.scroll_max,
-            "text":e.node.display_text(),"control":e.node.extra().control,
-            "virtualListAnchor":virtual_list_anchor
-        });
-        if shift != Vec2::ZERO || e.motion("layout").is_some() {
+        let animated_box = (shift != Vec2::ZERO || e.motion("layout").is_some()).then(|| {
             let painted = Self::painted_rect(e) + (shift - offset);
-            snapshot["animatedBox"] = json!({
-                "x":painted.x0,"y":painted.y0,"width":painted.width(),"height":painted.height()
-            });
-        }
-        out.push(snapshot);
+            crate::event::Rect {
+                height: painted.height(),
+                width: painted.width(),
+                x: painted.x0,
+                y: painted.y0,
+            }
+        });
+        out.push(crate::event::NodeSnapshot {
+            animated_box,
+            control: e.node.extra().control.as_deref().cloned(),
+            height: e.rect.height(),
+            id: id.to_string(),
+            kind: e.node.kind.to_string(),
+            scroll: e.scroll,
+            scroll_max: e.scroll_max,
+            scroll_max_x: e.scroll_max_x,
+            scroll_max_y: e.scroll_max,
+            scroll_x: e.scroll_x - rtl_scroll_shift(e),
+            scroll_y: e.scroll,
+            text: e.node.display_text(),
+            virtual_list_anchor,
+            width: e.rect.width(),
+            x: e.rect.x0 - offset.x,
+            y: e.rect.y0 - offset.y,
+        });
         for child in &e.children {
             self.snapshot_node(
                 self.entries.id(*child),
@@ -15847,6 +16066,40 @@ impl Tree {
     }
     pub fn layout_node_count(&self) -> usize {
         self.layout.total_node_count()
+    }
+    /// What `layout` answers for `ids`, as the JSON hosts get it.
+    #[cfg(test)]
+    pub(crate) fn layout_boxes_json(&self, ids: &[String]) -> serde_json::Map<String, Value> {
+        serde_json::from_value(serde_json::to_value(self.layout_boxes(ids)).unwrap()).unwrap()
+    }
+    /// What `layout` with `detail` answers for `ids`, as the JSON hosts get it.
+    #[cfg(test)]
+    pub(crate) fn layout_details_json(&mut self, ids: &[String]) -> serde_json::Map<String, Value> {
+        let boxes = self.layout_details(ids);
+        serde_json::from_value(serde_json::to_value(boxes).unwrap()).unwrap()
+    }
+    /// The nodes `inspect` reports, as the JSON hosts get them.
+    #[cfg(test)]
+    pub(crate) fn snapshots_json(&self) -> Vec<Value> {
+        self.snapshots()
+            .iter()
+            .map(|snapshot| serde_json::to_value(snapshot).unwrap())
+            .collect()
+    }
+    /// The edit menu `inspect` reports, as the JSON hosts get it (`null`: none open).
+    #[cfg(test)]
+    pub(crate) fn edit_menu_snapshot_json(&mut self) -> Value {
+        serde_json::to_value(self.edit_menu_snapshot()).unwrap()
+    }
+    /// The popup menu `inspect` reports, as the JSON hosts get it (`null`: none open).
+    #[cfg(test)]
+    pub(crate) fn popup_menu_snapshot_json(&mut self) -> Value {
+        serde_json::to_value(self.popup_menu_snapshot()).unwrap()
+    }
+    /// The touch selection `inspect` reports, as the JSON hosts get it (`null`: none shown).
+    #[cfg(test)]
+    pub(crate) fn touch_selection_snapshot_json(&mut self) -> Value {
+        serde_json::to_value(self.touch_selection_snapshot()).unwrap()
     }
     #[cfg(test)]
     pub(crate) fn svg_cache_len(&self) -> usize {
@@ -15860,12 +16113,16 @@ impl Tree {
     pub(crate) fn resolved_visual_string(&self, id: &str, key: &str, fallback: &str) -> String {
         let entry = &self.entries[id];
         let state = self.visual_state_for(id, &entry.node);
-        visual_string(&entry.node, key, fallback, state).to_string()
+        let key = StyleKey::from_name(key).expect("a style key");
+        visual_value(&entry.node, key, state)
+            .text()
+            .map_or_else(|| fallback.to_string(), std::borrow::Cow::into_owned)
     }
     #[cfg(test)]
     pub(crate) fn resolved_visual_number(&self, id: &str, key: &str, fallback: f32) -> f32 {
         let entry = &self.entries[id];
         let state = self.visual_state_for(id, &entry.node);
+        let key = StyleKey::from_name(key).expect("a style key");
         visual_number(&entry.node, key, fallback, state)
     }
 }
@@ -15949,18 +16206,64 @@ pub fn color(hex: &str) -> Color {
     }
 }
 
+/// A typed colour (an exact `#rrggbb` / `#rrggbbaa`) as `color` reads its hex.
+#[inline]
+pub(crate) fn rgba_color(rgba: tarve_style::Rgba) -> Color {
+    if rgba.a == 255 {
+        Color::from_rgb8(rgba.r, rgba.g, rgba.b)
+    } else {
+        Color::from_rgba8(rgba.r, rgba.g, rgba.b, rgba.a)
+    }
+}
+
+/// A colour value's colour, as `color` reads its string; `None` for a value that is no string.
+#[inline]
+pub(crate) fn string_color(value: View<'_>) -> Option<Color> {
+    match value.as_rgba() {
+        Some(rgba) => Some(rgba_color(rgba)),
+        None => value.text().map(|text| color(&text)),
+    }
+}
+
+/// `string_color`, `fallback`'s colour for a value that is no string.
+#[inline]
+pub(crate) fn style_color(value: View<'_>, fallback: &str) -> Color {
+    string_color(value).unwrap_or_else(|| color(fallback))
+}
+
+/// `key`'s colour in the node's own style, `fallback`'s when it holds no string.
+#[inline]
+pub(crate) fn node_color(node: &Node, key: StyleKey, fallback: &str) -> Color {
+    style_color(node.style.at(key), fallback)
+}
+
+/// `key`'s colour when the node's own style sets a string there that is not empty.
+pub(crate) fn optional_color(node: &Node, key: StyleKey) -> Option<Color> {
+    let value = node.style.at(key);
+    if value.as_str().is_some_and(str::is_empty) {
+        return None;
+    }
+    string_color(value)
+}
+
+/// A node's `background` when it is a hex colour, as it was written.
+pub(crate) fn hex_background(node: &Node) -> Option<std::borrow::Cow<'_, str>> {
+    node.style
+        .at(StyleKey::Background)
+        .text()
+        .filter(|background| background.starts_with('#'))
+}
+
 /// `textShadow: { x, y, blur, color }` as (dx, dy, blur, colour). `blur` is
 /// the CSS blur radius (sigma = blur / 2); 0 paints a solid offset copy.
 fn text_shadow(node: &Node, state: VisualState) -> Option<(f64, f64, f64, Color)> {
-    let shadow = visual_value(node, "textShadow", state).as_object()?;
-    let number = |key: &str| shadow.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-    let colour = shadow.get("color")?.as_str()?;
-    Some((
-        number("x"),
-        number("y"),
-        number("blur").max(0.0),
-        color(colour),
-    ))
+    let shadow = visual_value(node, StyleKey::TextShadow, state);
+    if !shadow.is_object() {
+        return None;
+    }
+    let number = |key: &str| shadow.get(key).as_f64().unwrap_or(0.0);
+    let colour = string_color(shadow.field("color")?)?;
+    Some((number("x"), number("y"), number("blur").max(0.0), colour))
 }
 
 struct BoxShadow {
@@ -15974,32 +16277,30 @@ struct BoxShadow {
 
 /// `boxShadow` as one object or a list; the first entry paints on top, as in CSS.
 fn box_shadows(node: &Node, state: VisualState) -> Vec<BoxShadow> {
-    box_shadows_of(node, "boxShadow", state)
+    box_shadows_of(node, StyleKey::BoxShadow, state)
 }
 
 /// A shadow list in `boxShadow`'s shape under `key` (`boxShadow`, a slider's `thumbShadow`).
-fn box_shadows_of(node: &Node, key: &str, state: VisualState) -> Vec<BoxShadow> {
+fn box_shadows_of(node: &Node, key: StyleKey, state: VisualState) -> Vec<BoxShadow> {
     let value = visual_value(node, key, state);
-    let entries: Vec<&Value> = match value {
-        Value::Array(items) => items.iter().collect(),
-        Value::Object(_) => vec![value],
-        _ => Vec::new(),
-    };
-    entries
-        .into_iter()
-        .filter_map(|entry| {
-            let entry = entry.as_object()?;
-            let number = |key: &str| entry.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-            Some(BoxShadow {
-                x: number("x"),
-                y: number("y"),
-                blur: number("blur").max(0.0),
-                spread: number("spread"),
-                color: color(entry.get("color")?.as_str()?),
-                inset: entry.get("inset").and_then(Value::as_bool).unwrap_or(false),
-            })
+    let shadow = |entry: View<'_>| {
+        if !entry.is_object() {
+            return None;
+        }
+        let number = |key: &str| entry.get(key).as_f64().unwrap_or(0.0);
+        Some(BoxShadow {
+            x: number("x"),
+            y: number("y"),
+            blur: number("blur").max(0.0),
+            spread: number("spread"),
+            color: string_color(entry.field("color")?)?,
+            inset: entry.get("inset").as_bool().unwrap_or(false),
         })
-        .collect()
+    };
+    match value.as_array() {
+        Some(items) => items.filter_map(shadow).collect(),
+        None => shadow(value).into_iter().collect(),
+    }
 }
 
 /// How far past its box `node` laid out at `rect` paints (`positions` widens its bounds by
@@ -16020,11 +16321,16 @@ fn paint_reach(node: &Node, rect: BoxRect) -> (f64, bool) {
         0.0
     };
     // A state's filter (`hover`, `focus`, …) may blur more than its own.
-    let blur = if style_sets_anywhere(node, crate::protocol::StyleKey::Filter) {
+    let blur = if style_sets_anywhere(node, StyleKey::Filter) {
         crate::protocol::schema::STATE_STYLE_KEYS
             .iter()
-            .filter_map(|state| node.style.get_key(*state)?.get("filter"))
-            .chain(node.style.get("filter"))
+            .filter_map(|state| {
+                node.style
+                    .get(*state)?
+                    .as_style()?
+                    .field_of(StyleKey::Filter)
+            })
+            .chain(node.style.field_of(StyleKey::Filter))
             .map(filter_blur)
             .fold(0.0, f64::max)
     } else {
@@ -16048,7 +16354,7 @@ fn places_otherwise(previous: &Node, next: &Node, rect: BoxRect) -> bool {
 
 /// The blur of a `filter`: CSS `filter: blur(r)`, `r` the gaussian standard deviation in px
 /// (blurs one after another blur as one whose variance is theirs added).
-fn filter_blur(filter: &Value) -> f64 {
+fn filter_blur(filter: View<'_>) -> f64 {
     if filter.is_null() {
         return 0.0;
     }
@@ -16160,7 +16466,7 @@ struct Outline<'a> {
     width: f64,
     offset: f64,
     radius_override: Option<f64>,
-    color: &'a str,
+    color: Color,
     style: &'a str,
 }
 
@@ -16196,12 +16502,12 @@ fn paint_outline<P: PaintTarget>(
             };
             let (dash, gap) = css_dash(width);
             if ring.radii().as_single_radius() == Some(0.0) {
-                paint_dashed_sides(target, transform, ring.rect(), width, color(outline_color));
+                paint_dashed_sides(target, transform, ring.rect(), width, outline_color);
             } else {
                 target.stroke(
                     &css_stroke(width).with_dashes(0.0, [dash, gap]),
                     transform,
-                    color(outline_color),
+                    outline_color,
                     &ring,
                 );
             }
@@ -16214,7 +16520,7 @@ fn paint_outline<P: PaintTarget>(
             width,
             offset,
             radius_override,
-            color(outline_color),
+            outline_color,
             Stroke::new(width)
                 .with_caps(Cap::Round)
                 .with_dashes(0.0, [0.01, width * 2.0]),
@@ -16231,7 +16537,7 @@ fn paint_outline<P: PaintTarget>(
                 band,
                 offset,
                 radius_override,
-                color(outline_color),
+                outline_color,
                 css_stroke(band),
                 width,
                 offset,
@@ -16244,24 +16550,24 @@ fn paint_outline<P: PaintTarget>(
                 band,
                 offset + band * 2.0,
                 radius_override,
-                color(outline_color),
+                outline_color,
                 css_stroke(band),
                 width,
                 offset,
             );
         }
         "inset" | "outset" => {
-            let light = shade_hex(outline_color, 0.35);
-            let dark = shade_hex(outline_color, -0.35);
+            let light = shade(outline_color, 0.35);
+            let dark = shade(outline_color, -0.35);
             let top_left = if outline_style == "inset" {
-                &dark
+                dark
             } else {
-                &light
+                light
             };
             let bottom_right = if outline_style == "inset" {
-                &light
+                light
             } else {
-                &dark
+                dark
             };
             paint_directional_outline(
                 target,
@@ -16278,19 +16584,19 @@ fn paint_outline<P: PaintTarget>(
             );
         }
         "groove" | "ridge" => {
-            let light = shade_hex(outline_color, 0.35);
-            let dark = shade_hex(outline_color, -0.35);
+            let light = shade(outline_color, 0.35);
+            let dark = shade(outline_color, -0.35);
             let band = width / 2.0;
             let outer_is_inset = outline_style == "groove";
             let (outer_tl, outer_br) = if outer_is_inset {
-                (&dark, &light)
+                (dark, light)
             } else {
-                (&light, &dark)
+                (light, dark)
             };
             let (inner_tl, inner_br) = if outer_is_inset {
-                (&light, &dark)
+                (light, dark)
             } else {
-                (&dark, &light)
+                (dark, light)
             };
             paint_directional_outline(
                 target,
@@ -16327,7 +16633,7 @@ fn paint_outline<P: PaintTarget>(
             width,
             offset,
             radius_override,
-            color(outline_color),
+            outline_color,
             css_stroke(width),
             width,
             offset,
@@ -16401,14 +16707,12 @@ fn paint_dashed_sides<P: PaintTarget>(
 
 /// `borderColors` ({top, right, bottom, left}, from CSS `border-top-color` and kin) over
 /// the box's `borderColor`; None when every side has the same colour.
-fn side_colors(value: &Value, fallback: Color) -> Option<[Color; 4]> {
-    let object = value.as_object()?;
-    let sides = ["top", "right", "bottom", "left"].map(|side| {
-        object
-            .get(side)
-            .and_then(Value::as_str)
-            .map_or(fallback, color)
-    });
+fn side_colors(value: View<'_>, fallback: Color) -> Option<[Color; 4]> {
+    if !value.is_object() {
+        return None;
+    }
+    let sides = ["top", "right", "bottom", "left"]
+        .map(|side| string_color(value.get(side)).unwrap_or(fallback));
     sides.iter().any(|side| *side != sides[0]).then_some(sides)
 }
 
@@ -16619,8 +16923,8 @@ fn paint_directional_outline<P: PaintTarget>(
     band_width: f64,
     band_offset: f64,
     radius_override: Option<f64>,
-    top_left_color: &str,
-    bottom_right_color: &str,
+    top_left_color: Color,
+    bottom_right_color: Color,
     total_width: f64,
     total_offset: f64,
 ) {
@@ -16632,7 +16936,7 @@ fn paint_directional_outline<P: PaintTarget>(
         band_width,
         band_offset,
         radius_override,
-        color(bottom_right_color),
+        bottom_right_color,
         css_stroke(band_width),
         total_width,
         total_offset,
@@ -16660,7 +16964,7 @@ fn paint_directional_outline<P: PaintTarget>(
             band_width,
             band_offset,
             radius_override,
-            color(top_left_color),
+            top_left_color,
             css_stroke(band_width),
             total_width,
             total_offset,
@@ -16669,19 +16973,8 @@ fn paint_directional_outline<P: PaintTarget>(
     }
 }
 
-fn shade_hex(hex: &str, amount: f64) -> String {
-    let raw = hex.trim_start_matches('#');
-    let parsed = u32::from_str_radix(raw, 16).unwrap_or(0);
-    let (r, g, b, a) = if raw.len() == 8 {
-        (
-            (parsed >> 24) as u8,
-            (parsed >> 16) as u8,
-            (parsed >> 8) as u8,
-            parsed as u8,
-        )
-    } else {
-        ((parsed >> 16) as u8, (parsed >> 8) as u8, parsed as u8, 255)
-    };
+fn shade(colour: Color, amount: f64) -> Color {
+    let [r, g, b, a] = colour.to_rgba8().to_u8_array();
     let adjust = |channel: u8| -> u8 {
         if amount >= 0.0 {
             (channel as f64 + (255.0 - channel as f64) * amount.clamp(0.0, 1.0)).round() as u8
@@ -16689,13 +16982,7 @@ fn shade_hex(hex: &str, amount: f64) -> String {
             (channel as f64 * (1.0 + amount.clamp(-1.0, 0.0))).round() as u8
         }
     };
-    format!(
-        "#{:02x}{:02x}{:02x}{:02x}",
-        adjust(r),
-        adjust(g),
-        adjust(b),
-        a
-    )
+    Color::from_rgba8(adjust(r), adjust(g), adjust(b), a)
 }
 fn align_keyword(value: &str) -> Option<AlignItems> {
     Some(match value {
@@ -16725,23 +17012,29 @@ fn content_keyword(value: &str) -> Option<AlignContent> {
     })
 }
 
-fn dimension(v: &Value) -> Dimension {
+/// A length as layout takes it: `(px, false)` for a number, `(fraction, true)` for `"N%"`;
+/// `None` (auto) for anything else.
+fn layout_length(v: View<'_>) -> Option<(f32, bool)> {
     if let Some(n) = v.as_f64() {
-        return length(n as f32);
+        return Some((n as f32, false));
     }
-    if let Some(s) = v
-        .as_str()
-        .and_then(|s| s.strip_suffix('%'))
-        .and_then(|s| s.parse::<f32>().ok())
-    {
-        return percent(s / 100.0);
+    let percent = match v.value() {
+        Some(&StyleValue::Length(percent, tarve_style::Unit::Percent)) => percent as f32,
+        _ => v.as_str()?.strip_suffix('%')?.parse::<f32>().ok()?,
+    };
+    Some((percent / 100.0, true))
+}
+fn dimension(v: View<'_>) -> Dimension {
+    match layout_length(v) {
+        Some((n, false)) => length(n),
+        Some((fraction, true)) => percent(fraction),
+        None => auto(),
     }
-    auto()
 }
 /// One side of a `margin`: a number for every side, or an object naming sides; a missing side is 0.
-fn margin_side(margin: &Value, side: &str) -> LengthPercentageAuto {
+fn margin_side(margin: View<'_>, side: &str) -> LengthPercentageAuto {
     let value = if margin.is_object() {
-        &margin[side]
+        margin.get(side)
     } else {
         margin
     };
@@ -16750,55 +17043,52 @@ fn margin_side(margin: &Value, side: &str) -> LengthPercentageAuto {
     }
     limit(value)
 }
-fn limit(v: &Value) -> LengthPercentageAuto {
-    if let Some(n) = v.as_f64() {
-        return length(n as f32);
+fn limit(v: View<'_>) -> LengthPercentageAuto {
+    match layout_length(v) {
+        Some((n, false)) => length(n),
+        Some((fraction, true)) => percent(fraction),
+        None => auto(),
     }
-    if let Some(s) = v
-        .as_str()
-        .and_then(|s| s.strip_suffix('%'))
-        .and_then(|s| s.parse::<f32>().ok())
-    {
-        return percent(s / 100.0);
-    }
-    auto()
 }
-fn motion_dimension(entry: &Entry, key: &str) -> Dimension {
-    entry.motion(key).map_or_else(
-        || dimension(&entry.node.style[key]),
+fn motion_dimension(entry: &Entry, key: StyleKey) -> Dimension {
+    entry.motion(key.name()).map_or_else(
+        || dimension(entry.node.style.at(key)),
         |track| length(track.current.first().copied().unwrap_or(0.0)),
     )
 }
-fn motion_limit(entry: &Entry, key: &str) -> LengthPercentageAuto {
-    entry.motion(key).map_or_else(
-        || limit(&entry.node.style[key]),
+fn motion_limit(entry: &Entry, key: StyleKey) -> LengthPercentageAuto {
+    entry.motion(key.name()).map_or_else(
+        || limit(entry.node.style.at(key)),
         |track| length(track.current.first().copied().unwrap_or(0.0)),
     )
 }
 /// One side of `padding`: a percentage string (`"5%"`, on its own or per side) is of the
 /// containing block's width; anything else is the resolved px value.
 fn padding_side(node: &Node, side: &str, px: f32) -> LengthPercentage {
-    let value = &node.style["padding"];
-    let raw = value.get(side).unwrap_or(value);
-    match raw
-        .as_str()
-        .and_then(|text| text.trim().strip_suffix('%'))
-        .and_then(|n| n.parse::<f32>().ok())
-    {
+    let value = node.style.at(StyleKey::Padding);
+    let raw = value.field(side).unwrap_or(value);
+    let percent = match raw.value() {
+        Some(&StyleValue::Length(percent, tarve_style::Unit::Percent)) => Some(percent as f32),
+        _ => raw
+            .as_str()
+            .and_then(|text| text.trim().strip_suffix('%'))
+            .and_then(|n| n.parse::<f32>().ok()),
+    };
+    match percent {
         Some(percent) => LengthPercentage::percent(percent / 100.0),
         None => LengthPercentage::length(px),
     }
 }
 
 /// `grid-auto-rows` / `-columns` track sizes (`30px`, `minmax(0, 1fr)`, `auto`).
-fn auto_tracks(value: &Value) -> Vec<taffy::style::TrackSizingFunction> {
-    let Some(text) = value.as_str() else {
+fn auto_tracks(value: View<'_>) -> Vec<taffy::style::TrackSizingFunction> {
+    let Some(text) = value.text() else {
         return value
             .as_f64()
             .map(|n| vec![length(n as f32)])
             .unwrap_or_default();
     };
-    css_layout::css_track_list(text)
+    css_layout::css_track_list(&text)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|component| match component {
@@ -16842,7 +17132,11 @@ fn scroll_paint_key(id: &str) -> u64 {
 }
 
 pub(crate) fn clips_overflow(node: &Node) -> bool {
-    node.kind == "scroll" || matches!(node.string("overflow", "visible"), "hidden" | "clip")
+    node.kind == "scroll"
+        || matches!(
+            node.string(StyleKey::Overflow, "visible"),
+            "hidden" | "clip"
+        )
 }
 
 /// CSS flex items: `flex` (a number is the shorthand `N 1 0`, a string any CSS
@@ -16851,7 +17145,7 @@ pub(crate) fn clips_overflow(node: &Node) -> bool {
 /// Thumb thickness for CSS `scrollbar-width`: auto 4px, thin 3px, none 0 (no bar,
 /// still scrollable by wheel, keys and touch).
 fn scrollbar_width(node: &Node) -> f64 {
-    match node.string("scrollbarWidth", "auto") {
+    match node.string(StyleKey::ScrollbarWidth, "auto") {
         "none" => 0.0,
         "thin" => 3.0,
         _ => 4.0,
@@ -16901,8 +17195,8 @@ fn edit_span(old: &str, new: &str) -> (usize, usize, usize) {
 /// Moves styled runs across an edit from `old` to `new` (UTF-8 offsets), as a
 /// rich editor does: text typed at a run's end joins that run, a replaced
 /// selection takes the style of its first character, later runs shift.
-pub(crate) fn shift_runs(runs: &mut Value, old: &str, new: &str) {
-    let Some(items) = runs.as_array_mut() else {
+pub(crate) fn shift_runs(runs: &mut Option<crate::protocol::TextRuns>, old: &str, new: &str) {
+    let Some(items) = runs else {
         return;
     };
     if items.is_empty() || old == new {
@@ -16912,10 +17206,7 @@ pub(crate) fn shift_runs(runs: &mut Value, old: &str, new: &str) {
     let inserted_only = old_end == prefix;
     let shift = |p: usize| p + new_end - old_end;
     items.retain_mut(|run| {
-        let (Some(start), Some(end)) = (run["start"].as_u64(), run["end"].as_u64()) else {
-            return true;
-        };
-        let (start, end) = (start as usize, end as usize);
+        let (start, end) = (run.start, run.end);
         let start = if start < prefix || (start == prefix && (!inserted_only || start == 0)) {
             start
         } else if start < old_end {
@@ -16930,8 +17221,8 @@ pub(crate) fn shift_runs(runs: &mut Value, old: &str, new: &str) {
         } else {
             shift(end)
         };
-        run["start"] = json!(start);
-        run["end"] = json!(end);
+        run.start = start;
+        run.end = end;
         start < end
     });
 }

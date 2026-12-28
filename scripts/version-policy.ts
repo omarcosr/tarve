@@ -44,6 +44,8 @@ export interface ProductVersionState {
   [plugin: `${"plugin" | "bunPlugin" | "pluginCrate" | "pluginCrateLock" | "pluginSource"}:${string}`]: string;
   /** Each Tarve package @tarve/core depends on (@tarve/android-runtime): its range in package.json and in bun.lock, the exact version. */
   [dependency: `${"coreDependency" | "bunCoreDependency"}:${string}`]: string;
+  /** The Rust crates (rust/Cargo.toml, its Cargo.lock) and create-tarve's rust template tag (rustVersionFiles). */
+  [rust: `${"rust" | "rustLock" | "template"}:${string}`]: string;
 }
 
 /** How a plugin's sources state the version they hand definePlugin: in its call, or as `const VERSION`. */
@@ -55,11 +57,11 @@ async function pluginDirectories(root: string): Promise<string[]> {
   return names.filter(name => existsSync(join(root, "plugins", name, "package.json"))).sort().map(name => `plugins/${name}`);
 }
 
-function cargoPackageValue(source: string, key: string): string | undefined {
+function cargoPackageValue(source: string, key: string, section = "[package]"): string | undefined {
   let inPackage = false;
   for (const line of source.split(/\r?\n/)) {
     if (/^\[/.test(line)) {
-      inPackage = line.trim() === "[package]";
+      inPackage = line.trim() === section;
       continue;
     }
     if (!inPackage) continue;
@@ -69,14 +71,14 @@ function cargoPackageValue(source: string, key: string): string | undefined {
   return undefined;
 }
 
-function replaceCargoPackageValue(source: string, key: string, value: string): string {
+function replaceCargoPackageValue(source: string, key: string, value: string, section = "[package]"): string {
   const eol = source.includes("\r\n") ? "\r\n" : "\n";
   const lines = source.split(/\r?\n/);
   let inPackage = false;
   let replaced = false;
   const next = lines.map(line => {
     if (/^\[/.test(line)) {
-      inPackage = line.trim() === "[package]";
+      inPackage = line.trim() === section;
       return line;
     }
     if (inPackage && new RegExp(`^${key}\\s*=`).test(line)) {
@@ -85,7 +87,7 @@ function replaceCargoPackageValue(source: string, key: string, value: string): s
     }
     return line;
   });
-  if (!replaced) throw new Error(`Cargo package field ${key} is missing`);
+  if (!replaced) throw new Error(`Cargo ${section} field ${key} is missing`);
   return next.join(eol);
 }
 
@@ -116,6 +118,64 @@ async function pluginVersionFiles(root: string, path: string): Promise<{ key: ke
       write: (text: string, _: string, version: string) => PLUGIN_SOURCE_VERSIONS.reduce((next, pattern) => next.replace(pattern, `$1${version}$3`), text),
     }));
   return [...crate.filter(({ file }) => existsSync(join(root, path, file))), ...sources];
+}
+
+const RUST_TEMPLATE = "packages/create-tarve/templates/rust/template.json";
+/** The Cargo.lock create-tarve writes into a Rust app made from a release: rust/Cargo.lock's copy. */
+const RUST_TEMPLATE_LOCK = "packages/create-tarve/templates/rust/Cargo.lock";
+
+/**
+ * The files of the Rust crates (rust/) and create-tarve's rust template that carry the product
+ * version, each read and rewritten by `version`: the workspace's `[workspace.package]` version,
+ * the Cargo.lock entries of the members that take it and of tarve_native, the release tag the
+ * template takes the crates from (`crates.tag`, `v<version>`), and the template's Cargo.lock,
+ * rust/Cargo.lock as `version` leaves it (its tarve_native version once the two are the same).
+ * Absent files carry none.
+ */
+async function rustVersionFiles(root: string): Promise<{ key: keyof ProductVersionState; file: string; read(text: string): string | undefined; write(text: string, version: string): string }[]> {
+  const files: Awaited<ReturnType<typeof rustVersionFiles>> = [];
+  const workspace = join(root, "rust/Cargo.toml");
+  if (existsSync(workspace)) {
+    const text = await readFile(workspace, "utf8");
+    files.push({ key: "rust:workspace", file: "rust/Cargo.toml", read: text => cargoPackageValue(text, "version", "[workspace.package]"), write: (text, version) => replaceCargoPackageValue(text, "version", version, "[workspace.package]") });
+    const members = /^\[workspace\][^[]*?^members\s*=\s*\[([^\]]*)\]/ms.exec(text)?.[1]?.match(/"([^"]+)"/g)?.map(member => member.slice(1, -1)) ?? [];
+    const crates = ["tarve_native"];
+    for (const member of members) {
+      const manifest = join(root, "rust", member, "Cargo.toml");
+      if (!existsSync(manifest)) continue;
+      const source = await readFile(manifest, "utf8");
+      const name = cargoPackageValue(source, "name");
+      if (name && /^version\.workspace\s*=\s*true\s*$/m.test(source)) crates.push(name);
+    }
+    if (existsSync(join(root, "rust/Cargo.lock"))) {
+      const lock = await readFile(join(root, "rust/Cargo.lock"), "utf8");
+      for (const crate of crates.filter(crate => cargoLockPattern(crate).test(lock))) {
+        files.push({ key: `rustLock:${crate}`, file: "rust/Cargo.lock", read: text => cargoLockPattern(crate).exec(text)?.[2], write: (text, version) => replaceCargoLockVersion(text, version, crate) });
+      }
+    }
+  }
+  if (existsSync(join(root, RUST_TEMPLATE))) {
+    files.push({
+      key: "template:rust", file: RUST_TEMPLATE,
+      read: text => (JSON.parse(text) as { crates?: { tag?: string } }).crates?.tag?.replace(/^v/, ""),
+      write: (text, version) => {
+        const template = JSON.parse(text) as { crates?: { tag?: string } };
+        if (!template.crates?.tag) throw new Error(`${RUST_TEMPLATE} has no crates.tag`);
+        template.crates.tag = `v${version}`;
+        return `${JSON.stringify(template, null, 2)}\n`;
+      },
+    });
+    const lock = join(root, "rust/Cargo.lock");
+    if (existsSync(lock)) {
+      const lf = (text: string) => text.replaceAll("\r\n", "\n");
+      files.push({
+        key: "template:rustLock", file: RUST_TEMPLATE_LOCK,
+        read: text => lf(text) === lf(readFileSync(lock, "utf8")) ? cargoLockPattern("tarve_native").exec(text)?.[2] : `${text ? "differs from" : "no copy of"} rust/Cargo.lock`,
+        write: () => readFileSync(lock, "utf8"),
+      });
+    }
+  }
+  return files;
 }
 
 async function pluginCrate(root: string, path: string): Promise<string> {
@@ -226,6 +286,7 @@ export async function readProductVersions(root: string): Promise<ProductVersionS
     const crate = await pluginCrate(root, path);
     for (const { key, file, read } of await pluginVersionFiles(root, path)) state[key] = read(await readFile(join(root, path, file), "utf8"), crate) ?? "";
   }
+  for (const { key, file, read } of await rustVersionFiles(root)) state[key] = read(existsSync(join(root, file)) ? await readFile(join(root, file), "utf8") : "") ?? "";
   return state;
 }
 
@@ -280,6 +341,10 @@ export async function setProductVersion(root: string, version: string): Promise<
   await writeFile(cargoTomlPath, replaceCargoPackageValue(await readFile(cargoTomlPath, "utf8"), "version", version));
   const cargoLockPath = join(root, "native/Cargo.lock");
   await writeFile(cargoLockPath, replaceCargoLockVersion(await readFile(cargoLockPath, "utf8"), version));
+  for (const { file, write } of await rustVersionFiles(root)) {
+    const target = join(root, file);
+    await writeFile(target, write(existsSync(target) ? await readFile(target, "utf8") : "", version));
+  }
   assertVersionsSynchronized(await readProductVersions(root));
 }
 

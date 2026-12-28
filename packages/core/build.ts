@@ -292,7 +292,7 @@ function adHocSign(app: string): void {
 }
 
 /** Bun reports only "Bundle failed" when the output is a running executable (Windows locks it). */
-function assertWritable(outfile: string): void {
+export function assertWritable(outfile: string): void {
   if (!existsSync(outfile)) return;
   try {
     closeSync(openSync(outfile, "r+"));

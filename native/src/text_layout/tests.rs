@@ -1,5 +1,6 @@
 use super::*;
 use crate::tree::Tree;
+use serde_json::json;
 
 fn spec(text: &str, spec: Value) -> Vec<u8> {
     let json = serde_json::to_vec(&spec).unwrap();

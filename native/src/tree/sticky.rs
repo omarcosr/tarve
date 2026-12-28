@@ -48,9 +48,9 @@ impl Tree {
         }
         let node = &entry.node;
         let margin = |side: &str| {
-            let margin = &node.style["margin"];
+            let margin = node.style.at(StyleKey::Margin);
             let value = if margin.is_object() {
-                &margin[side]
+                margin.get(side)
             } else {
                 margin
             };
@@ -62,27 +62,27 @@ impl Tree {
             block.x1 - margin("right").unwrap_or(0.0),
             block.y1 - margin("bottom").unwrap_or(0.0),
         );
-        let inset = |side: &str, of: f64| length_of(&node.style[side], of);
+        let inset = |side: StyleKey, of: f64| length_of(node.style.at(side), of);
         let rect = entry.rect + moved;
         let mut shift = Vec2::ZERO;
         // As Chrome: each side against the box as laid out, the end side first; both apply,
         // and neither takes it past its containing block.
-        if let Some(right) = inset("right", view.width()) {
+        if let Some(right) = inset(StyleKey::Right, view.width()) {
             shift.x += (view.x1 - right - rect.x1)
                 .min(0.0)
                 .max((block.x0 - rect.x0).min(0.0));
         }
-        if let Some(left) = inset("left", view.width()) {
+        if let Some(left) = inset(StyleKey::Left, view.width()) {
             shift.x += (view.x0 + left - rect.x0)
                 .max(0.0)
                 .min((block.x1 - rect.x1).max(0.0));
         }
-        if let Some(bottom) = inset("bottom", view.height()) {
+        if let Some(bottom) = inset(StyleKey::Bottom, view.height()) {
             shift.y += (view.y1 - bottom - rect.y1)
                 .min(0.0)
                 .max((block.y0 - rect.y0).min(0.0));
         }
-        if let Some(top) = inset("top", view.height()) {
+        if let Some(top) = inset(StyleKey::Top, view.height()) {
             shift.y += (view.y0 + top - rect.y0)
                 .max(0.0)
                 .min((block.y1 - rect.y1).max(0.0));
@@ -97,7 +97,9 @@ impl Tree {
         let mut scroller = parent;
         while let Some(up) = self.entries[scroller].parent {
             let node = &self.entries[scroller].node;
-            if node.kind == NodeKind::Scroll || node.string("overflow", "visible") == "hidden" {
+            if node.kind == NodeKind::Scroll
+                || node.string(StyleKey::Overflow, "visible") == "hidden"
+            {
                 break;
             }
             scroller = up;
@@ -139,25 +141,27 @@ impl Tree {
             let across = shown.x0 < target.x1 && target.x0 < shown.x1;
             let along = shown.y0 < target.y1 && target.y0 < shown.y1;
             // Stuck to a side: at its inset from that side, or pushed past it.
-            let stuck = |side: &str, of: f64| length_of(&entry.node.style[side], of);
+            let stuck = |side: StyleKey, of: f64| length_of(entry.node.style.at(side), of);
             if across
-                && stuck("top", view.height()).is_some_and(|top| shown.y0 <= view.y0 + top + 0.5)
+                && stuck(StyleKey::Top, view.height())
+                    .is_some_and(|top| shown.y0 <= view.y0 + top + 0.5)
             {
                 free.y0 = free.y0.max(shown.y1);
             }
             if across
-                && stuck("bottom", view.height())
+                && stuck(StyleKey::Bottom, view.height())
                     .is_some_and(|bottom| shown.y1 >= view.y1 - bottom - 0.5)
             {
                 free.y1 = free.y1.min(shown.y0);
             }
             if along
-                && stuck("left", view.width()).is_some_and(|left| shown.x0 <= view.x0 + left + 0.5)
+                && stuck(StyleKey::Left, view.width())
+                    .is_some_and(|left| shown.x0 <= view.x0 + left + 0.5)
             {
                 free.x0 = free.x0.max(shown.x1);
             }
             if along
-                && stuck("right", view.width())
+                && stuck(StyleKey::Right, view.width())
                     .is_some_and(|right| shown.x1 >= view.x1 - right - 0.5)
             {
                 free.x1 = free.x1.min(shown.x0);
@@ -219,15 +223,19 @@ impl Tree {
 }
 
 /// A length in px, or a percentage (`"10%"`) of `of`; `None` for `auto` or nothing.
-fn length_of(value: &Value, of: f64) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
-        Value::String(text) => text
+fn length_of(value: View<'_>, of: f64) -> Option<f64> {
+    if value.is_number() {
+        return value.as_f64().filter(|value| value.is_finite());
+    }
+    let percent = match value.value() {
+        Some(&StyleValue::Length(percent, tarve_style::Unit::Percent)) => percent,
+        _ => value
+            .as_str()?
             .trim()
             .strip_suffix('%')
-            .and_then(|number| number.parse::<f64>().ok())
-            .filter(|value| value.is_finite())
-            .map(|percent| percent / 100.0 * of),
-        _ => None,
-    }
+            .and_then(|number| number.parse::<f64>().ok())?,
+    };
+    Some(percent)
+        .filter(|value| value.is_finite())
+        .map(|percent| percent / 100.0 * of)
 }

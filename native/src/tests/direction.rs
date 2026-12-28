@@ -162,7 +162,7 @@ fn a_right_to_left_scroll_area_starts_at_its_right_end_with_its_bar_on_the_left(
         rtl(json!({"width":200,"height":100,"shrink":0})),
     )]);
     let shown = |tree: &Tree| {
-        let snapshot = tree.snapshots();
+        let snapshot = tree.snapshots_json();
         let find = |id: &str| {
             snapshot
                 .iter()
@@ -217,7 +217,7 @@ fn scrolled(tree: &mut Tree, x: crate::protocol::ScrollX) -> (f64, f64, f64) {
         .rev()
         .find(|event| event["type"] == "scroll")
         .expect("a scroll event");
-    let snapshot = tree.snapshots();
+    let snapshot = tree.snapshots_json();
     let at = |id: &str| {
         snapshot.iter().find(|node| node["id"] == id).unwrap()["x"]
             .as_f64()
@@ -227,7 +227,7 @@ fn scrolled(tree: &mut Tree, x: crate::protocol::ScrollX) -> (f64, f64, f64) {
         event["offsetX"], event["offset"],
         "a sideways area's offset"
     );
-    let boxes = tree.layout_boxes(&["area".into(), "area-wide".into()]);
+    let boxes = tree.layout_boxes_json(&["area".into(), "area-wide".into()]);
     assert_eq!(boxes["area"]["scrollX"], event["offsetX"]);
     // A page finds where content shows as a browser's does: its box less the offsets above it.
     assert_eq!(

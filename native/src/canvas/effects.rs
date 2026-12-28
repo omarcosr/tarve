@@ -152,16 +152,7 @@ impl Reader<'_> {
     pub(super) fn shadow(&mut self) -> Result<Option<Shadow>, String> {
         let color = self.color()?;
         let blur = self.number()?;
-        let offset = Vec2::new(self.number()?, self.number()?);
-        if blur < 0.0 {
-            return Err("Canvas shadow blur is negative".into());
-        }
-        let shows = color.components[3] > 0.0 && (blur > 0.0 || offset != Vec2::ZERO);
-        Ok(shows.then_some(Shadow {
-            color,
-            offset,
-            sigma: (blur / 2.0).min(MAX_SHADOW_SIGMA),
-        }))
+        Shadow::new(color, blur, Vec2::new(self.number()?, self.number()?))
     }
 
     /// A `FILTER` op's payload: its functions, in order.
@@ -171,41 +162,95 @@ impl Reader<'_> {
         for _ in 0..count {
             let kind = self.word()?;
             filters.push(match kind {
-                kind::BLUR => Filter::Blur(self.length()?.min(MAX_FILTER_SIGMA)),
-                kind::HUE_ROTATE => {
-                    Filter::Matrix(ColorFunction::HueRotate.matrix(self.number()? as f32))
+                kind::DROP_SHADOW => {
+                    let (x, y, sigma) = (self.number()?, self.number()?, self.number()?);
+                    drop_shadow(x, y, sigma, self.color()?)?
                 }
-                kind::BRIGHTNESS..=kind::SEPIA => {
-                    let function = match kind {
-                        kind::BRIGHTNESS => ColorFunction::Brightness,
-                        kind::CONTRAST => ColorFunction::Contrast,
-                        kind::GRAYSCALE => ColorFunction::Grayscale,
-                        kind::INVERT => ColorFunction::Invert,
-                        kind::OPACITY => ColorFunction::Opacity,
-                        kind::SATURATE => ColorFunction::Saturate,
-                        _ => ColorFunction::Sepia,
-                    };
-                    Filter::Matrix(function.matrix(self.length()? as f32))
-                }
-                kind::DROP_SHADOW => Filter::DropShadow {
-                    offset: Vec2::new(self.number()?, self.number()?),
-                    sigma: self.length()?.min(MAX_FILTER_SIGMA),
-                    color: self.color()?,
-                },
-                other => return Err(format!("Unknown canvas filter {other}")),
+                kind => filter(kind, self.number()?)?,
             });
         }
         Ok(filters)
     }
+}
 
-    /// A number that is not negative.
-    fn length(&mut self) -> Result<f64, String> {
-        let value = self.number()?;
-        if value < 0.0 {
-            return Err("Canvas filter holds a negative amount".into());
+impl Shadow {
+    /// A `SHADOW` op's shadow, `None` when it does not show.
+    pub(super) fn new(color: Color, blur: f64, offset: Vec2) -> Result<Option<Self>, String> {
+        if blur < 0.0 {
+            return Err("Canvas shadow blur is negative".into());
         }
-        Ok(value)
+        let shows = color.components[3] > 0.0 && (blur > 0.0 || offset != Vec2::ZERO);
+        Ok(shows.then_some(Self {
+            color,
+            offset,
+            sigma: (blur / 2.0).min(MAX_SHADOW_SIGMA),
+        }))
     }
+}
+
+/// A number that is not negative.
+fn length(value: f64) -> Result<f64, String> {
+    if value < 0.0 {
+        return Err("Canvas filter holds a negative amount".into());
+    }
+    Ok(value)
+}
+
+/// A `FILTER` function of one number (all but drop-shadow).
+fn filter(kind: u32, value: f64) -> Result<Filter, String> {
+    Ok(match kind {
+        kind::BLUR => Filter::Blur(length(value)?.min(MAX_FILTER_SIGMA)),
+        kind::HUE_ROTATE => Filter::Matrix(ColorFunction::HueRotate.matrix(value as f32)),
+        kind::BRIGHTNESS..=kind::SEPIA => {
+            let function = match kind {
+                kind::BRIGHTNESS => ColorFunction::Brightness,
+                kind::CONTRAST => ColorFunction::Contrast,
+                kind::GRAYSCALE => ColorFunction::Grayscale,
+                kind::INVERT => ColorFunction::Invert,
+                kind::OPACITY => ColorFunction::Opacity,
+                kind::SATURATE => ColorFunction::Saturate,
+                _ => ColorFunction::Sepia,
+            };
+            Filter::Matrix(function.matrix(length(value)? as f32))
+        }
+        other => return Err(format!("Unknown canvas filter {other}")),
+    })
+}
+
+fn drop_shadow(x: f64, y: f64, sigma: f64, color: Color) -> Result<Filter, String> {
+    Ok(Filter::DropShadow {
+        offset: Vec2::new(x, y),
+        sigma: length(sigma)?.min(MAX_FILTER_SIGMA),
+        color,
+    })
+}
+
+/// A drawing's `filter` function, as a `FILTER` op's would be read.
+#[cfg(feature = "rust-host")]
+pub(super) fn typed_filter(function: &typed::CanvasFilter) -> Result<Filter, String> {
+    use typed::CanvasFilter as F;
+    let number = |value: f32| {
+        if value.is_finite() {
+            Ok(f64::from(value))
+        } else {
+            Err("Canvas drawing holds a number that is not finite".to_string())
+        }
+    };
+    let (kind, value) = match *function {
+        F::DropShadow { x, y, sigma, rgba } => {
+            return drop_shadow(number(x)?, number(y)?, number(sigma)?, super::color(rgba));
+        }
+        F::Blur(value) => (kind::BLUR, value),
+        F::Brightness(value) => (kind::BRIGHTNESS, value),
+        F::Contrast(value) => (kind::CONTRAST, value),
+        F::Grayscale(value) => (kind::GRAYSCALE, value),
+        F::HueRotate(value) => (kind::HUE_ROTATE, value),
+        F::Invert(value) => (kind::INVERT, value),
+        F::Opacity(value) => (kind::OPACITY, value),
+        F::Saturate(value) => (kind::SATURATE, value),
+        F::Sepia(value) => (kind::SEPIA, value),
+    };
+    filter(kind, number(value)?)
 }
 
 /// What a stroke of `path` (bitmap pixels) with the pen `style` under `ctm` covers, or more.

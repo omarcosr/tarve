@@ -167,7 +167,11 @@ type jsonNull struct{}
 func typeName(v any) string { return fmt.Sprintf("%T", v) }
 
 // appendNode appends the node's wire object; deep includes its subtree, otherwise children is [].
-func appendNode(b []byte, n *NNode, deep bool) []byte {
+func appendNode(b []byte, n *NNode, deep bool) []byte { return appendNodeSeen(b, n, deep, nil) }
+
+// appendNodeSeen is appendNode with the count of the user's edits the node goes with from the
+// shadow (CompiledTree.seenEdits); none for a nil shadow.
+func appendNodeSeen(b []byte, n *NNode, deep bool, shadow *CompiledTree) []byte {
 	b = append(b, `{"id":`...)
 	b = appendString(b, n.ID)
 	b = append(b, `,"kind":`...)
@@ -196,6 +200,12 @@ func appendNode(b []byte, n *NNode, deep bool) []byte {
 		b = appendString(b, k)
 		b = append(b, ':')
 		b = appendValue(b, n.F[k])
+	}
+	if shadow != nil {
+		if count, ok := shadow.seenEdits(n); ok {
+			b = append(b, `,"seenEdits":`...)
+			b = appendNumber(b, count)
+		}
 	}
 	b = append(b, `,"children":[`...)
 	if deep {

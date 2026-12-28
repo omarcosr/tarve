@@ -172,25 +172,26 @@ impl Player {
         end.unwrap_or_else(|| unsafe { self.engine.GetCurrentTime() })
     }
 
-    pub(super) fn event(&self, id: &str, name: &str) -> Value {
+    pub(super) fn event(&self, id: &str, name: &str) -> Event {
+        Event::Media(self.state(id, name))
+    }
+
+    pub(super) fn state(&self, id: &str, name: &str) -> MediaState {
         let time = self.reported_time();
-        let mut event = unsafe {
-            json!({
-                "type": "media",
-                "id": id,
-                "event": name,
-                "time": time,
-                "duration": finite(self.engine.GetDuration()),
-                "paused": self.engine.IsPaused().as_bool(),
-                "videoWidth": self.size.0,
-                "videoHeight": self.size.1,
-            })
+        let mut state = unsafe {
+            MediaState::new(
+                id,
+                name,
+                time,
+                finite(self.engine.GetDuration()),
+                self.engine.IsPaused().as_bool(),
+            )
         };
-        if let Some(buffered) = self.buffered() {
-            event["buffered"] = json!(buffered);
-        }
+        state.video_width = Some(self.size.0);
+        state.video_height = Some(self.size.1);
+        state.buffered = self.buffered();
         if name == "loadedmetadata" {
-            event["filename"] = json!(match &self.stream {
+            state.filename = Some(match &self.stream {
                 Some(stream) => stream.filename(),
                 None => self
                     .src
@@ -200,7 +201,7 @@ impl Player {
                     .to_string(),
             });
         }
-        event
+        state
     }
 
     /// Plays audio stream `index` alone (`audioTracks[i].enabled`).
@@ -223,10 +224,10 @@ impl Player {
         Ok(())
     }
 
-    pub(super) fn tracks_event(&self, id: &str) -> Value {
-        let mut event = self.event(id, "audiotracks");
-        event["audioTracks"] = AudioTrack::json(&self.tracks);
-        event
+    pub(super) fn tracks_event(&self, id: &str) -> Event {
+        let mut state = self.state(id, "audiotracks");
+        state.audio_tracks = Some(AudioTrack::json(&self.tracks));
+        Event::Media(state)
     }
 
     /// The end of the buffered range holding the current time (`HTMLMediaElement.buffered`).

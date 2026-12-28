@@ -20,8 +20,8 @@
 //! - `pickMedia`: the first of `MEDIA` that match the media or MIME type (all of them, up to
 //!   `max`, when `multiple`); `readContent` of one of them: `fake media <uri>`.
 use super::{authenticate_event, location_event, position_json, speech_event};
+use crate::event::{Event, GeoPosition};
 use crate::protocol::requests::{Authenticate, Location, PickMedia, Share, Speech};
-use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -63,7 +63,7 @@ static SPEECH_SESSIONS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     reason = "a session's events are pushed under the lock, so a concurrent stop or cancel \
               cannot interleave with them"
 )]
-pub(super) fn speech(request: Speech, push: impl Fn(Value)) {
+pub(super) fn speech(request: Speech, push: impl Fn(Event)) {
     let id = request.session_id;
     let mut guard = SPEECH_SESSIONS
         .lock()
@@ -125,7 +125,7 @@ fn selected(value: Option<&str>) -> bool {
     }
 }
 
-fn fix(index: usize, high_accuracy: bool) -> Value {
+fn fix(index: usize, high_accuracy: bool) -> GeoPosition {
     let mut fix = FIXES[index];
     fix[2] = if high_accuracy { 5.0 } else { 50.0 };
     position_json(&fix)
@@ -143,7 +143,7 @@ pub(super) fn share(request: &Share) -> Result<bool, String> {
 }
 
 /// `get`, `watch` or `clear` (the action is already known to be one of them).
-pub(super) fn location(request: Location, push: impl Fn(Value) + Send + 'static) {
+pub(super) fn location(request: Location, push: impl Fn(Event) + Send + 'static) {
     let id = request.request_id;
     match request.action.as_str() {
         "get" if request.timeout_ms == Some(0.0) => push(location_event(
@@ -210,7 +210,7 @@ pub(crate) const MEDIA: [&str; 5] = [
     "content://dev.tarve.fake/media/video/2",
 ];
 
-pub(super) fn pick_media(request: &PickMedia) -> Value {
+pub(super) fn pick_media(request: &PickMedia) -> Event {
     let kind = match (request.mime_type.as_deref(), request.media.as_str()) {
         (Some(mime), _) => mime.split('/').next().unwrap_or_default(),
         (None, "image") => "image",
@@ -239,7 +239,7 @@ pub(super) fn read_content(uri: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-pub(super) fn authenticate(request: &Authenticate) -> Value {
+pub(super) fn authenticate(request: &Authenticate) -> Event {
     let code = AUTH_CODES
         .into_iter()
         .find(|code| request.reason.contains(&format!("[fake:{code}]")));
@@ -250,7 +250,7 @@ pub(super) fn authenticate(request: &Authenticate) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::mpsc;
 
     fn location_request(action: &str, id: &str, timeout_ms: Option<f64>) -> Location {
@@ -272,8 +272,8 @@ mod tests {
     }
 
     fn channel() -> (
-        impl Fn(Value) + Clone + Send + 'static,
-        mpsc::Receiver<Value>,
+        impl Fn(Event) + Clone + Send + 'static,
+        mpsc::Receiver<Event>,
     ) {
         let (sender, events) = mpsc::channel();
         let push = move |event| {
@@ -341,7 +341,7 @@ mod tests {
             panic!("clear answers nothing")
         });
         // Whatever was sent before `clear` returned is queued already; nothing comes later.
-        let before: Vec<Value> = events.try_iter().collect();
+        let before: Vec<Event> = events.try_iter().collect();
         assert!(before.len() < FIXES.len());
         std::thread::sleep(WATCH_INTERVAL * 4);
         assert!(events.try_recv().is_err());
@@ -381,7 +381,7 @@ mod tests {
             partial_results: true,
         };
         let events = std::cell::RefCell::new(Vec::new());
-        let push = |event: Value| events.borrow_mut().push(event);
+        let push = |event: Event| events.borrow_mut().push(event);
         speech(request("start", "s"), push);
         speech(request("stop", "s"), push);
         let phases: Vec<String> = events
@@ -396,8 +396,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            events.borrow().last().unwrap(),
-            &json!({"type":"speech", "sessionId":"s", "phase":"result", "supported":true, "text":SPEECH})
+            *events.borrow().last().unwrap(),
+            json!({"type":"speech", "sessionId":"s", "phase":"result", "supported":true, "text":SPEECH})
         );
         events.borrow_mut().clear();
         speech(request("start", "c"), push);

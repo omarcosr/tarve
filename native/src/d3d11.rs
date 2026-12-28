@@ -24,7 +24,7 @@ use vello::{
 };
 use windows::{
     Win32::{
-        Foundation::{HMODULE, HWND},
+        Foundation::HWND,
         Graphics::{
             Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST},
             Direct3D11::{
@@ -37,14 +37,14 @@ use windows::{
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
                 D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD,
                 D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
-                D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+                D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_SAMPLER_DESC,
                 D3D11_STENCIL_OP_DECR_SAT, D3D11_STENCIL_OP_INCR_SAT, D3D11_STENCIL_OP_KEEP,
                 D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
-                D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState,
-                ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout,
-                ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
-                ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView,
+                ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader,
+                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::{
                 Common::DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -54,8 +54,8 @@ use windows::{
                     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT,
                     DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory1, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2,
                 IDXGISwapChain1,
             },
@@ -1302,7 +1302,8 @@ impl D3d11Graphics {
         let (device, context) = create_device()?;
         let hwnd = hwnd(&window)?;
 
-        let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1() }.map_err(win_error)?;
+        let factory: IDXGIFactory2 =
+            crate::system_dll::create_dxgi_factory()?.map_err(win_error)?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -4144,14 +4145,8 @@ impl D3d11Graphics {
             }
         }
         unsafe { self.context.Unmap(&staging, 0) };
-        image::save_buffer(
-            path,
-            &rgba,
-            self.width,
-            self.height,
-            image::ColorType::Rgba8,
-        )
-        .map_err(|error| D3d11Error::Request(error.to_string()))
+        crate::image_codecs::save_capture(path, &rgba, self.width, self.height)
+            .map_err(D3d11Error::Request)
     }
 
     fn classify_windows_gpu_error(
@@ -6830,21 +6825,11 @@ fn create_device_now() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
 fn create_device_with(
     flags: windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let mut device = None;
-    let mut context = None;
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            driver_type(),
-            HMODULE::default(),
-            flags,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
-    }
+    let (device, context) = crate::system_dll::create_d3d11_device(
+        driver_type(),
+        flags,
+        Some(&[D3D_FEATURE_LEVEL_11_0]),
+    )?
     .map_err(win_error)?;
     Ok((
         device.ok_or("D3D11 device was not created")?,

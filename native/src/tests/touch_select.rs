@@ -58,7 +58,7 @@ fn long_press(tree: &mut Tree, (x, y): (f64, f64)) -> Vec<Event> {
 
 /// The handles shown, by name.
 fn handles(tree: &mut Tree) -> Vec<String> {
-    let snapshot = tree.touch_selection_snapshot();
+    let snapshot = tree.touch_selection_snapshot_json();
     snapshot["handles"]
         .as_array()
         .map(|handles| {
@@ -72,7 +72,7 @@ fn handles(tree: &mut Tree) -> Vec<String> {
 
 /// The middle of the handle `name`.
 fn handle(tree: &mut Tree, name: &str) -> (f64, f64) {
-    let snapshot = tree.touch_selection_snapshot();
+    let snapshot = tree.touch_selection_snapshot_json();
     let handle = snapshot["handles"]
         .as_array()
         .unwrap()
@@ -89,7 +89,7 @@ fn handle(tree: &mut Tree, name: &str) -> (f64, f64) {
 
 /// The toolbar's items by action, or None while it does not show.
 fn toolbar(tree: &mut Tree) -> Option<Vec<String>> {
-    let snapshot = tree.touch_selection_snapshot();
+    let snapshot = tree.touch_selection_snapshot_json();
     let items = snapshot["toolbar"]["items"].as_array()?;
     Some(
         items
@@ -101,7 +101,7 @@ fn toolbar(tree: &mut Tree) -> Option<Vec<String>> {
 
 /// The middle of the toolbar's `action` item.
 fn toolbar_item(tree: &mut Tree, action: &str) -> (f64, f64) {
-    let snapshot = tree.touch_selection_snapshot();
+    let snapshot = tree.touch_selection_snapshot_json();
     let item = snapshot["toolbar"]["items"]
         .as_array()
         .unwrap()
@@ -288,27 +288,39 @@ fn blur_typing_and_a_mouse_or_pen_end_the_touch_ui() {
     let o = character_at(&mut tree, 7);
     long_press(&mut tree, o);
     tree.type_text("x");
-    assert_eq!(tree.touch_selection_snapshot(), Value::Null, "typing");
+    assert_eq!(tree.touch_selection_snapshot_json(), Value::Null, "typing");
 
     long_press(&mut tree, o);
     tree.set_pointer_device(PointerDevice::MOUSE);
     tree.pointer_move(o.0 + 1.0, o.1);
-    assert_eq!(tree.touch_selection_snapshot(), Value::Null, "a mouse move");
+    assert_eq!(
+        tree.touch_selection_snapshot_json(),
+        Value::Null,
+        "a mouse move"
+    );
 
     long_press(&mut tree, o);
     tree.set_pointer_device(PointerDevice::of_type(Some("pen")));
     tree.pointer_move(o.0, o.1);
     tree.pointer_down();
     tree.pointer_up();
-    assert_eq!(tree.touch_selection_snapshot(), Value::Null, "a pen press");
+    assert_eq!(
+        tree.touch_selection_snapshot_json(),
+        Value::Null,
+        "a pen press"
+    );
 
     long_press(&mut tree, o);
     tree.blur();
-    assert_eq!(tree.touch_selection_snapshot(), Value::Null, "blur");
+    assert_eq!(tree.touch_selection_snapshot_json(), Value::Null, "blur");
 
     long_press(&mut tree, o);
     tap(&mut tree, (600.0, 400.0));
-    assert_eq!(tree.touch_selection_snapshot(), Value::Null, "a tap away");
+    assert_eq!(
+        tree.touch_selection_snapshot_json(),
+        Value::Null,
+        "a tap away"
+    );
 }
 
 #[test]
@@ -321,7 +333,7 @@ fn a_mouse_or_pen_press_on_text_makes_no_touch_ui() {
         tree.touch_long_press();
         tree.pointer_down();
         tree.pointer_up();
-        assert_eq!(tree.touch_selection_snapshot(), Value::Null);
+        assert_eq!(tree.touch_selection_snapshot_json(), Value::Null);
         assert!(!tree.take_touch_haptic());
     }
 }
@@ -353,7 +365,7 @@ fn the_toolbar_runs_the_edit_menus_select_all_cut_copy_and_paste() {
         Some(EditAction::Copy),
         "Copy waits for the host's clipboard"
     );
-    assert_eq!(tree.touch_selection_snapshot(), Value::Null);
+    assert_eq!(tree.touch_selection_snapshot_json(), Value::Null);
 
     // With text on the clipboard, a long press on an empty field offers Paste.
     let mut empty = page("");
@@ -448,7 +460,7 @@ fn the_touch_ui_of_selected_text_goes_once_the_text_is_disabled_or_hidden() {
             assert_eq!(handles(&mut tree), ["start", "end"], "{case}");
             tree.update(document(disabled, display, portal));
             tree.compute(640.0, 480.0).unwrap();
-            assert_eq!(tree.touch_selection_snapshot(), Value::Null, "{case}");
+            assert_eq!(tree.touch_selection_snapshot_json(), Value::Null, "{case}");
         }
     }
 }
@@ -529,7 +541,7 @@ fn the_touch_ui_follows_the_text_its_handles_moved_the_selection_into() {
         );
         tree.update(document(change));
         tree.compute(640.0, 480.0).unwrap();
-        let shown = tree.touch_selection_snapshot() != Value::Null;
+        let shown = tree.touch_selection_snapshot_json() != Value::Null;
         assert_eq!(shown, kept, "change {}", change as u8);
     }
 }

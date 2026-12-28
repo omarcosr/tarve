@@ -229,6 +229,11 @@ fn raster_reader(bytes: &[u8]) -> Result<image::ImageReader<Cursor<&[u8]>>, Stri
 /// as browsers show an image (CSS `image-orientation: from-image`, its initial value). Metadata
 /// it cannot read leaves the image as stored.
 pub(super) fn decode_raster_oriented(bytes: &[u8]) -> Result<ImageData, String> {
+    (crate::image_codecs::full("image decode")?.raster_oriented)(bytes)
+}
+
+/// `decode_raster_oriented` behind the codec slot.
+pub(crate) fn raster_oriented(bytes: &[u8]) -> Result<ImageData, String> {
     let mut decoder = raster_reader(bytes)?
         .into_decoder()
         .map_err(|error| error.to_string())?;
@@ -312,7 +317,12 @@ pub(crate) fn decode_raster_sized(
     bytes: &[u8],
     target: DecodeTarget,
 ) -> Result<DecodedImage, String> {
-    let (stored, orientation) = encoded_header(bytes)?;
+    (crate::image_codecs::full("image decode")?.raster_sized)(bytes, target)
+}
+
+/// `decode_raster_sized` behind the codec slot.
+pub(crate) fn raster_sized(bytes: &[u8], target: DecodeTarget) -> Result<DecodedImage, String> {
+    let (stored, orientation) = read_header(bytes)?;
     let natural = turned_size(stored, orientation);
     let side = target.side(natural);
     let full_bytes = natural.0 as usize * natural.1 as usize * 4;
@@ -337,7 +347,7 @@ pub(crate) fn decode_raster_sized(
     }
     if side >= natural.0.max(natural.1) {
         let _turn = big_turn(full_bytes);
-        return decode_raster_oriented(bytes).map(|image| DecodedImage {
+        return raster_oriented(bytes).map(|image| DecodedImage {
             animated,
             ..DecodedImage::full(image)
         });
@@ -385,6 +395,11 @@ fn shrink(image: image::DynamicImage, (width, height): (u32, u32)) -> Result<Ima
 
 /// An image file's stored size and EXIF orientation, from its header.
 fn encoded_header(bytes: &[u8]) -> Result<((u32, u32), Orientation), String> {
+    (crate::image_codecs::full("image header")?.encoded_header)(bytes)
+}
+
+/// `encoded_header` behind the codec slot.
+pub(crate) fn read_header(bytes: &[u8]) -> Result<((u32, u32), Orientation), String> {
     let header = match jpeg_header(&mut Cursor::new(bytes)) {
         Some(header) => header,
         None => decoder_header(raster_reader(bytes)?)?,
@@ -411,6 +426,11 @@ fn encoded_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
 /// The size the image file at `path` shows at, from its header: turned as its EXIF orientation
 /// says.
 fn file_dimensions(path: &str) -> Result<(u32, u32), String> {
+    (crate::image_codecs::full("image header")?.file_dimensions)(path)
+}
+
+/// `file_dimensions` behind the codec slot.
+pub(crate) fn read_file_dimensions(path: &str) -> Result<(u32, u32), String> {
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
     let length = file.metadata().map_err(|error| error.to_string())?.len();
     if length == 0 || length > MAX_IMAGE_ENCODED_BYTES as u64 {

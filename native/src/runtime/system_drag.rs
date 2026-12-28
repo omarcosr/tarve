@@ -5,6 +5,7 @@
 //! in a `DragState` and wake the loop, and the window applies it to its tree on its next turn
 //! (`App::sync_system_drag`). Elsewhere winit's file drops (`FileDrag`) are all that comes in.
 use super::*;
+use crate::event::DragOut;
 use crate::protocol::DragData;
 use crate::tree::system_drag::{DragKinds, DropEffect, DropEffects, DroppedImage};
 use std::{cell::RefCell, rc::Rc};
@@ -150,6 +151,18 @@ impl App {
         }
     }
 
+    /// Registers the file drop target winit leaves out of a window's creation (`with_drag_and_drop`,
+    /// ~6 ms of OLE before the first frame): right after the window's first frame, or as `resumed`
+    /// gives up on it, before any command; the window's own drop target (`platform::attach`) takes
+    /// its place later, as it took winit's.
+    pub(super) fn register_drop_target(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(window) = &self.window {
+            use winit::platform::windows::WindowExtWindows;
+            window.register_file_drop();
+        }
+    }
+
     /// Makes the window the platform's drop target once a node takes drags from other apps, then
     /// applies what the drop target and drag source saw: the `dataDrag*`, file drop and
     /// `dragOut` events, and the effect the system shows next.
@@ -202,7 +215,6 @@ impl App {
             ));
         }
         if let Some(dropped) = dropped {
-            let bytes = |rgba: &[u8]| self.events.bytes_value(rgba);
             let image = dropped
                 .image
                 .as_ref()
@@ -210,7 +222,6 @@ impl App {
                     width: *width,
                     height: *height,
                     rgba,
-                    bytes: &bytes,
                 });
             let (dropped_events, _) = self.tree.system_drop(
                 content(dropped.point),
@@ -222,7 +233,7 @@ impl App {
         }
         shared.borrow_mut().effect = self.tree.system_drop_effect();
         if let Some((request_id, result)) = finished {
-            events.push(drag_out_answer(&request_id, result).into());
+            events.push(drag_out_answer(&request_id, result));
         }
         if !events.is_empty() {
             self.emit(events);
@@ -244,9 +255,11 @@ impl App {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             let _ = (id, data, drag_image, effects);
-            self.events.push(json!({
-                "type":"dragOut", "requestId":request_id, "effect":"none", "supported":false,
-                "error":UNSUPPORTED
+            self.events.push(Event::DragOut(DragOut {
+                effect: "none",
+                error: Some(UNSUPPORTED.into()),
+                request_id,
+                supported: false,
             }));
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -336,14 +349,15 @@ impl App {
 }
 
 /// The `dragOut` event answering `startDrag`.
-fn drag_out_answer(request_id: &str, result: Result<DropEffect, String>) -> serde_json::Value {
-    match result {
-        Ok(effect) => json!({
-            "type":"dragOut", "requestId":request_id, "effect":effect.name(), "supported":true
-        }),
-        Err(message) => json!({
-            "type":"dragOut", "requestId":request_id, "effect":"none", "supported":true,
-            "error":message
-        }),
-    }
+fn drag_out_answer(request_id: &str, result: Result<DropEffect, String>) -> Event {
+    let (effect, error) = match result {
+        Ok(effect) => (effect.name(), None),
+        Err(message) => ("none", Some(message)),
+    };
+    Event::DragOut(DragOut {
+        effect,
+        error,
+        request_id: request_id.to_string(),
+        supported: true,
+    })
 }

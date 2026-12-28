@@ -22,6 +22,9 @@ import { desktopActions, resolveDesktopActions, type DesktopAction } from "./des
 import { createRpm, type RpmFile } from "./rpm-format";
 import { windowsPluginDeviceCapabilities } from "./plugins-build";
 import { findPackageRoot } from "./src/plugins/discovery";
+import { appManifest } from "./app-manifest";
+import { rustManifestPath } from "./rust-app";
+import { debianRelations, elfNeededLibraries, rpmCapabilities, type NeededLibrary } from "./rust-linux-deps";
 import { discardAfter, moveOver, signWindowsFile, signedWindowsBytes, windowsSignConfig, type SignRunner, type WindowsSignOptions } from "./windows-sign";
 
 export { createAr, createTar, createTarGz, createZip, crc32, type ArchiveEntry } from "./archive-formats";
@@ -202,18 +205,19 @@ interface LinuxPackageConfig {
 
 /**
  * package.json `tarve.linux`: `{ "depends": ["libasound2t64 | libasound2"], "requires": ["alsa-lib"] }`
- * (Debian relations for the .deb, RPM capabilities for the .rpm), and its `license` and `homepage`.
+ * (Debian relations for the .deb, RPM capabilities for the .rpm), and its `license` and `homepage`
+ * (a Rust app's: Cargo.toml's).
  */
 function linuxPackageConfig(entrypoint: string): LinuxPackageConfig {
-  const root = findPackageRoot(entrypoint);
-  if (!root) return { depends: [], requires: [] };
-  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { license?: unknown; homepage?: unknown; tarve?: { linux?: unknown } };
+  const found = appManifest(entrypoint, findPackageRoot);
+  if (!found) return { depends: [], requires: [] };
+  const manifest = found.manifest as { license?: unknown; homepage?: unknown; tarve?: { linux?: unknown } };
   const linux = manifest.tarve?.linux as Record<string, unknown> | undefined;
-  if (linux !== undefined && (!linux || typeof linux !== "object" || Array.isArray(linux))) throw new TypeError("package.json tarve.linux must be an object");
+  if (linux !== undefined && (!linux || typeof linux !== "object" || Array.isArray(linux))) throw new TypeError(`${found.source} tarve.linux must be an object`);
   const list = (key: "depends" | "requires") => {
     const value = linux?.[key];
     if (value === undefined) return [];
-    if (!Array.isArray(value) || value.some(item => typeof item !== "string" || !item.trim())) throw new TypeError(`package.json tarve.linux.${key} must be an array of strings`);
+    if (!Array.isArray(value) || value.some(item => typeof item !== "string" || !item.trim())) throw new TypeError(`${found.source} tarve.linux.${key} must be an array of strings`);
     return value.map(item => (item as string).trim());
   };
   return {
@@ -297,6 +301,8 @@ interface Context {
   /** Files that go beside the executable: a Go app's native runtime. */
   beside: { name: string; data: Uint8Array }[];
   linux: LinuxPackageConfig;
+  /** A Rust app's Linux executable: the system libraries it links to (its DT_NEEDED), declared by the .deb and .rpm. */
+  linked?: NeededLibrary[];
   /** Windows: signs the .msix makeappx packs (the executable is signed already). */
   sign?: WindowsSignOptions;
 }
@@ -375,7 +381,8 @@ function packageDeb(context: Context): PackageArtifact {
   const installedSize = Math.ceil(files.reduce((total, file) => total + (file.data?.length ?? 0), 0) / 1024);
   const maintainer = context.options.maintainer ?? context.metadata.publisher ?? "Unknown <unknown@localhost>";
   const summary = (context.metadata.description ?? context.metadata.name).split(/\r?\n/)[0]!;
-  const depends = debianDepends([...context.linux.depends, ...context.options.depends ?? []]);
+  const linked = context.linked ? debianRelations(context.linked) : undefined;
+  const depends = debianDepends([...linked?.relations ?? [], ...context.linux.depends, ...context.options.depends ?? []]);
   const control = [
     `Package: ${pkg}`,
     `Version: ${version}`,
@@ -405,7 +412,8 @@ function packageDeb(context: Context): PackageArtifact {
   ], context.options.mtime);
   const path = join(context.outDir, `${pkg}_${version}_${arch}.deb`);
   writeFileSync(path, deb);
-  return { format: "deb", path, note: `install: sudo apt install ./${basename(path)}` };
+  const undeclared = linked?.unknown.length ? `; no Debian package known for ${linked.unknown.join(", ")}: declare it in tarve.linux.depends` : "";
+  return { format: "deb", path, note: `install: sudo apt install ./${basename(path)}${undeclared}` };
 }
 
 /** What a system package runs after it is installed or removed: refresh the menu, icon and MIME caches. */
@@ -454,7 +462,7 @@ function packageRpm(context: Context): PackageArtifact {
     url: context.linux.homepage,
     vendor: context.metadata.publisher,
     packager,
-    requires: [...new Set([...context.linux.requires, ...context.options.requires ?? []])],
+    requires: [...new Set([...context.linked ? rpmCapabilities(context.linked) : [], ...context.linux.requires, ...context.options.requires ?? []])],
     files, postin: refresh, postun: refresh,
     changelog: { time, name: `${(packager ?? context.metadata.name).replace(/\r?\n/g, " ")} - ${version}-1`, text: `- ${context.metadata.name} ${version}` },
     time,
@@ -739,6 +747,7 @@ export function packageApp(options: PackageOptions): PackageArtifact[] {
     tasks: resolveDesktopActions(options.entrypoint ?? executable),
     beside,
     linux: info.platform === "linux" ? linuxPackageConfig(options.entrypoint ?? executable) : { depends: [], requires: [] },
+    ...(info.platform === "linux" && options.entrypoint && rustManifestPath(options.entrypoint) && formats.some(format => format === "deb" || format === "rpm") ? { linked: elfNeededLibraries(bytes) } : {}),
     sign,
   };
   const writers: Record<PackageFormat, (context: Context) => PackageArtifact> = {

@@ -117,8 +117,8 @@ impl Tree {
         else {
             return false;
         };
-        let pad = entry.node.insets("padding");
-        let border = entry.node.insets("borderWidth");
+        let pad = entry.node.insets(StyleKey::Padding);
+        let border = entry.node.insets(StyleKey::BorderWidth);
         let Some(rect) = self.visible_rect(&id) else {
             return false;
         };

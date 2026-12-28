@@ -320,15 +320,16 @@ pub(super) struct FocusHandoff {
 }
 
 /// The `windowFocus` event of a window that lost the focus.
-pub(super) fn blur_event(handoff: Option<FocusHandoff>) -> serde_json::Value {
-    let mut event = serde_json::json!({"type":"windowFocus", "focused":false});
-    if let Some(handoff) = handoff {
-        event["to"] = handoff.to.into();
-        if let Some(target) = handoff.pointer_target {
-            event["pointerTarget"] = target.into();
-        }
-    }
-    event
+pub(super) fn blur_event(handoff: Option<FocusHandoff>) -> crate::event::Event {
+    let (to, pointer_target) = match handoff {
+        Some(handoff) => (Some(handoff.to), handoff.pointer_target),
+        None => (None, None),
+    };
+    crate::event::Event::WindowFocus(crate::event::WindowFocus {
+        focused: false,
+        pointer_target,
+        to,
+    })
 }
 
 /// The window that has the foreground now (Windows); `None` elsewhere.

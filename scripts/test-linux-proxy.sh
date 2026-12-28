@@ -27,14 +27,14 @@ export TARVE_PROXY_TEST_SCRIPT="$scratch/proxy.pac"
 touch "$TARVE_PROXY_TEST_SCRIPT"
 gsettings set org.gnome.system.proxy autoconfig-url "file://$TARVE_PROXY_TEST_SCRIPT"
 gsettings set org.gnome.system.proxy mode auto
-cargo test --manifest-path "$manifest" --lib "$@" -- net::
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- net::
 mapfile -t started < <(dbus-daemon --session --fork --print-address --print-pid)
 export DBUS_SESSION_BUS_ADDRESS="${started[0]}"
 daemon="${started[1]}"
-cargo test --manifest-path "$manifest" --lib "$@" -- --ignored --exact \
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- --ignored --exact \
   net::tests::without_a_portal_requests_go_to_the_host
 python3 "$root/scripts/proxy-resolver-portal.py" &
 portal=$!
 gdbus wait --session --timeout 10 org.freedesktop.portal.Desktop
-cargo test --manifest-path "$manifest" --lib "$@" -- --ignored --exact \
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- --ignored --exact \
   net::tests::the_desktop_settings_send_their_scripts_hosts_through_its_proxy

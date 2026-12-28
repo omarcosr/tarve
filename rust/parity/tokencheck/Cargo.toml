@@ -1,0 +1,22 @@
+# Proc-macro-free check of the generated fixture modules (src/lib.rs says what it proves).
+#   cargo check --manifest-path rust/parity/tokencheck/Cargo.toml
+#       (once bun rust/parity/generate.ts wrote them)
+# A workspace of its own: no dependency, nothing of rust/Cargo.toml's to build.
+[package]
+name = "tarve-parity-tokencheck"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# The reactive modules' gates, all on: every case is checked.
+[features]
+default = ["absent"]
+absent = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tarve_reactive_skip, values(any()))", "cfg(tarve_matrix_skip, values(any()))", "cfg(tarve_matrix_only, values(any()))", "cfg(tarve_matrix_only_set)", "cfg(tarve_events_skip, values(any()))"] }
+
+[workspace]

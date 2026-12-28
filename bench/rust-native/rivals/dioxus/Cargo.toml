@@ -1,0 +1,24 @@
+[package]
+name = "bench-dioxus"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "bench-dioxus"
+path = "src/main.rs"
+
+# Dioxus Native (Blitz: Vello over wgpu), as bench/frameworks/dioxus-native takes it.
+[dependencies]
+dioxus = { version = "0.7", default-features = false, features = ["native", "macro", "html", "hooks", "signals", "launch"] }
+
+# A workspace of its own, outside Tarve's (native/, rust/), so none of its dependencies reach Tarve's
+# lock files; apart from egui's too (Dioxus pins an `image` eframe 0.37 cannot take).
+[workspace]
+
+# The release profile Tarve's apps build with (create-tarve's template), so that every Rust program
+# of the benchmark is compiled alike: fat LTO, one codegen unit, stripped, opt-level 3.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

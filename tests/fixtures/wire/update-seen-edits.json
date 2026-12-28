@@ -1,0 +1,34 @@
+{
+  "type": "update",
+  "root": {
+    "id": "root",
+    "kind": "window",
+    "style": {
+      "padding": 16
+    },
+    "children": [
+      {
+        "id": "name",
+        "kind": "input",
+        "style": {
+          "width": 240
+        },
+        "children": [],
+        "value": "AB"
+      },
+      {
+        "id": "notes",
+        "kind": "textarea",
+        "style": {
+          "height": 80
+        },
+        "children": [],
+        "value": "typed"
+      }
+    ]
+  },
+  "seenEditsById": {
+    "name": 2,
+    "notes": 7
+  }
+}

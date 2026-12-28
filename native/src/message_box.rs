@@ -19,26 +19,32 @@
 //!   whose Cancel, always there, is the app's cancel button, else its last non-default one (a
 //!   one-button box keeps zenity's Cancel, answered as a dismissal).
 //! - Elsewhere it is answered `supported: false`.
+use crate::event::{Event, MessageBoxAnswer};
 use crate::protocol::taskbar::{MessageBox, MessageBoxKind};
-use serde_json::{Value, json};
 use winit::window::Window;
 
 /// The answer to `request`: the button pressed (`pressed`, an index), else on a dismissal the
 /// cancel button (-1 without one), and the checkbox's state.
-pub(crate) fn answer(request: &MessageBox, pressed: Option<usize>, checked: bool) -> Value {
+pub(crate) fn answer(request: &MessageBox, pressed: Option<usize>, checked: bool) -> Event {
     let button = pressed
         .or(request.cancel_id)
         .map_or(-1, |index| index as i64);
-    json!({
-        "type":"messageBox", "requestId":request.request_id, "supported":true,
-        "button":button, "checked":checked,
+    Event::MessageBox(MessageBoxAnswer {
+        button,
+        checked,
+        error: None,
+        request_id: request.request_id.clone(),
+        supported: true,
     })
 }
 
-fn failed(request: &MessageBox, message: String) -> Value {
-    json!({
-        "type":"messageBox", "requestId":request.request_id, "supported":true,
-        "button":-1, "checked":false, "error":message,
+fn failed(request: &MessageBox, message: String) -> Event {
+    Event::MessageBox(MessageBoxAnswer {
+        button: -1,
+        checked: false,
+        error: Some(message),
+        request_id: request.request_id.clone(),
+        supported: true,
     })
 }
 
@@ -46,7 +52,7 @@ fn failed(request: &MessageBox, message: String) -> Value {
 pub(crate) fn show(
     window: Option<&Window>,
     request: MessageBox,
-    answered: impl FnOnce(Value) + Send + 'static,
+    answered: impl FnOnce(Event) + Send + 'static,
 ) {
     #[cfg(target_os = "windows")]
     windows_impl::post(
@@ -59,10 +65,15 @@ pub(crate) fn show(
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = window;
-        answered(json!({
-            "type":"messageBox", "requestId":request.request_id, "supported":false,
-            "button":request.cancel_id.map_or(-1, |index| index as i64),
-            "checked":request.checkbox.as_ref().is_some_and(|checkbox| checkbox.checked),
+        answered(Event::MessageBox(MessageBoxAnswer {
+            button: request.cancel_id.map_or(-1, |index| index as i64),
+            checked: request
+                .checkbox
+                .as_ref()
+                .is_some_and(|checkbox| checkbox.checked),
+            error: None,
+            request_id: request.request_id,
+            supported: false,
         }));
     }
 }
@@ -252,8 +263,8 @@ pub(crate) fn zenity_answer(
 #[cfg(any(target_os = "linux", test))]
 mod zenity {
     use super::{ZenityPlan, answer, failed, zenity_answer, zenity_failure};
+    use crate::event::Event;
     use crate::protocol::taskbar::MessageBox;
-    use serde_json::Value;
     use std::collections::HashMap;
     use std::io::Read;
     use std::process::{Child, Command, Stdio};
@@ -286,7 +297,7 @@ mod zenity {
         round: u64,
         request: &MessageBox,
         plan: &ZenityPlan,
-    ) -> Value {
+    ) -> Event {
         let spawned = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -346,8 +357,8 @@ mod zenity {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{zenity, zenity_plan, zenity_takes_attach};
+    use crate::event::Event;
     use crate::protocol::taskbar::MessageBox;
-    use serde_json::Value;
     use std::process::{Command, Stdio};
     use std::sync::OnceLock;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -365,7 +376,7 @@ mod linux {
     pub(super) fn show(
         attach: Option<u64>,
         request: MessageBox,
-        answered: impl FnOnce(Value) + Send + 'static,
+        answered: impl FnOnce(Event) + Send + 'static,
     ) {
         let round = zenity::round();
         std::thread::spawn(move || {
@@ -394,8 +405,8 @@ mod linux {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::{answer, failed};
+    use crate::event::Event;
     use crate::protocol::taskbar::{MessageBox, MessageBoxKind};
-    use serde_json::Value;
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
     use windows_sys::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
@@ -440,7 +451,7 @@ mod windows_impl {
         }
     }
 
-    pub(super) type Answered = Box<dyn FnOnce(Value) + Send>;
+    pub(super) type Answered = Box<dyn FnOnce(Event) + Send>;
 
     struct Pending {
         request: MessageBox,
@@ -760,6 +771,7 @@ mod windows_impl {
 mod tests {
     use super::*;
     use crate::protocol::taskbar::MessageBoxCheckbox;
+    use serde_json::json;
 
     fn request(buttons: &[&str], kind: MessageBoxKind) -> MessageBox {
         MessageBox {
@@ -996,7 +1008,13 @@ mod tests {
         save.cancel_id = Some(2);
         let plan = zenity_plan(&save);
         let run = |printed: &str, status: i32| {
-            zenity::run(noisy_zenity(printed, status), zenity::round(), &save, &plan)
+            serde_json::to_value(zenity::run(
+                noisy_zenity(printed, status),
+                zenity::round(),
+                &save,
+                &plan,
+            ))
+            .unwrap()
         };
         let dismissed = run("", 1);
         assert_eq!(
@@ -1084,7 +1102,7 @@ mod tests {
         use std::time::Duration;
         use windows_sys::Win32::UI::Controls::TDM_CLICK_BUTTON;
         use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
-        let (sender, answers) = std::sync::mpsc::channel::<Value>();
+        let (sender, answers) = std::sync::mpsc::channel::<Event>();
         let post = |owner: usize, id: &str| {
             let mut asked = request(&["Yes", "No"], MessageBoxKind::Info);
             asked.request_id = id.into();
@@ -1099,7 +1117,7 @@ mod tests {
         };
         let open = |id: &str| {
             windows_impl::wait_open(id).unwrap_or_else(|| {
-                let answered: Vec<Value> = answers.try_iter().collect();
+                let answered: Vec<Event> = answers.try_iter().collect();
                 panic!("{id} opens; answered instead: {answered:?}")
             })
         };

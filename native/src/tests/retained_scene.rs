@@ -774,8 +774,9 @@ fn a_dotted_line_leaves_no_moved_coordinates_behind() {
 #[test]
 fn a_pinned_paint_added_in_place_still_paints_again_when_its_box_moves() {
     let mut bar = bar(json!({"rotate":60}), 0.0, 0.0, 300.0, 10.0);
-    bar.style =
-        crate::protocol::NodeStyle::new(json!({"width":300,"height":10,"transform":{"rotate":60}}));
+    bar.style = crate::protocol::style_from_json(
+        &json!({"width":300,"height":10,"transform":{"rotate":60}}),
+    );
     let fade = node(
         "fade",
         "view",
@@ -873,7 +874,7 @@ fn the_scene_cache_holds_no_image_pixels() {
         std::env::temp_dir().join(format!("tarve-retained-scene-{}.png", std::process::id()));
     pixels.save(&path).unwrap();
     let mut picture = node("pic", "image", json!({"width":64,"height":64}), vec![]);
-    picture.extra_mut().src = path.to_string_lossy().into_owned();
+    picture.extra_mut().src = path.to_string_lossy().into_owned().into();
     let mut tree = Tree::new(stage(vec![picture]));
     let mut seen = false;
     let mut painted = false;

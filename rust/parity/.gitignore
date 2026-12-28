@@ -1,0 +1,10 @@
+.cache/
+out/
+# Written by generate.ts.
+/coverage.json
+/generated/
+/src/fixtures/
+/src/reactive/
+/src/matrix/
+/src/matrix_reactive/
+/src/events/

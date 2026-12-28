@@ -268,7 +268,7 @@ fn tab_selects_an_inputs_whole_text_while_a_text_area_a_press_or_the_app_places_
     assert_eq!(tree.selected_text().as_deref(), Some("hello"));
     let typed = tree.type_text("x");
     assert!(
-        typed.contains(&json_event!({"type":"change", "id":"name", "value":"x"})),
+        typed.contains(&json_event!({"type":"change", "id":"name", "value":"x", "edits":1})),
         "{typed:?}"
     );
     // A text area keeps its text, with the caret at its end (browsers select only in inputs).
@@ -277,7 +277,9 @@ fn tab_selects_an_inputs_whole_text_while_a_text_area_a_press_or_the_app_places_
     assert_eq!(tree.selected_text(), None);
     let typed = tree.type_text("!");
     assert!(
-        typed.contains(&json_event!({"type":"change", "id":"notes", "value":"one\ntwo!"})),
+        typed.contains(
+            &json_event!({"type":"change", "id":"notes", "value":"one\ntwo!", "edits":1})
+        ),
         "{typed:?}"
     );
     tree.blur();
@@ -296,7 +298,7 @@ fn tab_selects_an_inputs_whole_text_while_a_text_area_a_press_or_the_app_places_
     assert_eq!(tree.selected_text(), None);
     let typed = tree.type_text("x");
     assert!(
-        typed.contains(&json_event!({"type":"change", "id":"name", "value":"xhello"})),
+        typed.contains(&json_event!({"type":"change", "id":"name", "value":"xhello", "edits":2})),
         "{typed:?}"
     );
 
@@ -306,21 +308,15 @@ fn tab_selects_an_inputs_whole_text_while_a_text_area_a_press_or_the_app_places_
     assert_eq!(tree.selected_text(), None);
     assert!(
         tree.type_text("!")
-            .contains(&json_event!({"type":"change", "id":"name", "value":"xhello!"}))
+            .contains(&json_event!({"type":"change", "id":"name", "value":"xhello!", "edits":3}))
     );
 }
 
 fn focus_events(tree: &mut Tree) -> Vec<serde_json::Value> {
     tree.take_interaction_events()
         .into_iter()
-        .filter_map(|event| match event {
-            Event::Json(value)
-                if matches!(value["type"].as_str(), Some("focusEnter" | "focusLeave")) =>
-            {
-                Some(value)
-            }
-            _ => None,
-        })
+        .filter(|event| matches!(event, Event::FocusEnter(_) | Event::FocusLeave(_)))
+        .map(|event| serde_json::from_slice(&event.to_json()).unwrap())
         .collect()
 }
 
@@ -382,18 +378,12 @@ fn focus_entering_and_leaving_a_subtree_reports_once_with_the_other_side() {
 fn focus_moves(events: Vec<Event>) -> Vec<String> {
     events
         .into_iter()
-        .filter_map(|event| match event {
-            Event::Json(value)
-                if matches!(
-                    value["type"].as_str(),
-                    Some("blur" | "focus" | "focusEnter" | "focusLeave")
-                ) =>
-            {
-                Some(format!(
-                    "{} {}",
-                    value["type"].as_str()?,
-                    value["id"].as_str()?
-                ))
+        .filter_map(|event| match &event {
+            Event::Blur(target) | Event::Focus(target) => {
+                Some(format!("{} {}", event.kind(), target.id))
+            }
+            Event::FocusEnter(within) | Event::FocusLeave(within) => {
+                Some(format!("{} {}", event.kind(), within.id))
             }
             _ => None,
         })
@@ -734,7 +724,9 @@ fn a_link_in_a_disabled_or_inert_container_clicks_nothing_portaled_or_not() {
     let document = |disabled: bool, inert: bool, portal: bool| {
         let mut para = node("para", "text", json!({"width":200,"fontSize":16}), vec![]);
         para.text = "Open the docs".into();
-        para.extra_mut().runs = json!([{"start": 0, "end": 13, "style": {}, "id": "open"}]);
+        para.extra_mut().runs = crate::protocol::runs_from_json(
+            json!([{"start": 0, "end": 13, "style": {}, "id": "open"}]),
+        );
         let mut layer = column("layer", vec![para]);
         layer.portal = portal;
         let mut holder = column("holder", vec![layer]);

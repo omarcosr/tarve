@@ -5,8 +5,9 @@
 //! player the media keys go to: `current` is false. Following them listens to players coming and
 //! going (`NameOwnerChanged`), their property changes and seeks (`Seeked`), and rebuilds the list
 //! once a burst of signals goes quiet, as the Windows watcher does.
-use super::{ExternalMediaSession, MAX_ARTWORK_BYTES, MediaAction, kept};
-use base64::Engine as _;
+use super::{
+    ArtworkForm, ExternalMediaSession, Listener, MAX_ARTWORK_BYTES, MediaAction, MediaArtwork, kept,
+};
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
@@ -20,11 +21,11 @@ const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 
 /// Artwork read from `file://` URLs, by URL, for the tracks still listed.
-type Artwork = HashMap<String, Option<String>>;
+type Artwork = HashMap<String, Option<MediaArtwork>>;
 
 /// Every player's session; none without a session bus. Each player's answer can take D-Bus's
 /// 25 s: JavaScript asks through `media_sessions::requests`, off its thread.
-pub(super) fn sessions() -> Result<Vec<ExternalMediaSession>, String> {
+pub(super) fn sessions(form: ArtworkForm) -> Result<Vec<ExternalMediaSession>, String> {
     if !crate::dbus::session_bus_configured() {
         return Ok(Vec::new());
     }
@@ -32,7 +33,7 @@ pub(super) fn sessions() -> Result<Vec<ExternalMediaSession>, String> {
         let connection = crate::dbus::session()
             .await
             .map_err(|error| format!("media sessions: {error}"))?;
-        read(&connection, &mut Artwork::new())
+        read(&connection, &mut Artwork::new(), form)
             .await
             .map_err(|error| format!("media sessions: {error}"))
     })
@@ -42,6 +43,7 @@ pub(super) fn sessions() -> Result<Vec<ExternalMediaSession>, String> {
 async fn read(
     connection: &zbus::Connection,
     artwork: &mut Artwork,
+    form: ArtworkForm,
 ) -> zbus::Result<Vec<ExternalMediaSession>> {
     let mut names: Vec<String> = zbus::fdo::DBusProxy::new(connection)
         .await?
@@ -56,7 +58,7 @@ async fn read(
     let mut shown = Vec::new();
     for name in names {
         // A player leaving between the listing and the read only drops that player.
-        if let Ok((session, art)) = describe(connection, &name, artwork).await {
+        if let Ok((session, art)) = describe(connection, &name, artwork, form).await {
             shown.extend(art);
             list.push(session);
         }
@@ -104,13 +106,13 @@ pub(super) fn file_path(url: &str) -> Option<std::path::PathBuf> {
     Some(std::ffi::OsString::from_vec(bytes).into())
 }
 
-fn read_artwork(url: &str) -> Option<String> {
+fn read_artwork(url: &str, form: ArtworkForm) -> Option<MediaArtwork> {
     let path = file_path(url)?;
     let size = std::fs::metadata(&path).ok()?.len();
     if size == 0 || size > MAX_ARTWORK_BYTES {
         return None;
     }
-    Some(base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).ok()?))
+    Some(form.of(std::fs::read(path).ok()?))
 }
 
 /// One player's session and the artwork URL it showed.
@@ -118,6 +120,7 @@ async fn describe(
     connection: &zbus::Connection,
     name: &str,
     artwork: &mut Artwork,
+    form: ArtworkForm,
 ) -> zbus::Result<(ExternalMediaSession, Option<String>)> {
     let properties = zbus::fdo::PropertiesProxy::builder(connection)
         .destination(name)?
@@ -146,7 +149,7 @@ async fn describe(
     let art = url.as_ref().and_then(|url| {
         artwork
             .entry(url.clone())
-            .or_insert_with(|| read_artwork(url))
+            .or_insert_with(|| read_artwork(url, form))
             .clone()
     });
     Ok((
@@ -214,22 +217,23 @@ static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
     reason = "held until the watch thread reports, so a concurrent start or stop never sees a \
               half-started watch"
 )]
-pub(super) fn start(callback: u64) -> Result<(), String> {
+pub(super) fn start(listener: Listener) -> Result<(), String> {
     let mut watch = WATCH.lock().unwrap_or_else(|p| p.into_inner());
-    kept::set_callback(callback);
+    let form = listener.artwork_form();
+    kept::set_listener(Some(listener));
     if watch.is_some() {
         return Ok(());
     }
     let started = (|| {
         if !crate::dbus::session_bus_configured() {
-            kept::publish(&[]);
+            kept::publish(Vec::new());
             return Ok(Watch(None));
         }
         let (wake, asleep) = UnixStream::pair().map_err(|error| error.to_string())?;
         let (ready, answer) = sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("tarve-media-sessions-watch".into())
-            .spawn(move || async_io::block_on(follow(asleep, ready)))
+            .spawn(move || async_io::block_on(follow(asleep, ready, form)))
             .map_err(|error| error.to_string())?;
         match answer.recv() {
             Ok(Ok(())) => Ok(Watch(Some((wake, thread)))),
@@ -249,7 +253,7 @@ pub(super) fn start(callback: u64) -> Result<(), String> {
             Ok(())
         }
         Err(message) => {
-            kept::set_callback(0);
+            kept::set_listener(None);
             Err(message)
         }
     }
@@ -257,7 +261,7 @@ pub(super) fn start(callback: u64) -> Result<(), String> {
 
 pub(super) fn stop() {
     let watch = WATCH.lock().unwrap_or_else(|p| p.into_inner()).take();
-    kept::set_callback(0);
+    kept::set_listener(None);
     if let Some(Watch(Some((wake, thread)))) = watch {
         drop(wake);
         let _ = thread.join();
@@ -295,7 +299,7 @@ fn rules() -> zbus::Result<[zbus::MatchRule<'static>; 3]> {
 /// list, then rebuilds the list after each burst of signals until `asleep` wakes (its other end
 /// dropped). The players' answers are awaited here, never by the caller of `start` or `stop`: a
 /// read in progress ends when `asleep` wakes.
-async fn follow(asleep: UnixStream, ready: SyncSender<Result<(), String>>) {
+async fn follow(asleep: UnixStream, ready: SyncSender<Result<(), String>>, form: ArtworkForm) {
     use futures_lite::{StreamExt, future};
     let setup = async {
         let connection = crate::dbus::session().await?;
@@ -320,14 +324,17 @@ async fn follow(asleep: UnixStream, ready: SyncSender<Result<(), String>>) {
     let mut artwork = Artwork::new();
     // A read, or None once woken to stop.
     let read_or_stop = async |artwork: &mut Artwork| {
-        future::or(async { Some(read(&connection, artwork).await) }, async {
-            let _ = asleep.readable().await;
-            None
-        })
+        future::or(
+            async { Some(read(&connection, artwork, form).await) },
+            async {
+                let _ = asleep.readable().await;
+                None
+            },
+        )
         .await
     };
     match read_or_stop(&mut artwork).await {
-        Some(Ok(list)) => kept::publish(&list),
+        Some(Ok(list)) => kept::publish(list),
         // The bus daemon did not list the names: the next signal reads again.
         Some(Err(_)) => {}
         None => return,
@@ -365,7 +372,7 @@ async fn follow(asleep: UnixStream, ready: SyncSender<Result<(), String>>) {
             }
         }
         match read_or_stop(&mut artwork).await {
-            Some(Ok(list)) => kept::publish(&list),
+            Some(Ok(list)) => kept::publish(list),
             Some(Err(_)) => {}
             None => return,
         }
@@ -457,7 +464,10 @@ mod tests {
             can_next: true,
             can_previous: false,
         };
-        start(changed as extern "C" fn(u64) -> u64 as usize as u64).expect("watching players");
+        start(Listener::Ffi(
+            changed as extern "C" fn(u64) -> u64 as usize as u64,
+        ))
+        .expect("watching players");
         player.update(session(true));
         let listed = when(&app_id, |found| {
             found.is_some_and(|session| session["playing"] == true)
@@ -472,7 +482,7 @@ mod tests {
         assert_eq!(listed["current"], false);
         assert_eq!(
             listed["artwork"],
-            base64::engine::general_purpose::STANDARD.encode(b"\x89PNG fake")
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"\x89PNG fake")
         );
         assert_eq!(control(&app_id, MediaAction::Next), Ok(true));
         assert_eq!(control(&app_id, MediaAction::Toggle), Ok(true));

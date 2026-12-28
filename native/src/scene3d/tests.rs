@@ -1,7 +1,7 @@
 use super::*;
 use crate::protocol::Node;
 use crate::renderer::occlusion_tests::gpu_turn;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn document(entities: Value) -> Tree {
     let root: Node = serde_json::from_value(json!({
@@ -58,7 +58,7 @@ impl Frames {
 
 /// Syncs until nothing moves or waits: a scene that keeps rendering fails here instead of
 /// hanging.
-fn settle(scenes: &mut Scenes, tree: &mut Tree) -> Vec<Value> {
+fn settle(scenes: &mut Scenes, tree: &mut Tree) -> Vec<Event> {
     settle_on(scenes, tree, None)
 }
 
@@ -67,7 +67,7 @@ fn settle_on(
     scenes: &mut Scenes,
     tree: &mut Tree,
     mut graphics: Option<&mut dyn Compositor>,
-) -> Vec<Value> {
+) -> Vec<Event> {
     let mut events = Vec::new();
     let mut frames = Frames::new();
     loop {
@@ -1741,7 +1741,7 @@ fn removing_the_buffer_a_models_vertices_go_to_frees_it() {
     let mut events = Vec::new();
     while !events
         .iter()
-        .any(|event: &Value| event["event"] == "loaded")
+        .any(|event: &Event| event["event"] == "loaded")
     {
         world.render();
         events.extend(world.take_events());
@@ -2043,12 +2043,12 @@ fn world_of(tree: &Tree) -> world::World {
 }
 
 /// Renders `world` until a model in it loads or fails: the events so far.
-fn render_until_loaded(world: &mut world::World) -> Vec<Value> {
+fn render_until_loaded(world: &mut world::World) -> Vec<Event> {
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
     let mut events = Vec::new();
     while !events
         .iter()
-        .any(|event: &Value| event["event"] == "loaded" || event["event"] == "error")
+        .any(|event: &Event| event["event"] == "loaded" || event["event"] == "error")
     {
         world.render();
         events.extend(world.take_events());
@@ -2342,7 +2342,7 @@ fn a_vertices_buffer_too_large_to_bind_is_told_once_until_it_changes() {
     world.render();
     world.render();
     events.extend(world.take_events());
-    let told: Vec<&Value> = events
+    let told: Vec<&Event> = events
         .iter()
         .filter(|event| event["event"] == "error")
         .collect();
@@ -2388,7 +2388,7 @@ fn a_vertices_buffer_smaller_than_a_vertex_is_told_to_its_model_not_the_device()
     }
     events.extend(world.take_events());
     assert_eq!(world.fault(), None, "nothing reached the device's handler");
-    let told: Vec<&Value> = events
+    let told: Vec<&Event> = events
         .iter()
         .filter(|event| event["event"] == "error")
         .collect();
@@ -2509,7 +2509,7 @@ fn a_model_whose_vertices_to_skin_overflow_a_gpu_buffer_is_told_to_its_model_not
     events.extend(world.take_events());
     let _ = std::fs::remove_file(&file);
     assert_eq!(world.fault(), None, "nothing reached the device's handler");
-    let told: Vec<&Value> = events
+    let told: Vec<&Event> = events
         .iter()
         .filter(|event| event["event"] == "error")
         .collect();
@@ -2554,7 +2554,7 @@ fn a_skinning_pass_the_gpu_cannot_make_is_told_to_every_model_writing_vertices()
     let mut events = Vec::new();
     while events
         .iter()
-        .filter(|event: &&Value| event["event"] == "loaded")
+        .filter(|event: &&Event| event["event"] == "loaded")
         .count()
         < 2
     {
@@ -2889,7 +2889,7 @@ fn scene3d_props_read_the_contract_defaults_and_values() {
     assert_eq!(material.color, [1.0, 0.0, 0.0, 1.0]);
     assert_eq!(material.opacity, 0.5);
     assert_eq!(material.emissive, [0.0, 1.0, 0.0, 1.0]);
-    let settings = props::Settings::read(&json!({}));
+    let settings = props::Settings::read(None);
     assert_eq!(
         (
             settings.msaa,
@@ -3453,7 +3453,7 @@ fn sync_and_run(
     world: &bevy::ecs::world::World,
     nodes: Value,
     frames: usize,
-) -> Vec<Value> {
+) -> Vec<Event> {
     let mut events = Vec::new();
     work.sync(&gpu_nodes(nodes), &mut events);
     for _ in 0..frames {

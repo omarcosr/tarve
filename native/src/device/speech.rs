@@ -1,9 +1,9 @@
 //! Dictation (`recognizeSpeech`): Android answers through `android/device.rs`
 //! (SpeechRecognizer); elsewhere `start` answers `supported: false`.
 use super::fake;
+use crate::event::{Event, SpeechEvent};
 use crate::protocol::requests::Speech;
 use crate::runtime::EventSink;
-use serde_json::{Value, json};
 
 /// A `speech` event of a dictation session: `phase` is "ready", "partial" (`text`), "level"
 /// (`level`, 0..1), "end" (the speaker stopped) or "result" (the last one: `text`, or `code`).
@@ -14,24 +14,16 @@ pub(crate) fn speech_event(
     level: Option<f64>,
     code: Option<&str>,
     error: Option<&str>,
-) -> Value {
-    let mut event = json!({"type":"speech", "sessionId":session, "phase":phase});
-    if phase == "result" {
-        event["supported"] = json!(code != Some("unsupported"));
-    }
-    if let Some(text) = text {
-        event["text"] = json!(text);
-    }
-    if let Some(level) = level {
-        event["level"] = json!(level.clamp(0.0, 1.0));
-    }
-    if let Some(code) = code {
-        event["code"] = json!(code);
-    }
-    if let Some(error) = error {
-        event["error"] = json!(error);
-    }
-    event
+) -> Event {
+    Event::Speech(SpeechEvent {
+        code: code.map(str::to_string),
+        error: error.map(str::to_string),
+        level: level.map(|level| level.clamp(0.0, 1.0)),
+        phase: phase.to_string(),
+        session_id: session.to_string(),
+        supported: (phase == "result").then_some(code != Some("unsupported")),
+        text: text.map(str::to_string),
+    })
 }
 
 /// Starts, stops or cancels a dictation session; every answer goes to `events`.

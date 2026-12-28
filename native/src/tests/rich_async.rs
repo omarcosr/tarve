@@ -341,7 +341,7 @@ fn chat_chunk(i: usize) -> String {
 
 fn chat_scene(source: &str) -> Node {
     let mut doc = markdown(source);
-    doc.style = crate::protocol::NodeStyle::new(json!({"width": 380}));
+    doc.style = crate::protocol::style_from_json(&json!({"width": 380}));
     root(vec![node(
         "chat",
         "scroll",

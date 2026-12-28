@@ -1,12 +1,12 @@
 import { PROTOCOL_VERSION, type NativeNode, type Renderer, type SceneDocument, type WindowOptions } from "./protocol";
 import { Fragment, _isNativeVNode, type Child, type Component, type VNode } from "./jsx-runtime";
-import { chooseTheme, lightTheme, luminance, resolveStyleString, resolveThemeStyle, resolveThemeStyleShared, setRenderedTheme, theme, type ThemeDefinition } from "./theme";
+import { chooseTheme, cssBackgroundLayers, lightTheme, luminance, resolveStyleString, resolveThemeStyle, resolveThemeStyleShared, setRenderedTheme, STATE_KEYS, theme, type ThemeDefinition } from "./theme";
 import { nativeAssetPath } from "#tarve/assets";
 import type { ComponentAdapter } from "./component-adapter";
 import { canonicalizeIntrinsicStyle } from "./intrinsic-style";
 import { Text } from "./components/text";
 import { serializeImageSource } from "./components/image";
-import { parseTransform } from "./css-shadow";
+import { GRADIENT, parseTransform } from "./css-shadow";
 import { currentRenderScope, renderingComponent, requestFocus, withRenderScope } from "./render-scope";
 import { comparedImpure, MEMO, noteSharedAt, noteSwapped, pureRoot, sameVNode, sameVNodeExceptText, TEXT_SLOT, type CompareContext, type MemoInfo } from "./memo";
 import { isSignal, untrack, type Signal } from "./signal";
@@ -20,6 +20,7 @@ import { nativeTextClient } from "./text-layout-link";
 import type { MediaRequest } from "./media-element";
 import { labelControl, labelText, textOf, type FormContext, type LabelActivation } from "./html-elements";
 import { View } from "./components/layout";
+import { windowColor } from "./components/window";
 import { DIV_SHORTHANDS, expandIntrinsic, innerSectioning, noteCompiledNodes, SECTIONING_ROLES, textContent, type Sectioning } from "./reconciler/intrinsics";
 import { compileSceneNode, SCENE_ENTITY_KINDS, SCENE_KINDS } from "./scene";
 import { sameValue } from "./reconciler/diff";
@@ -969,10 +970,16 @@ export function compileTree(
         return value;
       };
       const maxWidth = limit(p.maxWidth, "maxWidth", 1, 32767), maxHeight = limit(p.maxHeight, "maxHeight", 1, 32767);
+      // A gradient, or CSS layers over one, paints on the root over the Window's own colour (as below);
+      // the bottom colour of CSS layers is the window's.
+      const own = p.style?.background;
+      const layers = typeof own === "string" && own.includes("gradient(") ? cssBackgroundLayers(own) ?? [own] : undefined;
+      const bottom = layers ? layers.at(-1)! : own;
+      const gradient = layers ? GRADIENT.test(bottom) : own?.stops !== undefined;
       // The default minimum never exceeds the requested size (a small widget stays small) or the maximum.
       windowOptions = { title: p.title ?? "Tarve", width, height,
         minWidth: p.minWidth ?? Math.min(780, width, maxWidth ?? Infinity), minHeight: p.minHeight ?? Math.min(580, height, maxHeight ?? Infinity),
-        background: resolveStyleString("background", p.style?.background ?? theme.colors.background, selectedTheme),
+        background: resolveStyleString("background", gradient ? windowColor(p.backdrop) : bottom ?? theme.colors.background, selectedTheme),
         decorations: !p.frameless, resizable: p.resizable ?? true, position: p.position ?? "center", debug,
           visible: visible && p.visible !== false };
         if (p.chrome === "none" || p.chrome === "roundSmall") windowOptions.chrome = p.chrome;
@@ -1333,6 +1340,28 @@ export function compileTree(
     target.labelledBy = [...new Set([...(target.labelledBy ?? []), ...labelIds])];
   }
   if (roots.length !== 1 || roots[0].kind !== "window" || !windowOptions) throw new Error("render() requires one Window root.");
+  // A gradient on the window paints over its own colour, as one on the root over the canvas in
+  // Chrome: native clears the window with the root's colour, which so follows the props.
+  const rootStyle = roots[0].style;
+  const base = rootStyle.background;
+  if (base && typeof base === "object") {
+    const own = resolveStyleString("background", windowColor(windowOptions.backdrop), selectedTheme);
+    const above = rootStyle.backgroundLayers ?? [];
+    rootStyle.backgroundLayers = [...above, base];
+    rootStyle.background = own;
+    // A state's background takes the gradient's place, as on a div (an empty list hides it); the
+    // state objects may be shared by cached styles.
+    for (const key of STATE_KEYS) {
+      const state = rootStyle[key];
+      if (!state || (state.background === undefined && state.backgroundLayers === undefined)) continue;
+      const fill = state.background ?? base;
+      rootStyle[key] = {
+        ...state,
+        backgroundLayers: [...(state.backgroundLayers ?? above), ...(typeof fill === "object" ? [fill] : [])],
+        ...(typeof state.background === "object" ? { background: own } : {}),
+      };
+    }
+  }
   if (titleBars > 1) throw new Error("Window can contain only one TitleBar.");
   if (titleBars === 1) {
     windowOptions.decorations = false;

@@ -123,8 +123,8 @@ impl TextEngine {
         }
     }
 
-    /// Called once the frame is presented (`Tree::release_retired_text`): what it drops is freed
-    /// there, never held for a later frame.
+    /// Called for a removed text once a frame has gone past (`Tree::release_retired_slice`): what
+    /// it drops is freed there.
     fn forget_key(&mut self, key: NodeKey) {
         self.layouts.remove(&key);
         self.measure_cache.remove(&key);
@@ -226,7 +226,7 @@ impl TextEngine {
     /// was shaped in.
     pub(crate) fn size_in_shaped_style(&self, node: &Node) -> Option<(f32, f32)> {
         let (style, _) = self.style_hashes.get(&node.key)?;
-        if !std::ptr::eq::<serde_json::Value>(&**style, &*node.style) {
+        if !crate::protocol::NodeStyle::ptr_eq(style, &node.style) {
             return None;
         }
         self.cached_size(node.key, None)

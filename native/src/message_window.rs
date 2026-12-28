@@ -24,7 +24,8 @@ pub(crate) mod icon;
 mod payload;
 mod tree;
 use crate::threadsafe;
-use forward::{Forward, IconSource, Relay};
+use forward::Relay;
+pub use forward::{Forward, IconSource};
 use payload::copied;
 use serde::Deserialize;
 use std::{
@@ -40,7 +41,8 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tree::{Classes, Replies, ReplyEntry};
+pub use tree::{Child, ReplyEntry};
+use tree::{Classes, Replies};
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
@@ -108,16 +110,17 @@ unsafe extern "system" {
     pub(crate) fn UnhookWinEvent(hook: *mut c_void) -> i32;
 }
 
+/// A message by id, or by name (registered with RegisterWindowMessageW).
 #[derive(Deserialize, Clone)]
 #[serde(untagged)]
-pub(crate) enum MessageName {
+pub enum MessageName {
     Id(u32),
     Name(String),
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WinEventHook {
+pub struct WinEventHook {
     pub min: u32,
     pub max: Option<u32>,
     #[serde(default)]
@@ -129,7 +132,7 @@ pub(crate) struct WinEventHook {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct RegistryWatch {
+pub struct RegistryWatch {
     pub key: String,
     #[serde(default)]
     pub subtree: bool,
@@ -137,16 +140,17 @@ pub(crate) struct RegistryWatch {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct FolderWatch {
+pub struct FolderWatch {
     pub path: String,
     #[serde(default)]
     pub subtree: bool,
     pub filter: Option<u32>,
 }
 
+/// What `messageWindow` makes and listens to (its options in @tarve/core).
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Options {
+pub struct Options {
     pub class_name: Option<String>,
     pub window_name: Option<String>,
     #[serde(default)]
@@ -180,6 +184,149 @@ pub(crate) struct Options {
     pub icons: Vec<IconSource>,
     /// Milliseconds between checks that the top window is still the first of its class.
     pub keep_first: Option<u32>,
+}
+
+/// A child window of the tree as made, depth first: its handle, its parent's, its class and
+/// title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildWindowInfo {
+    pub hwnd: u64,
+    pub parent: u64,
+    pub class_name: String,
+    pub window_name: String,
+}
+
+/// What [`open`] made: the top window, its class and thread, the tree's children, the registered
+/// messages by name, and the shell hook's message (0 without `shell_hook`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageWindowInfo {
+    pub hwnd: u64,
+    pub class_name: String,
+    pub children: Vec<ChildWindowInfo>,
+    pub thread_id: u32,
+    pub messages: HashMap<String, u32>,
+    pub shell_hook: u32,
+}
+
+impl MessageWindowInfo {
+    /// As `tarve_message_window_info` hands it to JavaScript.
+    fn json(&self) -> String {
+        let children: Vec<serde_json::Value> = self
+            .children
+            .iter()
+            .map(|child| {
+                serde_json::json!({
+                    "hwnd": child.hwnd.to_string(),
+                    "parent": child.parent.to_string(),
+                    "className": child.class_name,
+                    "windowName": child.window_name,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "hwnd": self.hwnd.to_string(),
+            "className": self.class_name,
+            "children": children,
+            "threadId": self.thread_id,
+            "messages": self.messages,
+            "shellHook": self.shell_hook,
+        })
+        .to_string()
+    }
+}
+
+/// What a message window hands a Rust app's callback, on the window's thread, in the order it
+/// happened: the records JavaScript's threadsafe callback gets.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "rust-host"),
+    allow(dead_code, reason = "a Rust app (rust/tarve) reads them")
+)]
+pub enum MessageWindowEvent<'a> {
+    /// A message it delivers, sent to `hwnd` of its tree. `data` is what lParam pointed to, copied
+    /// (WM_COPYDATA: dwData as 8 little-endian bytes, then the data; WM_SETTINGCHANGE: the UTF-16
+    /// text; a power setting's or device change's structure). A non-zero `sequence`: the sender
+    /// waits for its answer (`reply`), up to `reply_timeout`.
+    Message {
+        hwnd: u64,
+        message: u32,
+        wparam: u64,
+        lparam: u64,
+        sequence: u64,
+        data: &'a [u8],
+    },
+    /// A WinEvent of the hooks asked for.
+    WinEvent {
+        event: u32,
+        hwnd: u64,
+        object: i32,
+        child: i32,
+        thread: u32,
+        time: u32,
+    },
+    /// A shell hook notification: its HSHELL_ code (wParam) and lParam.
+    Shell { code: u64, lparam: u64 },
+    /// A registry key changed: `watch` is its index among the watches (the registry keys, then
+    /// the folders); `ended`, it can be watched no more.
+    Registry { watch: usize, ended: bool },
+    /// A folder changed (as `Registry`).
+    Folder { watch: usize, ended: bool },
+    /// An icon's pixels, just before the message that carried the icon.
+    Icon {
+        width: u32,
+        height: u32,
+        pixels: &'a [u8],
+    },
+}
+
+impl<'a> MessageWindowEvent<'a> {
+    /// The record `post` is given.
+    fn of(args: [u64; threadsafe::ARGS], bytes: &'a [u8]) -> Self {
+        match args[0] {
+            KIND_MESSAGE => Self::Message {
+                hwnd: args[5],
+                message: args[1] as u32,
+                wparam: args[2],
+                lparam: args[3],
+                sequence: args[4],
+                data: bytes,
+            },
+            KIND_WIN_EVENT => Self::WinEvent {
+                event: args[1] as u32,
+                hwnd: args[2],
+                object: args[3] as u32 as i32,
+                child: (args[3] >> 32) as u32 as i32,
+                thread: args[4] as u32,
+                time: args[5] as u32,
+            },
+            KIND_SHELL => Self::Shell {
+                code: args[1],
+                lparam: args[2],
+            },
+            KIND_REGISTRY => Self::Registry {
+                watch: args[1] as usize,
+                ended: args[2] != 0,
+            },
+            KIND_FOLDER => Self::Folder {
+                watch: args[1] as usize,
+                ended: args[2] != 0,
+            },
+            // KIND_ICON, the last kind there is.
+            _ => Self::Icon {
+                width: args[1] as u32,
+                height: args[2] as u32,
+                pixels: bytes,
+            },
+        }
+    }
+}
+
+/// Where a window's records go.
+enum Sink {
+    /// A threadsafe callback's slot: JavaScript's.
+    Threadsafe(usize),
+    /// A Rust app's callback.
+    Rust(Arc<dyn Fn(MessageWindowEvent<'_>) + Send + Sync>),
 }
 
 /// What the window's thread and JavaScript's calls share.
@@ -233,7 +380,7 @@ struct Answer {
 
 /// The window's state on its own thread (one window per thread).
 struct Local {
-    slot: usize,
+    sink: Sink,
     messages: Vec<u32>,
     relay: Relay,
     wait: Vec<u32>,
@@ -252,7 +399,7 @@ struct Window {
     shared: Arc<Shared>,
     stop: usize,
     thread: Option<JoinHandle<()>>,
-    info: String,
+    info: MessageWindowInfo,
 }
 
 fn windows() -> &'static Mutex<HashMap<u64, Window>> {
@@ -413,8 +560,14 @@ impl Drop for Resources {
 
 impl Local {
     fn post(&self, args: [u64; threadsafe::ARGS], bytes: &[u8]) {
-        if self.live.get() {
-            threadsafe::post(self.slot, args, bytes);
+        if !self.live.get() {
+            return;
+        }
+        match &self.sink {
+            Sink::Threadsafe(slot) => {
+                threadsafe::post(*slot, args, bytes);
+            }
+            Sink::Rust(on_event) => on_event(MessageWindowEvent::of(args, bytes)),
         }
     }
 
@@ -613,14 +766,14 @@ fn class_name(options: &Options, id: u64) -> Result<String, String> {
     }
 }
 
-/// Builds the window and everything it listens to on this (its own) thread: the info JavaScript
-/// gets back, and what to release when the thread ends.
+/// Builds the window and everything it listens to on this (its own) thread: its info, and what
+/// to release when the thread ends.
 fn setup(
     mut options: Options,
-    slot: usize,
+    sink: Sink,
     shared: Arc<Shared>,
     id: u64,
-) -> Result<(String, Resources), String> {
+) -> Result<(MessageWindowInfo, Resources), String> {
     let mut named = HashMap::new();
     let wait = resolve(&options.wait_replies, &mut named)?;
     // A message JavaScript answers is one it gets.
@@ -653,7 +806,7 @@ fn setup(
     };
     LOCAL.with(|local| {
         let _ = local.set(Local {
-            slot,
+            sink,
             messages,
             relay,
             wait,
@@ -801,15 +954,14 @@ fn setup(
             }
         }
     }
-    let info = serde_json::json!({
-        "hwnd": (resources.hwnd as u64).to_string(),
-        "className": name,
-        "children": children,
-        "threadId": unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
-        "messages": named,
-        "shellHook": shell,
-    })
-    .to_string();
+    let info = MessageWindowInfo {
+        hwnd: resources.hwnd as u64,
+        class_name: name,
+        children,
+        thread_id: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+        messages: named,
+        shell_hook: shell,
+    };
     Ok((info, resources))
 }
 
@@ -878,6 +1030,19 @@ fn pump(stop: HANDLE, resources: &Resources) {
 pub(crate) fn open(options: Options, callback: u64) -> Result<u64, String> {
     let slot = threadsafe::slot_of(callback)
         .ok_or("messageWindow: the callback is not an open threadsafe callback")?;
+    open_sink(options, Sink::Threadsafe(slot))
+}
+
+/// Opens a message window whose records go to a Rust app's `on_event`, on the window's thread:
+/// its id.
+pub(crate) fn open_rust(
+    options: Options,
+    on_event: Arc<dyn Fn(MessageWindowEvent<'_>) + Send + Sync>,
+) -> Result<u64, String> {
+    open_sink(options, Sink::Rust(on_event))
+}
+
+fn open_sink(options: Options, sink: Sink) -> Result<u64, String> {
     if options.messages.len() + options.wait_replies.len() + options.replies.len() > MAX_MESSAGES {
         return Err(format!(
             "messageWindow takes at most {MAX_MESSAGES} messages"
@@ -910,12 +1075,12 @@ pub(crate) fn open(options: Options, callback: u64) -> Result<u64, String> {
         }));
     }
     let stop_address = stop as usize;
-    let (sender, receiver) = mpsc::sync_channel::<Result<String, String>>(1);
+    let (sender, receiver) = mpsc::sync_channel::<Result<MessageWindowInfo, String>>(1);
     let thread_shared = Arc::clone(&shared);
     let spawned = std::thread::Builder::new()
         .name("tarve-message-window".into())
         .stack_size(256 * 1024)
-        .spawn(move || match setup(options, slot, thread_shared, id) {
+        .spawn(move || match setup(options, sink, thread_shared, id) {
             Ok((info, resources)) => {
                 let _ = sender.send(Ok(info));
                 pump(stop_address as HANDLE, &resources);
@@ -959,6 +1124,16 @@ pub(crate) fn open(options: Options, callback: u64) -> Result<u64, String> {
 
 /// The window's description (JSON: hwnd, threadId, registered message ids, shell hook message).
 pub(crate) fn info(id: u64) -> Result<String, String> {
+    windows()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&id)
+        .map(|window| window.info.json())
+        .ok_or_else(|| "No such message window".into())
+}
+
+/// The window's description.
+pub(crate) fn info_typed(id: u64) -> Result<MessageWindowInfo, String> {
     windows()
         .lock()
         .unwrap_or_else(|p| p.into_inner())

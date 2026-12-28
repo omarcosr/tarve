@@ -56,6 +56,11 @@ type CompiledTree struct {
 	Nodes    map[string]*NNode
 	Media    map[string]*MediaRequest
 	ownNodes bool
+	// counts are a shadow's (App.observed) fields with native's count of the user's edits at the
+	// last change the app saw (seenEdits), and the gen of the shadow that change reached.
+	counts map[string]editCount
+	// gen tells a shadow from the one it replaced (App.nativeShadow).
+	gen uint64
 	// refs are the nodes' "ref" props, in tree order.
 	refs []refEntry
 	// AutoFocus are the ids of the nodes rendered with autoFocus, in document order.

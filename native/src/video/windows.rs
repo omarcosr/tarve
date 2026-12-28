@@ -11,22 +11,25 @@ use super::windows_stream::{RemoteStream, VIDEO_WINDOW, content_type, streamable
 use super::windows_subtitles::Subtitles;
 use super::{VideoFrame, VideoLoad, media_error};
 use crate::d3d11::VideoView;
+use crate::event::{Event, MediaState};
 use crate::media::failure;
 use crate::media::remote::{Stream, is_remote};
-use serde_json::{Value, json};
+use crate::system_dll::media_foundation::{
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMFByteStreamOnStream, MFStartup,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vello::peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
-use windows::Win32::Foundation::{HMODULE, RECT, S_OK};
+use windows::Win32::Foundation::{RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11ShaderResourceView, ID3D11Texture2D,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11ShaderResourceView,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
@@ -230,7 +233,7 @@ pub(crate) struct Videos {
     players: HashMap<String, Player>,
     changed: Vec<(String, Option<VideoFrame>)>,
     /// Events raised outside `tick` (a failed device switch), sent with the next one.
-    pending: Vec<Value>,
+    pending: Vec<Event>,
     /// Videos failed with the renderer's device lost under them: why (`take_device_loss`).
     device_loss: Option<String>,
     /// Videos whose new picture must go through a UI paint (a parked video's copy:
@@ -263,21 +266,11 @@ fn source_url(src: &str) -> String {
 }
 
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let mut device = None;
-    let mut context = None;
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
-    }
+    let (device, context) = crate::system_dll::create_d3d11_device(
+        D3D_DRIVER_TYPE_HARDWARE,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        None,
+    )?
     .map_err(win)?;
     Ok((
         device.ok_or("D3D11 device was not created")?,
@@ -451,6 +444,7 @@ impl Videos {
     /// Media Foundation and the device manager decoders share.
     fn ensure_gpu(&mut self) -> Result<(), String> {
         if self.gpu.is_none() {
+            crate::system_dll::media_foundation_present()?;
             unsafe {
                 // The event loop's thread; already initialized by the window in practice.
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -598,7 +592,7 @@ impl Videos {
         id: &str,
         load: VideoLoad<'_>,
         mixer: Option<crate::media::OutputMix>,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         let removed = self.players.remove(id).is_some() | self.readers.remove(id).is_some();
         self.pending_loads.remove(id);
         self.subtitles.insert(
@@ -629,7 +623,7 @@ impl Videos {
 
     /// The D3D11 renderer reads decoder textures directly; the others take the
     /// Media Engine's pictures (read back into memory).
-    fn create(&mut self, id: &str, load: &PendingLoad) -> Vec<Value> {
+    fn create(&mut self, id: &str, load: &PendingLoad) -> Vec<Event> {
         let result = match (self.renderer_device.clone(), &load.mixer) {
             (Some(device), Some(mixer)) => self.ensure_gpu().and_then(|()| {
                 let gpu = self.gpu.as_ref().ok_or("no video device")?;
@@ -671,7 +665,7 @@ impl Videos {
 
     /// `textTracks[index].mode = "showing"` (`None`: no subtitles): cues of that embedded
     /// track come as `cuechange` events.
-    pub(crate) fn set_text_track(&mut self, id: &str, index: Option<u32>) -> Vec<Value> {
+    pub(crate) fn set_text_track(&mut self, id: &str, index: Option<u32>) -> Vec<Event> {
         let Some(subtitles) = self.subtitles.get_mut(id) else {
             return vec![media_error(id, "media not loaded")];
         };
@@ -682,14 +676,10 @@ impl Videos {
     }
 
     /// `audioTracks[index].enabled = true`: that stream plays alone, on either path.
-    pub(crate) fn set_audio_track(&mut self, id: &str, index: u32) -> Vec<Value> {
+    pub(crate) fn set_audio_track(&mut self, id: &str, index: u32) -> Vec<Event> {
         if let Some(reader) = self.readers.get_mut(id) {
             return match reader.set_audio_track(index) {
-                Ok(true) => {
-                    let mut event = reader_event(id, reader, "audiotracks");
-                    event["audioTracks"] = AudioTrack::json(&reader.audio_tracks());
-                    vec![event]
-                }
+                Ok(true) => vec![reader_tracks_event(id, reader, &reader.audio_tracks())],
                 Ok(false) => Vec::new(),
                 Err(message) => vec![media_error(id, message)],
             };
@@ -725,7 +715,7 @@ impl Videos {
     }
 
     /// `playbackRate`: the sound keeps its pitch; pictures follow.
-    pub(crate) fn set_rate(&mut self, id: &str, rate: f64) -> Vec<Value> {
+    pub(crate) fn set_rate(&mut self, id: &str, rate: f64) -> Vec<Event> {
         let rate = rate.clamp(0.0625, 16.0);
         if (rate - 1.0).abs() < 1e-9 {
             self.rates.remove(id);
@@ -743,7 +733,7 @@ impl Videos {
     }
 
     /// Gives the player of `id` its rate (the Media Engine keeps the default across a source set later).
-    fn apply_rate(&mut self, id: &str) -> Vec<Value> {
+    fn apply_rate(&mut self, id: &str) -> Vec<Event> {
         let rate = self.rates.get(id).copied().unwrap_or(1.0);
         if let Some(reader) = self.readers.get_mut(id) {
             reader.set_rate(rate);
@@ -765,7 +755,7 @@ impl Videos {
 
     /// A video the Source Reader cannot hand over as NV12 textures (VP8, or a renderer
     /// device without video): the Media Engine plays it instead, from where the reader was.
-    fn engine_instead(&mut self, id: &str, reader: &ReaderPlayer) -> Option<Value> {
+    fn engine_instead(&mut self, id: &str, reader: &ReaderPlayer) -> Option<Event> {
         let load = VideoLoad {
             src: &reader.src,
             looped: reader.looped(),
@@ -790,7 +780,7 @@ impl Videos {
         volume: Option<f64>,
         muted: Option<bool>,
         looped: Option<bool>,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         if action == "unload" {
             self.pending_loads.remove(id);
             self.rates.remove(id);
@@ -902,7 +892,7 @@ impl Videos {
     }
 
     /// Engine events become media events; due pictures are drawn.
-    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Value> {
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Event> {
         let mut out = std::mem::take(&mut self.pending);
         if self.players.is_empty() && self.readers.is_empty() {
             return out;
@@ -1053,18 +1043,15 @@ impl Videos {
         // Embedded subtitles: the track list once known, then the cue under the current time.
         for (id, subtitles) in &mut self.subtitles {
             let base = if let Some(reader) = self.readers.get(id) {
-                Some((reader.time(), reader_event(id, reader, "texttracks")))
+                Some((reader.time(), reader_state(id, reader, "texttracks")))
             } else {
                 self.players
                     .get(id)
-                    .map(|player| (player.current_time(), player.event(id, "texttracks")))
+                    .map(|player| (player.current_time(), player.state(id, "texttracks")))
             };
             let Some((time, base)) = base else { continue };
-            for (name, field, value) in subtitles.tick(time) {
-                let mut event = base.clone();
-                event["event"] = json!(name);
-                event[field] = value;
-                out.push(event);
+            for change in subtitles.tick(time) {
+                out.push(change.event(base.clone()));
             }
         }
         let mut failed = Vec::new();
@@ -1072,17 +1059,15 @@ impl Videos {
             match reader.tick(now) {
                 Ok((events, changed)) => {
                     for name in events {
-                        let mut event = reader_event(id, reader, name);
-                        if name == "audiotracks" {
-                            event["audioTracks"] = AudioTrack::json(&reader.audio_tracks());
-                        }
-                        out.push(event);
+                        out.push(if name == "audiotracks" {
+                            reader_tracks_event(id, reader, &reader.audio_tracks())
+                        } else {
+                            reader_event(id, reader, name)
+                        });
                         if name == "loadedmetadata" {
                             let tracks = reader.audio_tracks();
                             if !tracks.is_empty() {
-                                let mut event = reader_event(id, reader, "audiotracks");
-                                event["audioTracks"] = AudioTrack::json(&tracks);
-                                out.push(event);
+                                out.push(reader_tracks_event(id, reader, &tracks));
                             }
                         }
                     }
@@ -1255,7 +1240,7 @@ fn seeked_events(
     id: &str,
     player: &mut Player,
     seeked: windows::core::Result<bool>,
-    out: &mut Vec<Value>,
+    out: &mut Vec<Event>,
 ) {
     match seeked {
         Ok(true) => {
@@ -1302,25 +1287,27 @@ fn engine_load(player: &Player) -> PendingLoad {
     }
 }
 
-fn reader_event(id: &str, reader: &ReaderPlayer, name: &str) -> Value {
+fn reader_event(id: &str, reader: &ReaderPlayer, name: &str) -> Event {
+    Event::Media(reader_state(id, reader, name))
+}
+
+/// `audiotracks` with the reader's audio `tracks`.
+fn reader_tracks_event(id: &str, reader: &ReaderPlayer, tracks: &[AudioTrack]) -> Event {
+    let mut state = reader_state(id, reader, "audiotracks");
+    state.audio_tracks = Some(AudioTrack::json(tracks));
+    Event::Media(state)
+}
+
+fn reader_state(id: &str, reader: &ReaderPlayer, name: &str) -> MediaState {
     let (width, height) = reader.size();
-    let mut event = json!({
-        "type": "media",
-        "id": id,
-        "event": name,
-        "time": reader.time(),
-        "duration": reader.duration(),
-        "paused": reader.paused(),
-        "videoWidth": width,
-        "videoHeight": height,
-    });
-    if let Some(buffered) = reader.buffered() {
-        event["buffered"] = json!(buffered);
-    }
+    let mut state = MediaState::new(id, name, reader.time(), reader.duration(), reader.paused());
+    state.video_width = Some(width);
+    state.video_height = Some(height);
+    state.buffered = reader.buffered();
     if name == "loadedmetadata" {
-        event["filename"] = json!(reader.filename());
+        state.filename = Some(reader.filename());
     }
-    event
+    state
 }
 
 #[cfg(test)]
@@ -1384,5 +1371,36 @@ mod tests {
         assert!(videos.set_audio_track("v", 0).is_empty());
         let resume = videos.pending_loads["v"].resume.unwrap();
         assert_eq!((resume.track, resume.announce), (Some(0), true));
+    }
+
+    #[test]
+    fn without_media_foundation_a_video_fails_naming_the_media_feature_pack_and_the_app_goes_on() {
+        crate::system_dll::MEDIA_FOUNDATION_MISSING.set(true);
+        let mut videos = Videos::new(|| {});
+        videos.attach_renderer(None);
+        for id in ["a", "b"] {
+            let load = VideoLoad {
+                src: "clip.mp4",
+                looped: false,
+                muted: false,
+                volume: 1.0,
+            };
+            let events = videos.load(id, load, None);
+            let [Event::MediaError(error)] = events.as_slice() else {
+                panic!("{events:?}");
+            };
+            assert_eq!((error.id.as_str(), error.code), (id, "format"));
+            assert!(
+                error.message.contains("Media Feature Pack"),
+                "{}",
+                error.message
+            );
+            assert!(
+                error.message.contains("tarve-missing-mfplat.dll"),
+                "{}",
+                error.message
+            );
+        }
+        crate::system_dll::MEDIA_FOUNDATION_MISSING.set(false);
     }
 }

@@ -4,10 +4,10 @@
 #[path = "scene3d/input.rs"]
 mod input;
 
+use crate::event::{Click, Event, SceneEvent};
 use crate::renderer::Graphics;
 use crate::tree::Tree;
 use input::Input;
-use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +34,7 @@ impl Scenes {
         tree: &mut Tree,
         _graphics: Option<&mut Graphics>,
         _scale: f64,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         let ids: HashSet<String> = tree.scene_ids().cloned().collect();
         self.reported.retain(|id, _| ids.contains(id));
         ids.into_iter()
@@ -50,12 +50,10 @@ impl Scenes {
                 true
             })
             .map(|id| {
-                json!({
-                    "type": "scene",
-                    "id": id,
-                    "event": "error",
-                    "message": "This build of Tarve has no 3D support: its native library was built without the `scene3d` feature.",
-                })
+                Event::Scene(SceneEvent::error(
+                    &id,
+                    "This build of Tarve has no 3D support: its native library was built without the `scene3d` feature.",
+                ))
             })
             .collect()
     }
@@ -66,11 +64,11 @@ impl Scenes {
         false
     }
 
-    pub(crate) fn pointer_moved(&mut self, _tree: &Tree) -> (Vec<Value>, bool) {
+    pub(crate) fn pointer_moved(&mut self, _tree: &Tree) -> (Vec<Event>, bool) {
         (Vec::new(), false)
     }
 
-    pub(crate) fn pointer_left(&mut self) -> Vec<Value> {
+    pub(crate) fn pointer_left(&mut self) -> Vec<Event> {
         Vec::new()
     }
 
@@ -81,7 +79,7 @@ impl Scenes {
     }
 
     /// A left press released on the scene it went down on clicks it.
-    pub(crate) fn released(&mut self, tree: &Tree, button: Button) -> (Vec<Value>, bool) {
+    pub(crate) fn released(&mut self, tree: &Tree, button: Button) -> (Vec<Event>, bool) {
         if button != Button::Left {
             return (Vec::new(), false);
         }
@@ -89,7 +87,7 @@ impl Scenes {
             .pressed
             .take()
             .filter(|scene| tree.scene_at_pointer().is_some_and(|(at, ..)| at == *scene))
-            .map(|scene| json!({"type": "click", "id": scene}))
+            .map(|scene| Event::Click(Click::of(scene)))
             .into_iter()
             .collect();
         (events, false)
@@ -104,6 +102,7 @@ impl Scenes {
 mod tests {
     use super::*;
     use crate::protocol::Node;
+    use serde_json::{Value, json};
 
     fn node(value: Value) -> Node {
         serde_json::from_value(value).unwrap()

@@ -1,0 +1,8 @@
+# The C runtime inside the executable on Windows (no vcruntime DLL beside it), as in Tarve's own
+# runtime library. Cargo reads this when it runs in this folder (cargo run, tarve build).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+# Opt-in for cargo run and tarve dev (tarve build and tarve package do it on their own): the DLLs
+# Windows supplies load from System32 alone, never a copy beside the executable. Leave it off if the
+# app imports a DLL it ships beside itself: it would not start.
+# rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

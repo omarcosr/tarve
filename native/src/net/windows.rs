@@ -2,9 +2,9 @@
 //! Proxy, Internet Options): automatic detection (WPAD) and then the configuration script (PAC),
 //! evaluated by WinHTTP's auto-proxy service, every entry of its answer in order; when neither
 //! gives an answer, the manual proxy and its exceptions. The settings are read from the registry
-//! where that gives what WinHTTP gives (`registry`). winhttp.dll and iphlpapi.dll are
-//! delay-loaded (build.rs): iphlpapi loads with the first lookup, winhttp with the first that
-//! needs it (a script, or settings WinHTTP reads).
+//! where that gives what WinHTTP gives (`registry`). winhttp.dll and iphlpapi.dll are delay-loaded
+//! (crates/tarve-native-cdylib/build.rs): iphlpapi loads with the first lookup, winhttp with the
+//! first that needs it (a script, or settings WinHTTP reads).
 use super::{Answer, Hop, Origin, ROUTE_LIFETIME};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};

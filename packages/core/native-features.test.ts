@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { detectNativeFeatures, nativeFeaturesFor, parseNativeFeatures, pickNativeVariant, variantFeatures } from "./native-features";
+import { detectNativeFeatures, LINK_ORDER_KEYS, linkOrderSummary, nativeFeaturesFor, orderNativeLink, parseNativeFeatures, pickNativeVariant, variantFeatures } from "./native-features";
+import { userLinkerConfigured } from "./rust-app";
 
 test("a plain app needs no optional native feature on Windows", () => {
   const source = `import { Button, Text, Window, createApp } from "@tarve/core";\njsx(Window, { children: jsx(Text, {}) });`;
@@ -55,4 +58,42 @@ test("the smallest prebuilt variant covering the app is picked", () => {
   expect(pickNativeVariant(["vello-gpu"], "win32")).toBeUndefined();
   expect(pickNativeVariant(["vello-gpu"], "linux")?.name).toBe("core");
   expect(variantFeatures({ name: "rich", features: ["syntax", "markdown"] }, "linux")).toEqual(["vello-gpu", "syntax", "markdown"]);
+});
+
+// A Cargo configuration above the checkout naming a linker (a user's ~/.cargo/config.toml) would answer for it.
+const noCargoHome = { CARGO_HOME: join(tmpdir(), "tarve-no-cargo-home") };
+const machineLinker = userLinkerConfigured(join(import.meta.dir, "../../native/Cargo.toml"), noCargoHome);
+
+test.skipIf(machineLinker)("a Windows x64 release library links through tarve-link.cmd in the link order, unless the developer chose a linker", () => {
+  const folder = mkdtempSync(join(tmpdir(), "tarve-native-order-"));
+  try {
+    expect(orderNativeLink("linux-x64", folder, { ...noCargoHome })).toBeUndefined();
+    expect(orderNativeLink("windows-x64", folder, { ...noCargoHome, CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: "link.exe" })).toBeUndefined();
+    expect(orderNativeLink("windows-x64", folder, { ...noCargoHome, CARGO_BUILD_TARGET: "x86_64-pc-windows-gnu" })).toBeUndefined();
+    expect(orderNativeLink("windows-x64", join(folder, "50%"), { ...noCargoHome })).toBeUndefined();
+    const env: NodeJS.ProcessEnv = { ...noCargoHome };
+    const summary = orderNativeLink("windows-x64", folder, env);
+    expect(env).toMatchObject({
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: join(folder, "tarve-link", "tarve-link.cmd"),
+      TARVE_LINK_SCRIPT: join(import.meta.dir, "rust-link.ts"),
+      TARVE_LINK_KEYS: LINK_ORDER_KEYS,
+      TARVE_LINK_OUTPUT: "tarve_native.dll",
+    });
+    expect(summary?.()).toEqual([]);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a build says what its links did with the link order and warns when under 70% of the keys match", () => {
+  const warning = "\nwarning: under 70% of native/link-order.keys match: make them again (bun scripts/link-order.ts)";
+  expect(linkOrderSummary([
+    { output: "C:/target/release/deps/tarve_native.dll", keys: 2000, matched: 1400, ordered: true },
+    { output: "C:/target/release/deps/tarve_native.dll", keys: 2000, matched: 1399, ordered: true },
+    { output: "C:/target/release/deps/tarve_native.dll", keys: 0, matched: 0, ordered: false, notice: "tarve_native.dll: linked without its link order, no link-order file native/link-order.keys" },
+  ])).toEqual([
+    "tarve_native.dll: linked by rust-lld in the link order, 1400 of 2000 keys matched (70%)",
+    `tarve_native.dll: linked by rust-lld in the link order, 1399 of 2000 keys matched (69%)${warning}`,
+    "tarve_native.dll: linked without its link order, no link-order file native/link-order.keys",
+  ]);
 });

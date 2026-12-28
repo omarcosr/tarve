@@ -14,7 +14,7 @@ const run = process.platform === "win32" && hasNative ? test : test.skip;
 const RED = 0xff0000, GREEN = 0x00ff00, BLUE = 0x0000ff;
 
 const prelude = `import { dlopen, FFIType } from "bun:ffi";
-import { createTestRenderer, Window, type AppHandle } from "${core}/index.ts";
+import { createTestRenderer, darkTheme, Window, type AppHandle } from "${core}/index.ts";
 import { jsx } from "${core}/jsx-runtime.ts";
 const { u64, i32, u32 } = FFIType;
 const user32 = dlopen("user32.dll", {
@@ -185,6 +185,85 @@ process.exit(0);
   expect(result.hiddenMinimized, "hidden by app.hide() while minimized").toEqual({ visible: false, minimized: true, maximized: false });
   expect(result.restored, "painted as another caller restored it").toBe(RED);
   expect(result.maximized, "maximized once restored").toEqual({ visible: true, minimized: false, maximized: true });
+}, 60_000);
+
+// Every stop of these gradients is clear: what shows is the colour under them, the one the Window
+// has without a background, as it opens and after a colour or a theme (native clears the window
+// with its root's colour, else with the window's as it opened).
+const gradients = `const CLEAR = "bg-gradient-to-b from-transparent to-transparent";
+let props: Record<string, unknown> = OPENED;
+const renderer = await createTestRenderer(() => jsx(Window, { width: 240, height: 160, ...props }), { renderer: "gpu" });
+const app = renderer.app;
+const hwnd = BigInt(app.nativeHandle()!);
+const result: Record<string, number> = {};
+/** What the window shows once it rendered \`next\` (or as it opened): \`want\` as soon as it shows it. */
+const shown = async (step: string, want: number, next?: Record<string, unknown>) => {
+  if (next) {
+    props = next;
+    app.update();
+  }
+  result[step] = await until(() => pixel(hwnd), value => value === want);
+};
+`;
+const FAFAFA = 0xfafafa, DARK = 0x09090b, RED_500 = 0xfb2c36, BLUE_500 = 0x2b7fff;
+
+run("under a gradient a window shows the colour it has without one, after a colour and a theme", async () => {
+  const result = await child<Record<string, number>>("window-gradient-change", `${gradients.replace("OPENED", `{ className: "bg-red-500" }`)}
+await shown("red", ${RED_500});
+await shown("gradient", ${FAFAFA}, { className: CLEAR });
+await shown("dark", ${DARK}, { className: CLEAR, theme: darkTheme });
+await shown("blue", ${BLUE_500}, { className: "bg-blue-500" });
+await shown("light", ${FAFAFA}, { className: CLEAR });
+console.log("RESULT " + JSON.stringify(result));
+renderer.close();
+await app.closed;
+process.exit(0);
+`);
+  expect(result).toEqual({ red: RED_500, gradient: FAFAFA, dark: DARK, blue: BLUE_500, light: FAFAFA });
+}, 60_000);
+
+run("a gradient written as CSS shows the colour the window has without one", async () => {
+  const result = await child<Record<string, number>>("window-gradient-css", `${gradients.replace("OPENED", `{ style: { background: "linear-gradient(#ff000000, #0000ff00)" } }`)}
+await shown("style", ${FAFAFA});
+await shown("class", ${FAFAFA}, { className: "bg-[linear-gradient(#ff000000,#0000ff00)]" });
+console.log("RESULT " + JSON.stringify(result));
+renderer.close();
+await app.closed;
+process.exit(0);
+`);
+  expect(result).toEqual({ style: FAFAFA, class: FAFAFA });
+}, 60_000);
+
+// Where the window is clear, PrintWindow reads black.
+run("under a gradient a see-through window shows as it does without one", async () => {
+  const result = await child<Record<string, number>>("window-gradient-clear", `${gradients.replace("OPENED", `{ backdrop: "transparent", className: CLEAR }`)}
+await shown("gradient", 0);
+await shown("own", 0, { backdrop: "transparent" });
+console.log("RESULT " + JSON.stringify(result));
+renderer.close();
+await app.closed;
+process.exit(0);
+`);
+  expect(result.gradient).toBe(result.own!);
+}, 60_000);
+
+// A background window never activates: its `inactive` state shows. A state's colour takes the
+// gradient's place, as on a div; maximized, a frameless window's root drops its chrome and still
+// paints the gradient (its layers).
+run("a state's colour takes the place of a window's gradient, which shows maximized", async () => {
+  const result = await child<Record<string, number>>("window-gradient-state", `${gradients.replace("OPENED", `{ frameless: true, className: "bg-gradient-to-b from-blue-500 to-blue-500" }`)}
+await shown("gradient", ${BLUE_500});
+await shown("inactive", ${RED_500}, { frameless: true, className: "bg-gradient-to-b from-blue-500 to-blue-500 inactive:bg-red-500" });
+props = { frameless: true, className: "bg-gradient-to-b from-blue-500 to-blue-500" };
+app.update();
+app.setMaximized(true);
+await shown("maximized", ${BLUE_500});
+console.log("RESULT " + JSON.stringify(result));
+renderer.close();
+await app.closed;
+process.exit(0);
+`);
+  expect(result).toEqual({ gradient: BLUE_500, inactive: RED_500, maximized: BLUE_500 });
 }, 60_000);
 
 // Background windows never activate, so what activation does is left to os_window_tests.

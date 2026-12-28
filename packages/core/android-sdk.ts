@@ -65,6 +65,15 @@ export function androidNdk(sdk = androidSdk()): string {
   return ndk;
 }
 
+/** The NDK's LLVM tools for this machine: the clang and clang++ drivers (any target, `--target=`) and llvm-ar. */
+export function ndkTools(ndk = androidNdk()): { clang: string; clangxx: string; ar: string } {
+  const host = windows ? "windows-x86_64" : process.platform === "darwin" ? "darwin-x86_64" : "linux-x86_64";
+  const bin = join(ndk, "toolchains", "llvm", "prebuilt", host, "bin");
+  const tools = { clang: join(bin, exe("clang")), clangxx: join(bin, exe("clang++")), ar: join(bin, exe("llvm-ar")) };
+  if (!existsSync(tools.clang)) throw new Error(`NDK clang not found: ${tools.clang}`);
+  return tools;
+}
+
 /** A JDK's java and keytool: JAVA_HOME, Android Studio's bundled JBR, then PATH. */
 export function jdk(): { java: string; keytool: string; javac: string; jarsigner: string } {
   const homes = [

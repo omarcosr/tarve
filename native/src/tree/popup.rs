@@ -1,6 +1,7 @@
 //! Where a node's box starts, and the popups that move so they stay inside the window, or
 //! inside the monitor's work area where the platform draws them past the window.
 use super::{Affine, BoxRect, Tree, Vec2};
+use crate::protocol::{StyleKey, StyleRead};
 
 impl Tree {
     /// The monitor's work area in root coordinates, given by a platform that draws anchored
@@ -50,13 +51,13 @@ impl Tree {
         if !node.portal || node.modal || entry.parent.is_none() || !self.is_portal_root(id) {
             return false;
         }
-        let key = "positionTryFallbacks";
+        let key = StyleKey::PositionTryFallbacks;
         node.dismiss_on_outside
-            || node.style.get(key).is_some()
+            || node.style.contains(key)
             || entry
                 .children
                 .first()
-                .is_some_and(|child| self.entries[*child].node.style.get(key).is_some())
+                .is_some_and(|child| self.entries[*child].node.style.contains(key))
     }
 
     /// Whether the portal layer `id` is drawn past the window, in a window of its own: it shows
@@ -158,7 +159,7 @@ impl Tree {
         if bounds.intersect(clip).is_zero_area()
             || entry.node.disabled
             || entry.node.inert
-            || entry.node.string("display", "flex") == "none"
+            || entry.node.string(StyleKey::Display, "flex") == "none"
         {
             return;
         }
@@ -186,7 +187,7 @@ impl Tree {
             return;
         }
         let node = &entry.node;
-        let pointer = node.string("pointerEvents", "auto");
+        let pointer = node.string(StyleKey::PointerEvents, "auto");
         let takes = node.interactive()
             || node.kind == "markdown"
             || pointer == "block"
@@ -351,15 +352,15 @@ impl Tree {
     /// max width) fits and mirrors the visible box inside it, and moves with it.
     pub(super) fn position_try_shift(&self, id: &str) -> Vec2 {
         let entry = &self.entries[id];
-        let key = "positionTryFallbacks";
+        let key = StyleKey::PositionTryFallbacks;
         let Some((value, rect)) = entry
             .node
             .style
-            .get(key)
+            .field_of(key)
             .map(|value| (value, entry.rect))
             .or_else(|| {
                 let child = &self.entries[entry.children.first()?];
-                Some((child.node.style.get(key)?, child.rect))
+                Some((child.node.style.field_of(key)?, child.rect))
             })
         else {
             return Vec2::ZERO;
@@ -444,7 +445,7 @@ impl Tree {
                 let mut current = Some(id.as_str());
                 while let Some(key) = current {
                     let entry = &self.entries[key];
-                    if entry.node.string("display", "flex") == "none" {
+                    if entry.node.string(StyleKey::Display, "flex") == "none" {
                         return false;
                     }
                     current = self.entries.parent_of(entry);
@@ -465,11 +466,11 @@ impl Tree {
 
     /// The window stopped being the active one (a click in another window or app): like a
     /// system menu, the topmost open popup or menu is dismissed as by a press outside it.
-    pub fn outside_dismissal_on_deactivate(&self) -> Vec<serde_json::Value> {
+    pub fn outside_dismissal_on_deactivate(&self) -> Vec<crate::event::Event> {
         self.dismissable_layers()
             .into_iter()
             .next()
-            .map(|id| serde_json::json!({"type":"outside", "id":id}))
+            .map(|id| crate::event::Event::Outside(crate::event::Target::new(id)))
             .into_iter()
             .collect()
     }

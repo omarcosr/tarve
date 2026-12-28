@@ -6,7 +6,6 @@
 use super::{LOG_WARN, log, with_env};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString, JValue};
-use serde_json::json;
 
 extern "system" fn native_result(mut env: JNIEnv, _: JClass, request: JString, cookie: JString) {
     let Ok(request_id) = env.get_string(&request).map(String::from) else {
@@ -15,9 +14,13 @@ extern "system" fn native_result(mut env: JNIEnv, _: JClass, request: JString, c
     let cookie = (!cookie.is_null())
         .then(|| env.get_string(&cookie).map(String::from).ok())
         .flatten();
-    crate::bridge::entry_points::emit(
-        json!({"type": "webSignIn", "requestId": request_id, "cookie": cookie}),
-    );
+    crate::bridge::entry_points::emit(crate::event::Event::WebSignIn(
+        crate::event::WebSignInAnswer {
+            cookie: Some(cookie),
+            error: None,
+            request_id,
+        },
+    ));
 }
 
 /// Opens the sign-in activity; Err when it cannot start (the request then fails at once).

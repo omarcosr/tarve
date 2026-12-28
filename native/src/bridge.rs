@@ -1,6 +1,6 @@
 //! C ABI: caller-owned UTF-8 buffers, no borrowed pointers retained across calls.
 use crate::{
-    event::{Event, Records},
+    event::{Event, HostEvent, Records},
     protocol::{self, Command, Document},
     runtime,
 };
@@ -384,10 +384,19 @@ pub(crate) fn batch_events(mut batch: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub struct Events {
     queue: Mutex<Queue>,
     wake: Condvar,
-    wake_pipe: Mutex<WakePipe>,
+    /// What wakes a host that polls (none for a Rust app's handler).
+    wake_pipe: Option<Mutex<WakePipe>>,
     /// The host takes the bytes events carry by handle (the document's `byteHandles`).
     byte_handles: bool,
+    /// The host reads the frequent events as records (`binaryEvents`).
+    records: bool,
+    /// A Rust app's handler (`crate::host`): it takes each event as it is, nothing is queued.
+    handler: Option<Handler>,
+    /// How a host that polls is given an event (`Events::queue_json`, which only `Events::new`
+    /// names): a pointer, so that an app with a handler links no event JSON.
+    enqueue: Enqueue,
 }
+type Enqueue = fn(&Events, Event, Option<&Arc<str>>, Option<f64>) -> u64;
 struct Queue {
     /// Each event with when it was queued: the wait until JS takes it is a stat (`eventWait`).
     events: VecDeque<(std::time::Instant, Vec<u8>)>,
@@ -407,6 +416,48 @@ impl Queue {
         Some(event)
     }
 }
+
+thread_local! {
+    /// The thread a window's event loop runs on (`runtime::prepare`).
+    static WINDOW_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling thread runs the windows' event loop from now on.
+pub(crate) fn mark_window_thread() {
+    WINDOW_THREAD.set(true);
+}
+
+/// A Rust app's event handler, called on the windows' thread.
+pub(crate) struct Handler {
+    call: Box<dyn Fn(HostEvent) + Send + Sync>,
+    /// The windows' event loop once it runs: what another thread raises goes through it, so the
+    /// handler hears it on the windows' thread too.
+    proxy: Mutex<Option<EventLoopProxy<Command>>>,
+}
+
+impl Handler {
+    pub(crate) fn new(call: impl Fn(HostEvent) + Send + Sync + 'static) -> Self {
+        Self {
+            call: Box::new(call),
+            proxy: Mutex::new(None),
+        }
+    }
+
+    fn deliver(&self, event: HostEvent) {
+        if !WINDOW_THREAD.get() {
+            let proxy = self.proxy.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(proxy) = proxy {
+                // A closed loop gives the event back: with no window thread left, it is told here.
+                match post(&proxy, Command::Deliver(Box::new(event))) {
+                    Some(Command::Deliver(event)) => return (self.call)(*event),
+                    _ => return,
+                }
+            }
+        }
+        (self.call)(event);
+    }
+}
+
 impl Events {
     pub(crate) fn new(records: bool) -> Result<Self, String> {
         Ok(Self {
@@ -418,32 +469,93 @@ impl Events {
                 awaiting_take: 0,
             }),
             wake: Condvar::new(),
-            wake_pipe: Mutex::new(WakePipe::new()?),
+            wake_pipe: Some(Mutex::new(WakePipe::new()?)),
             byte_handles: false,
+            records,
+            handler: None,
+            enqueue: Self::queue_json,
         })
     }
 
-    /// Whether an event's bytes go as a handle (`crate::byte_handles::event_value`).
-    pub(crate) fn byte_handles(&self) -> bool {
-        self.byte_handles
+    /// Events for a Rust app: each goes to `handler`, as it is.
+    pub(crate) fn with_handler(handler: Handler) -> Self {
+        Self {
+            queue: Mutex::new(Queue {
+                events: VecDeque::new(),
+                records: None,
+                queued: 0,
+                taken: 0,
+                awaiting_take: 0,
+            }),
+            wake: Condvar::new(),
+            wake_pipe: None,
+            byte_handles: false,
+            records: false,
+            handler: Some(handler),
+            // The handler takes every event (`push_from`).
+            enqueue: |_, _, _, _| 0,
+        }
     }
 
+    /// The windows' event loop runs: a handler hears other threads' events through it.
+    fn set_event_loop(&self, proxy: &EventLoopProxy<Command>) {
+        if let Some(handler) = &self.handler {
+            *handler.proxy.lock().unwrap_or_else(|p| p.into_inner()) = Some(proxy.clone());
+        }
+    }
+
+    /// An event another thread raised, on the windows' thread now (`Handler::deliver`).
+    pub(crate) fn deliver_here(&self, event: HostEvent) {
+        if let Some(handler) = &self.handler {
+            (handler.call)(event);
+        }
+    }
+
+    /// Queues an event of the main window.
     pub fn push(&self, event: impl Into<Event>) {
-        self.push_numbered(event);
+        self.push_from(event.into(), None, None);
     }
 
-    /// Queues `event`: its number, for [`Events::wait_taken`].
-    pub(crate) fn push_numbered(&self, event: impl Into<Event>) -> u64 {
-        let event = event.into();
+    /// Queues `event` from `window` (`None`: the main one), held for the app's answer when
+    /// `held_at` (when its input came): its number, for [`Events::wait_taken`]. A Rust app's
+    /// handler takes it at once.
+    pub(crate) fn push_from(
+        &self,
+        event: Event,
+        window: Option<&Arc<str>>,
+        held_at: Option<f64>,
+    ) -> u64 {
+        if let Some(handler) = &self.handler {
+            handler.deliver(HostEvent {
+                event,
+                window: window.cloned(),
+                held: held_at.is_some(),
+            });
+            return 0;
+        }
+        (self.enqueue)(self, event, window, held_at)
+    }
+
+    /// `push_from` for a host that polls: the event's JSON (or record) queued.
+    fn queue_json(&self, event: Event, window: Option<&Arc<str>>, held_at: Option<f64>) -> u64 {
+        let envelope = crate::event::Envelope {
+            window: window.map(|window| &**window),
+            held_at,
+        };
+        // A record is written under the lock: it names the strings the records queued before it
+        // defined. JSON is written before it.
+        let json = match &event {
+            Event::Frequent(frequent) if self.records && held_at.is_none() => Err(frequent),
+            _ => Ok(event.json_bytes(envelope, self.byte_handles)),
+        };
         let (should_wake, number) = {
             let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-            // Under the lock: a record names the strings the records queued before it defined.
-            let bytes = match (&event, queue.records.as_mut()) {
-                (Event::Frequent(event, window), Some(records)) => {
-                    records.write(event, window.as_deref())
-                }
-                _ => event.to_json(),
-            };
+            let bytes = json.unwrap_or_else(|frequent| {
+                queue
+                    .records
+                    .get_or_insert_with(Records::default)
+                    .write(frequent, envelope.window)
+            });
             let was_empty = queue.events.is_empty();
             queue.events.push_back((std::time::Instant::now(), bytes));
             queue.queued += 1;
@@ -453,16 +565,13 @@ impl Events {
         self.wake.notify_all();
         #[cfg(target_os = "android")]
         crate::android::notify_host();
-        if should_wake {
-            self.wake_pipe
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .signal();
+        if should_wake && let Some(wake_pipe) = &self.wake_pipe {
+            wake_pipe.lock().unwrap_or_else(|p| p.into_inner()).signal();
         }
         number
     }
 
-    /// Blocks until the host took the event numbered `number` ([`Events::push_numbered`]), at
+    /// Blocks until the host took the event numbered `number` ([`Events::push_from`]), at
     /// most `bound`: true when it did. Woken by the take itself.
     #[expect(
         clippy::significant_drop_tightening,
@@ -617,19 +726,22 @@ impl Events {
             .collect()
     }
 
-    fn wake_pipe_name(&self) -> String {
-        self.wake_pipe
+    fn wake_pipe_name(&self) -> Result<String, String> {
+        let wake_pipe = self
+            .wake_pipe
+            .as_ref()
+            .ok_or("A Rust app has no event pipe")?;
+        Ok(wake_pipe
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .name()
-            .to_owned()
+            .to_owned())
     }
 
     fn close_wake_pipe(&self) {
-        self.wake_pipe
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .close();
+        if let Some(wake_pipe) = &self.wake_pipe {
+            wake_pipe.lock().unwrap_or_else(|p| p.into_inner()).close();
+        }
     }
 }
 struct Host {
@@ -708,7 +820,7 @@ pub(crate) fn validate_external_target(target: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn open_external(target: &str) -> Result<(), String> {
+pub(crate) fn open_external(target: &str) -> Result<(), String> {
     use std::ptr;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
@@ -735,7 +847,7 @@ fn open_external(target: &str) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn open_external(target: &str) -> Result<(), String> {
+pub(crate) fn open_external(target: &str) -> Result<(), String> {
     validate_external_target(target)?;
     #[cfg(target_os = "linux")]
     {
@@ -774,10 +886,32 @@ pub unsafe extern "C" fn tarve_open_external(ptr: *const u8, len: u32) -> i32 {
     })
 }
 
+/// Who sent a document or command, as the constant `validate_document_from` and
+/// `validate_command_from` take: JSON and wire frames (`WIRE`) are checked in full, a Rust app's
+/// typed values (`RUST`, `crate::host`) for the same, as cheaply as their types allow
+/// (`protocol::validate_structure`). A constant, so that a Rust app links none of the wire's checks.
+pub(crate) const WIRE: bool = true;
+pub(crate) const RUST: bool = false;
+
 /// What `tarve_start` and `openWindow` check before a document reaches the event loop.
 fn validate_document(document: &Document) -> Result<(), String> {
-    validate_protocol_version(document.version)?;
-    protocol::validate(&document.root)?;
+    validate_document_from::<WIRE>(document)
+}
+
+pub(crate) fn validate_document_from<const FROM_WIRE: bool>(
+    document: &Document,
+) -> Result<(), String> {
+    if FROM_WIRE {
+        validate_protocol_version(document.version)?;
+        protocol::validate(&document.root)?;
+    } else {
+        protocol::validate_structure(&document.root)?;
+    }
+    validate_window(document)
+}
+
+/// The checks of a document's window, whoever sent it.
+fn validate_window(document: &Document) -> Result<(), String> {
     let w = &document.window;
     if ![w.width, w.height, w.min_width, w.min_height]
         .iter()
@@ -840,17 +974,28 @@ fn validate_document(document: &Document) -> Result<(), String> {
 }
 
 /// Validates a command's payload; a window's command is validated as it is.
+#[cfg(test)]
 fn validate_command(command: &Command, routed: bool) -> Result<(), String> {
+    validate_command_from::<WIRE>(command, routed)
+}
+
+fn validate_command_from<const FROM_WIRE: bool>(
+    command: &Command,
+    routed: bool,
+) -> Result<(), String> {
     match command {
-        Command::Update { root } => protocol::validate(root),
-        Command::Patch { nodes } => protocol::validate_patch(nodes),
+        Command::Update { root } if FROM_WIRE => protocol::validate(root),
+        Command::Update { root } => protocol::validate_structure(root),
+        Command::Patch { nodes } if FROM_WIRE => protocol::validate_patch(nodes),
+        Command::Patch { nodes } => protocol::validate_patch_structure(nodes),
         Command::SetNodes { nodes } => {
             if nodes.iter().any(|node| node.id.is_empty()) {
                 return Err("A node update needs ids".into());
             }
             Ok(())
         }
-        Command::Mutate { mutations } => protocol::validate_mutations(mutations),
+        Command::Mutate { mutations } if FROM_WIRE => protocol::validate_mutations(mutations),
+        Command::Mutate { mutations } => protocol::validate_mutations_structure(mutations),
         Command::FileDialog(r) => protocol::validate_file_dialog(&r.mode, &r.options),
         Command::WindowLimits {
             max_width,
@@ -875,13 +1020,13 @@ fn validate_command(command: &Command, routed: bool) -> Result<(), String> {
             if window.is_empty() {
                 return Err("Window id must not be empty".into());
             }
-            validate_command(command, true)
+            validate_command_from::<FROM_WIRE>(command, true)
         }
         Command::OpenWindow { window, document } => {
             if window.is_empty() {
                 return Err("Window id must not be empty".into());
             }
-            validate_document(document)
+            validate_document_from::<FROM_WIRE>(document)
         }
         _ => Ok(()),
     }
@@ -896,9 +1041,9 @@ use pin::pin_library;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
     pin_library();
-    crate::stats::mark_started();
-    crate::system_appearance::document_started();
-    crate::text::prewarm();
+    // JSON may carry an image anywhere: its values are made without their constructors.
+    crate::image_codecs::install_full();
+    starting();
     guard(|| {
         let bytes = unsafe { input_bytes(ptr, len)? };
         let document: Document = if protocol::wire::is_frame(bytes) {
@@ -907,78 +1052,100 @@ pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
             serde_json::from_slice(bytes).map_err(|e| e.to_string())?
         };
         validate_document(&document)?;
-        if document.window.owner.is_some() || document.window.popup.is_some() {
-            return Err(
-                "The first window has no owner and is no popup: open those with openWindow".into(),
-            );
-        }
-        let mut state = host().lock().map_err(|e| e.to_string())?;
-        if state.is_some() {
-            return Err("Only one native app can be started per process".into());
-        }
-        #[cfg(target_os = "windows")]
-        crate::d3d11::set_msaa(document.msaa);
-        #[cfg(target_os = "windows")]
-        crate::d3d11::set_text_rendering(document.text_rendering.as_deref());
-        #[cfg(feature = "net")]
-        crate::net::set_user_agent(document.user_agent.as_deref());
-        crate::renderer::prewarm(document.renderer);
-        let events = Arc::new(Events {
-            byte_handles: document.byte_handles,
-            ..Events::new(document.binary_events)?
-        });
-        for event in entry_points::take_pending_plugin_events() {
-            events.push(event);
-        }
-        let out = events.clone();
-        // macOS: AppKit runs only on the process main thread, which runs the window
-        // (`main_loop`); the app (JS or Go) keeps its own threads.
-        #[cfg(target_os = "macos")]
-        let (thread, proxy) = main_loop::start(document, out)?;
-        #[cfg(not(target_os = "macos"))]
-        let (thread, proxy) = {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let window = move || {
-                window_ended(
-                    &out,
-                    catch_unwind(AssertUnwindSafe(|| runtime::run(document, out.clone(), tx))),
-                );
-            };
-            // Android: the activity's looper belongs to the android_main thread, so the
-            // event loop runs there; the app (JS or Go) keeps its own thread.
-            #[cfg(target_os = "android")]
-            let thread: Option<JoinHandle<()>> = {
-                crate::main_thread::run_on_main(window)?;
-                None
-            };
-            #[cfg(not(target_os = "android"))]
-            let thread = Some(
-                std::thread::Builder::new()
-                    .name("tarve-window".into())
-                    .spawn(window)
-                    .map_err(|e| e.to_string())?,
-            );
-            let proxy = rx
-                .recv()
-                .map_err(|_| "Could not initialize native event loop".to_string())??;
-            (thread, proxy)
-        };
-        *state = Some(Host {
-            proxy,
-            events,
-            thread,
-        });
-        // Android: the links and files the activity was opened with (and every later one)
-        // become `open` events from here on, its pauses and resumes `lifecycle` events. After
-        // the lock: delivering one takes it.
-        drop(state);
-        #[cfg(target_os = "android")]
-        {
-            crate::android::open_intent::attach();
-            crate::android::lifecycle::started();
-        }
+        let (byte_handles, binary_events) = (document.byte_handles, document.binary_events);
+        start(document, || {
+            Ok(Events {
+                byte_handles,
+                ..Events::new(binary_events)?
+            })
+        })?;
         Ok(0)
     })
+}
+
+/// What starting an app begins before its document is read: the startup clock, the system's
+/// look and the text system.
+pub(crate) fn starting() {
+    crate::stats::mark_started();
+    crate::system_appearance::document_started();
+    crate::text::prewarm();
+}
+
+/// Opens the app's first window from `document` (validated) on the windows' thread, with the
+/// events `events` makes going to the app.
+pub(crate) fn start(
+    document: Document,
+    events: impl FnOnce() -> Result<Events, String>,
+) -> Result<(), String> {
+    if document.window.owner.is_some() || document.window.popup.is_some() {
+        return Err(
+            "The first window has no owner and is no popup: open those with openWindow".into(),
+        );
+    }
+    let mut state = host().lock().map_err(|e| e.to_string())?;
+    if state.is_some() {
+        return Err("Only one native app can be started per process".into());
+    }
+    #[cfg(target_os = "windows")]
+    crate::d3d11::set_msaa(document.msaa);
+    #[cfg(target_os = "windows")]
+    crate::d3d11::set_text_rendering(document.text_rendering.as_deref());
+    #[cfg(feature = "net")]
+    crate::net::set_user_agent(document.user_agent.as_deref());
+    crate::renderer::prewarm(document.renderer);
+    let events = Arc::new(events()?);
+    for event in entry_points::take_pending_plugin_events() {
+        events.push(event);
+    }
+    let out = events.clone();
+    // macOS: AppKit runs only on the process main thread, which runs the window
+    // (`main_loop`); the app (JS, Go or Rust) keeps its own threads.
+    #[cfg(target_os = "macos")]
+    let (thread, proxy) = main_loop::start(document, out)?;
+    #[cfg(not(target_os = "macos"))]
+    let (thread, proxy) = {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let window = move || {
+            window_ended(
+                &out,
+                catch_unwind(AssertUnwindSafe(|| runtime::run(document, out.clone(), tx))),
+            );
+        };
+        // Android: the activity's looper belongs to the android_main thread, so the
+        // event loop runs there; the app (JS or Go) keeps its own thread.
+        #[cfg(target_os = "android")]
+        let thread: Option<JoinHandle<()>> = {
+            crate::main_thread::run_on_main(window)?;
+            None
+        };
+        #[cfg(not(target_os = "android"))]
+        let thread = Some(
+            std::thread::Builder::new()
+                .name("tarve-window".into())
+                .spawn(window)
+                .map_err(|e| e.to_string())?,
+        );
+        let proxy = rx
+            .recv()
+            .map_err(|_| "Could not initialize native event loop".to_string())??;
+        (thread, proxy)
+    };
+    events.set_event_loop(&proxy);
+    *state = Some(Host {
+        proxy,
+        events,
+        thread,
+    });
+    // Android: the links and files the activity was opened with (and every later one)
+    // become `open` events from here on, its pauses and resumes `lifecycle` events. After
+    // the lock: delivering one takes it.
+    drop(state);
+    #[cfg(target_os = "android")]
+    {
+        crate::android::open_intent::attach();
+        crate::android::lifecycle::started();
+    }
+    Ok(())
 }
 
 /// After the window's event loop, however it ended (a panic included): the app hears it closed.
@@ -992,11 +1159,11 @@ fn window_ended(out: &Events, result: std::thread::Result<Result<(), String>>) {
     runtime::release_clipboard();
     #[cfg(target_os = "macos")]
     main_loop::window_closed();
-    out.push(serde_json::json!({"type":"closed"}));
+    out.push(crate::event::Event::Closed);
 }
 
 #[cfg(target_os = "macos")]
-mod main_loop;
+pub(crate) mod main_loop;
 
 /// Returns the UTF-8 local IPC path used only to wake the Bun event loop.
 /// Windows uses a named pipe; Unix platforms use a Unix domain socket.
@@ -1014,7 +1181,7 @@ pub unsafe extern "C" fn tarve_event_pipe_name(ptr: *mut u8, capacity: u32) -> i
             .as_ref()
             .ok_or("App not started")?
             .events
-            .wake_pipe_name();
+            .wake_pipe_name()?;
         let bytes = name.as_bytes();
         if bytes.len() > capacity as usize {
             return Ok(-(bytes.len() as i32));
@@ -1034,7 +1201,10 @@ pub unsafe extern "C" fn tarve_send(ptr: *const u8, len: u32) -> i32 {
         let command = match protocol::wire::command_op(bytes) {
             Some(protocol::wire::op::SET_NODES) => {
                 protocol::wire::check_frame(bytes)?;
-                Command::PackedSets(bytes.to_vec())
+                Command::PackedSets {
+                    frame: bytes.to_vec(),
+                    read: protocol::wire::decode_sets,
+                }
             }
             Some(_) => protocol::wire::decode_command(bytes)?,
             None => Command::from_json(bytes).map_err(|e| e.to_string())?,
@@ -1045,13 +1215,16 @@ pub unsafe extern "C" fn tarve_send(ptr: *const u8, len: u32) -> i32 {
 
 /// Sends the `setNodes` frame the QuickJS host wrote off the JS heap (`crate::qjs_sets`), as
 /// `tarve_send` sends one it receives.
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "android-js"))]
 pub(crate) fn send_sets_frame(frame: Vec<u8>) -> i32 {
     guard(|| {
         if frame.len() > MAX_JSON_INPUT_BYTES as usize {
             return Err("Invalid input buffer".into());
         }
-        dispatch(Command::PackedSets(frame))
+        dispatch(Command::PackedSets {
+            frame,
+            read: protocol::wire::decode_sets,
+        })
     })
 }
 
@@ -1065,16 +1238,55 @@ fn dispatch(command: Command) -> Result<i32, String> {
         crate::relaunch::spawn(cwd)?;
         return Ok(0);
     }
-    validate_command(&command, false)?;
+    validate_command_from::<WIRE>(&command, false)?;
     let state = host().lock().map_err(|e| e.to_string())?;
     let proxy = &state.as_ref().ok_or("App not started")?.proxy;
-    // The only failure is a closed event loop: the window closed while the
-    // command was on its way. The "closed" event is already queued, so the
-    // command is dropped, like a message posted to a destroyed window.
-    let _ = proxy.send_event(command);
-    #[cfg(target_os = "android")]
-    crate::runtime::background_poll::command_sent();
+    send_to(proxy, command);
     Ok(0)
+}
+
+/// Hands `command` to the windows' event loop. The only failure is a closed event loop: the
+/// window closed while the command was on its way. The "closed" event is already out, so the
+/// command is dropped, like a message posted to a destroyed window.
+pub(crate) fn send_to(proxy: &EventLoopProxy<Command>, command: Command) {
+    let _ = post(proxy, command);
+}
+
+/// Hands `command` to the windows' event loop from any thread: the command back when the loop is
+/// closed. On Android it keeps the loop polling in the background for a while
+/// (`background_poll`), where wake-ups are dropped.
+fn post(proxy: &EventLoopProxy<Command>, command: Command) -> Option<Command> {
+    let unsent = proxy.send_event(command).err().map(|closed| closed.0);
+    #[cfg(any(target_os = "android", test))]
+    crate::runtime::background_poll::command_sent();
+    unsent
+}
+
+/// A Rust app's command (`crate::host`), refused what a JSON frame is refused: what goes to the
+/// windows' event loop, `None` for one answered here.
+pub(crate) fn from_rust(command: Command) -> Result<Option<Command>, String> {
+    if let Command::Relaunch { cwd } = command {
+        crate::relaunch::spawn(cwd)?;
+        return Ok(None);
+    }
+    check_rust(&command)?;
+    Ok(Some(command))
+}
+
+/// What `from_rust` refuses of a command, with its message, without sending it.
+pub(crate) fn check_rust(command: &Command) -> Result<(), String> {
+    validate_command_from::<RUST>(command, false)
+}
+
+/// The running app's event loop, where its commands go.
+pub(crate) fn event_loop() -> Result<EventLoopProxy<Command>, String> {
+    Ok(host()
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .ok_or("App not started")?
+        .proxy
+        .clone())
 }
 
 /// Legacy blocking dequeue retained for ABI consumers outside the current Bun bridge.
@@ -1177,26 +1389,30 @@ pub unsafe extern "C" fn tarve_last_error(ptr: *mut u8, capacity: u32) -> i32 {
     size as i32
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tarve_join() -> i32 {
+    guard(|| join().map(|()| 0))
+}
+
+/// Waits for the windows' thread to end (a thread of its own: not on macOS or Android) and drops
+/// every byte handle.
 #[expect(
     clippy::significant_drop_tightening,
     reason = "false positive: `host` borrows the guard until the block's value"
 )]
-pub extern "C" fn tarve_join() -> i32 {
-    guard(|| {
-        let (thread, events) = {
-            let mut state = host().lock().map_err(|e| e.to_string())?;
-            let host = state.as_mut().ok_or("App not started")?;
-            (host.thread.take(), host.events.clone())
-        };
-        if let Some(thread) = thread {
-            thread
-                .join()
-                .map_err(|_| "Window thread failed".to_string())?;
-        }
-        events.close_wake_pipe();
-        crate::byte_handles::clear();
-        Ok(0)
-    })
+pub(crate) fn join() -> Result<(), String> {
+    let (thread, events) = {
+        let mut state = host().lock().map_err(|e| e.to_string())?;
+        let host = state.as_mut().ok_or("App not started")?;
+        (host.thread.take(), host.events.clone())
+    };
+    if let Some(thread) = thread {
+        thread
+            .join()
+            .map_err(|_| "Window thread failed".to_string())?;
+    }
+    events.close_wake_pipe();
+    crate::byte_handles::clear();
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "windows"))]

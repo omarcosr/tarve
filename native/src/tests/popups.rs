@@ -95,7 +95,7 @@ fn a_portal_in_a_box_entering_from_opacity_0_paints_on_its_first_frame_one_held_
     };
     let kept = screen("kept", "#aa0000", 0.0);
     let mut entering = screen("entering", "#00aa00", 1.0);
-    entering.extra_mut().motion_from = json!({"opacity": 0});
+    entering.extra_mut().motion_from = serde_json::from_value(json!({"opacity": 0})).unwrap();
     let mut tree = Tree::new(root(vec![kept, entering]));
     tree.compute(200.0, 120.0).unwrap();
     assert_eq!(tree.motion_values("entering", "opacity"), Some(vec![0.0]));
@@ -1067,7 +1067,11 @@ fn tooltip_lane_flips_by_its_visible_box() {
 
 #[test]
 fn position_try_fallbacks_parse_like_css() {
-    use crate::protocol::{PositionTry, position_try_fallbacks};
+    use crate::protocol::{PositionTry, StyleKey, View, value_from_json};
+    let position_try_fallbacks = |value: &serde_json::Value| {
+        let key = StyleKey::PositionTryFallbacks;
+        crate::protocol::position_try_fallbacks(View::of(Some(&value_from_json(key, value)), key))
+    };
     assert_eq!(position_try_fallbacks(&json!("none")), Ok(vec![]));
     assert_eq!(
         position_try_fallbacks(&json!("flip-block, flip-inline flip-block")),

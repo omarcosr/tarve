@@ -84,11 +84,10 @@ impl App {
                     self.tree
                         .entries
                         .get(&self.tree.root)
-                        .map(|entry| entry.node.string("background", ""))
-                        .filter(|background| background.starts_with('#'))
+                        .and_then(|entry| crate::tree::hex_background(&entry.node))
                 })
-                .unwrap_or(&self.document.window.background);
-            crate::android::system_bars::follow_background(background);
+                .unwrap_or(std::borrow::Cow::Borrowed(&self.document.window.background));
+            crate::android::system_bars::follow_background(&background);
         }
         if let Some(window) = self.window.clone() {
             crate::android::frame_rate::settle(&window);

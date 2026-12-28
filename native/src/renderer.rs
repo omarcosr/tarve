@@ -23,6 +23,8 @@ use winit::window::Window;
 mod cells_probe;
 mod cpu_raster;
 mod cpu_worker;
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use cpu_worker::{CHECKED_REDRAWS, NEW_FRAMES, PANIC_BACKGROUND, PANICS_LEFT};
 #[cfg(feature = "vello-gpu")]
 mod glass_gpu;
 #[cfg(test)]
@@ -240,6 +242,8 @@ impl GpuGraphics {
         transparent: bool,
     ) -> Result<Self, String> {
         let backends = backends.unwrap_or_else(|| wgpu::Backends::from_env().unwrap_or_default());
+        #[cfg(target_os = "windows")]
+        let _system_libraries = crate::system_dll::WgpuLibraries::hold(backends);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             display: None,
             backends,
@@ -560,8 +564,8 @@ impl GpuGraphics {
                 antialiasing_method: AaConfig::Area,
             },
         )?;
-        image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
-            .map_err(|error| CaptureError::Request(error.to_string()))
+        crate::image_codecs::save_capture(path, &pixels, width, height)
+            .map_err(CaptureError::Request)
     }
 }
 
@@ -678,14 +682,15 @@ fn softbuffer_alpha(window: &Window) -> bool {
 }
 
 struct CpuGraphics {
+    /// The raster thread, with the rasterizer and the retained frame. Dropped first: on Windows it
+    /// may be drawing into the surface's bitmap.
+    worker: cpu_worker::CpuWorker,
     #[cfg(not(target_os = "android"))]
     _soft_context: SoftContext<Arc<Window>>,
     #[cfg(not(target_os = "android"))]
     surface: SoftSurface<Arc<Window>, Arc<Window>>,
     #[cfg(target_os = "android")]
     surface: crate::android::cpu_surface::CpuSurface,
-    /// The raster thread, with the rasterizer and the retained frame.
-    worker: cpu_worker::CpuWorker,
     images: HashMap<String, CpuCachedImage>,
     width: u32,
     height: u32,
@@ -698,7 +703,7 @@ struct CpuGraphics {
     /// What the retained frame was drawn for.
     frame_background: Option<[u8; 4]>,
     frame_size: (u16, u16),
-    /// The part of the retained frame drawn since it was last copied to the window.
+    /// The part of the retained frame drawn since it was last presented.
     unshown: Option<vello::kurbo::Rect>,
     /// Frames shown so far: the first one is rasterized before it is presented.
     shown: u64,
@@ -729,6 +734,28 @@ impl CpuDamage {
     }
 }
 
+/// Windows: the surface's bitmap at `width` × `height` (made anew when the size changed), which
+/// the raster thread draws the frame into.
+#[cfg(target_os = "windows")]
+fn frame_target(
+    surface: &mut SoftSurface<Arc<Window>, Arc<Window>>,
+    (width, height): (u16, u16),
+) -> Result<cpu_worker::FrameTarget, String> {
+    surface
+        .resize(
+            NonZeroU32::new(u32::from(width)).unwrap(),
+            NonZeroU32::new(u32::from(height)).unwrap(),
+        )
+        .map_err(|error| format!("Softbuffer resize failed: {error}"))?;
+    let mut buffer = surface
+        .buffer_mut()
+        .map_err(|error| format!("Softbuffer buffer failed: {error}"))?;
+    Ok(cpu_worker::FrameTarget {
+        pixels: buffer.as_mut_ptr(),
+        len: buffer.len(),
+    })
+}
+
 impl CpuGraphics {
     fn dimensions(width: u32, height: u32) -> Result<(u16, u16), String> {
         let width = u16::try_from(width.max(1))
@@ -749,16 +776,27 @@ impl CpuGraphics {
             SoftSurface::new(&soft_context, window.clone()).map_err(|error| error.to_string())?;
         #[cfg(target_os = "android")]
         let surface = crate::android::cpu_surface::CpuSurface::new(&window)?;
+        // Made as the window opens, so that its pages are committed (on the raster thread) before
+        // the first frame draws into it.
+        #[cfg(target_os = "windows")]
+        let mut surface = surface;
+        #[cfg(target_os = "windows")]
+        let target = frame_target(&mut surface, (width, height))?;
         // A finished frame asks for a redraw, which presents it.
         let wake = Arc::downgrade(&window);
-        let worker = cpu_worker::CpuWorker::new((width, height), move || {
-            crate::window_ext::request_redraw(&wake);
-        })?;
+        let worker = cpu_worker::CpuWorker::new(
+            (width, height),
+            #[cfg(target_os = "windows")]
+            target,
+            move || {
+                crate::window_ext::request_redraw(&wake);
+            },
+        )?;
         Ok(Self {
+            worker,
             #[cfg(not(target_os = "android"))]
             _soft_context: soft_context,
             surface,
-            worker,
             images: HashMap::new(),
             width: u32::from(width),
             height: u32::from(height),
@@ -851,14 +889,15 @@ impl CpuGraphics {
 
     /// Waits for the frame on the raster thread, if any, and notes what it drew.
     fn settle(&mut self) -> Result<(), RenderError> {
-        if let Some(region) = self.worker.settle().map_err(RenderError::Fatal)? {
+        if let Some(region) = self.worker.settle()? {
             self.unshown = Some(self.unshown.map_or(region, |shown| shown.union(region)));
         }
         Ok(())
     }
 
-    /// Copies what the raster thread drew since the last time (`all`: the whole frame) to
-    /// the window and presents it. False when there was nothing to show.
+    /// Presents what the raster thread drew since the last time (`all`: the whole frame); on all
+    /// but Windows, where it drew into the surface's bitmap, it copies that to the surface first.
+    /// False when there was nothing to show.
     fn show(&mut self, all: bool) -> Result<bool, RenderError> {
         let Some(unshown) = self
             .unshown
@@ -876,30 +915,44 @@ impl CpuGraphics {
         if width == 0 || height == 0 {
             return Ok(false);
         }
-        self.surface
-            .resize(
-                NonZeroU32::new(u32::from(width)).unwrap(),
-                NonZeroU32::new(u32::from(height)).unwrap(),
-            )
-            .map_err(|error| RenderError::Fatal(format!("Softbuffer resize failed: {error}")))?;
-        let mut buffer = self
-            .surface
-            .buffer_mut()
-            .map_err(|error| RenderError::Fatal(format!("Softbuffer buffer failed: {error}")))?;
-        let (frame_width, frame_height) = (usize::from(width), usize::from(height));
         let full = vello::kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
-        // At age 1 the back buffer holds the last presented frame: only what changed is copied.
-        let copied = if buffer.age() != 1 || buffer.len() != raster.pixels.len() {
-            full
-        } else {
-            unshown.intersect(full)
+        #[cfg(target_os = "windows")]
+        let (buffer, copied) = {
+            drop(raster);
+            let buffer = self.surface.buffer_mut().map_err(|error| {
+                RenderError::Fatal(format!("Softbuffer buffer failed: {error}"))
+            })?;
+            (buffer, unshown.intersect(full))
         };
-        let (x0, x1) = (copied.x0 as usize, (copied.x1 as usize).min(frame_width));
-        for row in copied.y0 as usize..(copied.y1 as usize).min(frame_height) {
-            let range = row * frame_width + x0..row * frame_width + x1;
-            buffer[range.clone()].copy_from_slice(&raster.pixels[range]);
-        }
-        drop(raster);
+        #[cfg(not(target_os = "windows"))]
+        let (buffer, copied) = {
+            self.surface
+                .resize(
+                    NonZeroU32::new(u32::from(width)).unwrap(),
+                    NonZeroU32::new(u32::from(height)).unwrap(),
+                )
+                .map_err(|error| {
+                    RenderError::Fatal(format!("Softbuffer resize failed: {error}"))
+                })?;
+            let mut buffer = self.surface.buffer_mut().map_err(|error| {
+                RenderError::Fatal(format!("Softbuffer buffer failed: {error}"))
+            })?;
+            let frame_width = usize::from(width);
+            let frame_height = usize::from(height);
+            // At age 1 the back buffer holds the last presented frame: only what changed is copied.
+            let copied = if buffer.age() != 1 || buffer.len() != raster.pixels.len() {
+                full
+            } else {
+                unshown.intersect(full)
+            };
+            let (x0, x1) = (copied.x0 as usize, (copied.x1 as usize).min(frame_width));
+            for row in copied.y0 as usize..(copied.y1 as usize).min(frame_height) {
+                let range = row * frame_width + x0..row * frame_width + x1;
+                buffer[range.clone()].copy_from_slice(&raster.pixels[range]);
+            }
+            drop(raster);
+            (buffer, copied)
+        };
         let region = if all { full } else { copied };
         let presented = if region == full {
             buffer.present()
@@ -913,6 +966,12 @@ impl CpuGraphics {
         };
         presented
             .map_err(|error| RenderError::Fatal(format!("Softbuffer present failed: {error}")))?;
+        // The raster thread draws into the bitmap next: GDI's copy of it must be done by then.
+        // SAFETY: no arguments; flushes this thread's GDI batch.
+        #[cfg(target_os = "windows")]
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::GdiFlush();
+        }
         self.shown += 1;
         Ok(true)
     }
@@ -956,15 +1015,19 @@ impl CpuGraphics {
             blits.clear();
         }
         let showed = self.show(false)?;
-        let job = match &self.list {
+        let job = match self.list.clone() {
             Some(list) if !regions.is_empty() || !blits.is_empty() => Some(cpu_worker::CpuJob {
-                list: list.clone(),
+                list,
                 regions,
                 blits,
                 size: (width, height),
                 background,
                 alpha: self.alpha,
                 scale: self.scale,
+                // After the frame before it was presented: a new size makes a new bitmap.
+                #[cfg(target_os = "windows")]
+                target: frame_target(&mut self.surface, (width, height))
+                    .map_err(RenderError::Fatal)?,
             }),
             _ => None,
         };
@@ -977,7 +1040,7 @@ impl CpuGraphics {
             self.show(true)?;
             return Ok(PresentResult::Presented);
         };
-        self.worker.submit(job).map_err(RenderError::Fatal)?;
+        self.worker.submit(job)?;
         if !self.worker.pipelined || self.shown == 0 {
             self.settle()?;
             self.show(false)?;
@@ -999,8 +1062,10 @@ impl CpuGraphics {
                 "CPU renderer frame was not prepared before capture".into(),
             ));
         }
-        self.settle()
-            .map_err(|error| CaptureError::Request(format!("{error:?}")))?;
+        self.settle().map_err(|error| match error {
+            RenderError::RecoverDevice(message) => CaptureError::RecoverDevice(message),
+            error => CaptureError::Request(format!("{error:?}")),
+        })?;
         let (width, height) =
             Self::dimensions(self.width, self.height).map_err(CaptureError::Request)?;
         let mut pixels = vec![0_u8; usize::from(width) * usize::from(height) * 4];
@@ -1040,14 +1105,8 @@ impl CpuGraphics {
         self.damage = CpuDamage::Full;
         self.blits.clear();
         flatten_rgba_bytes(&mut pixels, background);
-        image::save_buffer(
-            path,
-            &pixels,
-            u32::from(width),
-            u32::from(height),
-            image::ColorType::Rgba8,
-        )
-        .map_err(|error| CaptureError::Request(error.to_string()))
+        crate::image_codecs::save_capture(path, &pixels, u32::from(width), u32::from(height))
+            .map_err(CaptureError::Request)
     }
 }
 

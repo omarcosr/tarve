@@ -23,6 +23,9 @@ func (a *App) elementEvent(kind, id string, ev map[string]any) {
 	if kind == "change" {
 		if n := a.observed.Nodes[id]; n != nil && (n.Kind == "input" || n.Kind == "textarea") {
 			a.editShadow(id, S{"value": ev["value"]})
+			if edits, ok := num(ev["edits"]); ok {
+				a.observed.answerEdit(id, edits)
+			}
 			optimistic = true
 		}
 	}

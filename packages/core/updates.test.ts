@@ -14,7 +14,7 @@ import {
 import { applyUpdateDelta } from "./src/update-delta";
 import { holdUpdateFiles, releaseUpdateFiles, updateFiles } from "./src/update-trial";
 import { createUpdateDelta } from "./update-delta-build";
-import { generateUpdateKeys, release, signUpdateManifest, updatePublicKey } from "./updates-build";
+import { bakedSetupManifest, generateUpdateKeys, release, signUpdateManifest, updatePublicKey } from "./updates-build";
 
 const keys = generateUpdateKeys();
 const dir = mkdtempSync(join(tmpdir(), "tarve-updates-"));
@@ -214,6 +214,67 @@ test("release validates its inputs before writing anything", () => {
   const { platforms } = verifyUpdateManifest(JSON.parse(readFileSync(path, "utf8")), keys.publicKey);
   expect(platforms["win32-x64"]!.url).toBe("https://cdn.test/v1/Rel-1.0.0-win32-x64.exe");
   expect(platforms["linux-x64"]!.url).toBe("https://cdn.test/v1/Rel-1.0.0-linux-x64");
+});
+
+/** A Windows executable with these sections (name and data), laid out as a linker lays them: the headers, then each section's data padded to 512 bytes. */
+function peWith(sections: readonly (readonly [string, Buffer])[]): Buffer {
+  const pe = 0x40, optional = 0xf0, table = pe + 24 + optional;
+  let offset = Math.ceil((table + 40 * sections.length) / 0x200) * 0x200;
+  const head = Buffer.alloc(offset);
+  head.write("MZ", 0, "latin1");
+  head.writeUInt32LE(pe, 0x3c);
+  head.write("PE\0\0", pe, "latin1");
+  head.writeUInt16LE(0x8664, pe + 4);
+  head.writeUInt16LE(sections.length, pe + 6);
+  head.writeUInt16LE(optional, pe + 20);
+  const data = sections.map(([name, bytes], index) => {
+    const at = table + 40 * index, raw = Math.ceil(bytes.length / 0x200) * 0x200;
+    head.write(name, at, "latin1");
+    head.writeUInt32LE(bytes.length, at + 8);
+    head.writeUInt32LE(raw, at + 16);
+    head.writeUInt32LE(offset, at + 20);
+    offset += raw;
+    return Buffer.concat([bytes, Buffer.alloc(raw - bytes.length)]);
+  });
+  return Buffer.concat([head, ...data]);
+}
+
+test("release refuses a Windows artifact without the installer a Rust app's earlier build, installed by its own setup, carries", () => {
+  const manifest = (version: string) => Buffer.from(JSON.stringify({ name: "Acme", version, appId: "Acme.Notes", executable: "Acme.exe" }));
+  const setupBuild = (version: string) => peWith([[".text", Buffer.from(`rust ${version}`)], [".tsetup", manifest(version)], [".rsrc", Buffer.from("icon")]]);
+  const write = (name: string, bytes: string | Buffer) => {
+    writeFileSync(join(dir, name), bytes);
+    return join(dir, name);
+  };
+  const old = write("Acme-old.exe", setupBuild("1.0.0")), installer = write("Acme-new.exe", setupBuild("2.0.0")), plain = write("Acme-plain.exe", peWith([[".text", Buffer.from("rust 2.0.0 without the installer")]]));
+  expect(bakedSetupManifest(readFileSync(old))).toMatchObject({ version: "1.0.0", appId: "Acme.Notes", executable: "Acme.exe" });
+  expect(bakedSetupManifest(readFileSync(plain))).toBeUndefined();
+  // Only the section counts: the bytes are not searched.
+  expect(bakedSetupManifest(peWith([[".rdata", Buffer.concat([Buffer.from("\0tarve-setup-manifest\0"), manifest("1.0.0"), Buffer.from("\0")])]]))).toBeUndefined();
+  expect(bakedSetupManifest(Buffer.from(PE("tiny")))).toBeUndefined();
+  const out = join(dir, "installer-out");
+  const base = { version: "2.0.0", privateKey: keys.privateKey, outDir: out };
+  expect(() => release({ ...base, artifacts: [`win32-x64=${plain}`], deltas: [`win32-x64=${old}`] })).toThrow(`${plain} was built without the tarve crate's installer feature, but ${old} is Acme.Notes as its own setup installs it: copies updated to it could no longer uninstall themselves. Give the crate back its [package.metadata.tarve.installer] table`);
+  expect(existsSync(out)).toBe(false);
+  release({ ...base, artifacts: [`win32-x64=${installer}`], deltas: [`win32-x64=${old}`] });
+  // Builds without the installer before: nothing to keep.
+  release({ ...base, version: "3.0.0", artifacts: [`win32-x64=${plain}`], outDir: join(dir, "plain-out"), deltas: [`win32-x64=${write("Acme-plain-old.exe", peWith([[".text", Buffer.from("rust 1.0.0 plain")]]))}`] });
+});
+
+test("the installer check reads nothing more: a release of an app built without it reads its artifact and the copy it puts out, as before", () => {
+  const app = join(dir, "TsApp.exe");
+  writeFileSync(app, peWith([[".text", noise(1 << 20, 7)], [".rsrc", Buffer.from("icon")]]));
+  const out = join(dir, "ts-out");
+  const base = { artifacts: [`win32-x64=${app}`], privateKey: keys.privateKey, outDir: out, windowsSign: false as const };
+  // An earlier release is there.
+  release({ ...base, version: "1.0.0" });
+  const reads = spyOn(fs, "readFileSync");
+  try {
+    release({ ...base, version: "1.1.0" });
+    expect(reads.mock.calls.map(([path]) => String(path))).toEqual([app, join(out, "TsApp-1.1.0-win32-x64.exe")]);
+  } finally {
+    reads.mockRestore();
+  }
 });
 
 /** Deterministic bytes (an LCG), so the shared parts of two builds are not runs a compressor folds away. */

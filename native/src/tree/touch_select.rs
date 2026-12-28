@@ -857,43 +857,52 @@ impl Tree {
 
     /// The touch UI for `inspect`: the text it is on, each handle shown and the toolbar with its
     /// items, in window coordinates; null when there is none.
-    pub fn touch_selection_snapshot(&mut self) -> Value {
+    pub fn touch_selection_snapshot(&mut self) -> Option<crate::event::TouchSelectionSnapshot> {
         self.prune_touch_select();
-        let Some(state) = self.touch_select.as_deref() else {
-            return Value::Null;
-        };
+        let state = self.touch_select.as_deref()?;
         let target = match &self.static_selection {
             Some(selection) if !state.field => selection.focus_id.clone(),
             _ => state.target.clone(),
         };
         let handles = self.touch_handles();
-        let shown: Vec<Value> = handles
+        let shown = handles
             .iter()
             .filter(|(_, end)| end.shown)
             .map(|(handle, end)| {
                 let rect = handle_box(*handle, end);
-                json!({
-                    "handle": handle.name(), "x": rect.x0, "y": rect.y0,
-                    "width": rect.width(), "height": rect.height()
-                })
+                crate::event::TouchHandle {
+                    handle: handle.name(),
+                    height: rect.height(),
+                    width: rect.width(),
+                    x: rect.x0,
+                    y: rect.y0,
+                }
             })
             .collect();
-        let toolbar = self.touch_toolbar_frame(&handles).map(|(rect, items)| {
-            let items: Vec<Value> = items
-                .iter()
-                .map(|(action, item)| {
-                    json!({
-                        "action": action.name(), "label": action.shown_label(),
-                        "x": item.x0, "y": item.y0, "width": item.width(), "height": item.height()
-                    })
-                })
-                .collect();
-            json!({
-                "x": rect.x0, "y": rect.y0, "width": rect.width(), "height": rect.height(),
-                "items": items
-            })
-        });
-        json!({"target": target, "handles": shown, "toolbar": toolbar})
+        let toolbar =
+            self.touch_toolbar_frame(&handles)
+                .map(|(rect, items)| crate::event::TouchToolbar {
+                    height: rect.height(),
+                    items: items
+                        .iter()
+                        .map(|(action, item)| crate::event::ToolbarItem {
+                            action: action.name(),
+                            height: item.height(),
+                            label: action.shown_label(),
+                            width: item.width(),
+                            x: item.x0,
+                            y: item.y0,
+                        })
+                        .collect(),
+                    width: rect.width(),
+                    x: rect.x0,
+                    y: rect.y0,
+                });
+        Some(crate::event::TouchSelectionSnapshot {
+            handles: shown,
+            target,
+            toolbar,
+        })
     }
 
     /// Draws the handles, and the toolbar over them, above the page (under an edit menu).

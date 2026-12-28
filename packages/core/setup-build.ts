@@ -1,9 +1,10 @@
 // `tarve package --format setup`: a Windows installer, itself a Tarve app. The wizard
 // (setup/app.tsx) is built with `tarve build` for the same runtime as the app, with the app's
-// executable (gzipped, a Go app's native runtime after it), icon and setup manifest embedded; the result is
-// `<App>-Setup-<version>-win32-x64.exe`. No Inno Setup, NSIS or WiX: it builds from any OS the
-// package builds from. The installed app is removed by a copy of the same executable
-// (`Uninstall.exe --uninstall`), registered under Apps & features.
+// executable (gzipped, a Go app's native runtime after it), icon and setup manifest embedded; the
+// result is `<App>-Setup-<version>-win32-x64.exe`. No Inno Setup, NSIS or WiX: it builds from any
+// OS the package builds from. The installed app is removed by a copy of the same executable
+// (`Uninstall.exe --uninstall`), registered under Apps & features. A Rust app's installer is the
+// app's own executable instead, built with the tarve crate's installer feature (packageRustSetup).
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -11,19 +12,26 @@ import { gzipSync } from "node:zlib";
 import { resolveAppAssociations } from "./associations-config";
 import { appIconImages, resolveAppMetadata, type AppMetadata } from "./package-metadata";
 import { executableInfo, goNativeRuntime, resolveWindowsSign, type PackageArtifact, type PackageOptions } from "./package-installer";
+import { appManifest } from "./app-manifest";
+import { rustManifestPath, rustPackage } from "./rust-app";
+import { findPackageRoot } from "./src/plugins/discovery";
 import { discard, discardAfter, moveOver, signWindowsFile, signedWindowsBytes } from "./windows-sign";
 import { installFolderName, parseInstallerConfig, type SetupManifest } from "./setup/manifest";
 import type { BuildOptions } from "./build";
+import type { RustBuildOptions } from "./rust-build";
 import { addOverlay } from "./src/exe-overlay";
 import { runtimeHost } from "./src/host";
 import { setupAppId } from "./src/install-record";
 
 export interface SetupPackageOptions extends PackageOptions {
-  /** Runtime of the installer executable (default: the one `tarve` runs on; txiki for the smallest installer). */
+  /** Runtime of the installer executable (default: the one `tarve` runs on); none for a Rust app, whose installer is the app. */
   runtime?: "bun" | "node" | "txiki";
   /** Runtime binary for Windows (Node.js or txiki.js) when cross-building from another OS. */
   targetExecutable?: string;
-  /** Native subsystems of the installer's own runtime (default: core only; the wizard needs no more). */
+  /**
+   * Native subsystems of the installer's own runtime (default: core only; the wizard needs no more);
+   * of the app for a Rust app (`--native-features`), whose installer is the app.
+   */
   nativeFeatures?: string | readonly string[];
   smol?: boolean;
   /**
@@ -35,24 +43,18 @@ export interface SetupPackageOptions extends PackageOptions {
   accent?: string;
   /** Builds the wizard (default: tarve build); for tests. */
   buildApp?: (options: BuildOptions) => Promise<string>;
+  /** Builds a Rust app as its own installer (default: rust-build.ts buildRust); for tests. */
+  buildRust?: (options: RustBuildOptions) => Promise<string>;
 }
 
-/** The nearest package.json above `path`, parsed; undefined without one. */
-function nearestPackage(path: string): { manifest: Record<string, unknown>; root: string } | undefined {
-  let directory = statSync(path).isDirectory() ? path : dirname(resolve(path));
-  for (;;) {
-    const candidate = join(directory, "package.json");
-    if (existsSync(candidate)) return { manifest: JSON.parse(readFileSync(candidate, "utf8")) as Record<string, unknown>, root: directory };
-    const parent = dirname(directory);
-    if (parent === directory) return undefined;
-    directory = parent;
-  }
-}
-
-/** The setup manifest of an app: its metadata plus the `tarve.installer` field of its package.json; `files` go beside the executable. */
-export function setupManifest(executable: string, metadata: AppMetadata, options: Pick<SetupPackageOptions, "entrypoint" | "protocols" | "fileTypes" | "accent">, files: readonly { name: string; path: string }[] = []): SetupManifest {
+/**
+ * The setup manifest of an app: its metadata plus the `tarve.installer` field of its package.json (a
+ * Rust app's Cargo.toml); `files` go beside the executable. `size` is what the wizard shows as the
+ * space required (default: the executable's and the files').
+ */
+export function setupManifest(executable: string, metadata: AppMetadata, options: Pick<SetupPackageOptions, "entrypoint" | "protocols" | "fileTypes" | "accent">, files: readonly { name: string; path: string }[] = [], size?: number): SetupManifest {
   if (!metadata.version) throw new Error("tarve package --format setup needs --version (or \"version\" in package.json with a \"tarve\" field).");
-  const found = nearestPackage(options.entrypoint ?? executable);
+  const found = appManifest(options.entrypoint ?? executable, findPackageRoot);
   const tarve = found?.manifest.tarve as Record<string, unknown> | undefined;
   const config = parseInstallerConfig(tarve?.installer);
   const associations = resolveAppAssociations(options.entrypoint ?? executable, {
@@ -81,7 +83,7 @@ export function setupManifest(executable: string, metadata: AppMetadata, options
     strings: config.strings,
     ...((options.accent ?? config.accent) ? { accent: options.accent ?? config.accent } : {}),
     files: beside,
-    size: beside.reduce((total, file) => total + file.size, statSync(executable).size),
+    size: size ?? beside.reduce((total, file) => total + file.size, statSync(executable).size),
     icon: !!metadata.icon,
   };
 }
@@ -122,9 +124,11 @@ export function setupFileName(metadata: AppMetadata, arch: string): string {
  * Builds the installer of a Windows executable (from `tarve build`). The installer is a Tarve
  * app of the same runtime as `tarve build` would use (`runtime`), so building it needs what
  * that build needs (Bun; or Node.js 26.10+ and, cross-building, the Windows Node binary; or
- * txiki.js).
+ * txiki.js). A Rust app's is the app itself (packageRustSetup).
  */
 export async function packageSetup(options: SetupPackageOptions): Promise<PackageArtifact> {
+  const cargo = rustManifestPath(options.entrypoint ?? options.executable);
+  if (cargo !== undefined) return packageRustSetup(options, cargo);
   const executable = resolve(options.executable);
   if (!existsSync(executable)) throw new Error(`Executable not found: ${executable}. Build it first with tarve build.`);
   const info = executableInfo(executable);
@@ -137,6 +141,7 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
   if (sign && options.runtime === "txiki") {
     throw new Error("A txiki.js installer cannot carry an Authenticode signature (its bytecode trailer must end the file): build the installer with --runtime bun or node to sign it, or leave signing off.");
   }
+  const installerRuntime = options.runtime;
   const outDir = resolve(options.outDir ?? dirname(executable));
   mkdirSync(outDir, { recursive: true });
   const outfile = join(outDir, setupFileName(metadata, info.arch));
@@ -174,11 +179,11 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
       ...(metadata.copyright ? { copyright: metadata.copyright } : {}),
       ...(metadata.icon ? { icon: metadata.icon } : {}),
       appId: `${manifest.appId}.Setup`,
-      runtime: options.runtime,
+      runtime: installerRuntime,
       targetExecutable: options.targetExecutable,
       nativeFeatures: options.nativeFeatures ?? "core",
       smol: options.smol,
-      trim: options.trim ?? ((options.runtime ?? "bun") === "bun" && runtimeHost().kind === "bun" && bunBuildSupports("--trim")),
+      trim: options.trim ?? ((installerRuntime ?? "bun") === "bun" && runtimeHost().kind === "bun" && bunBuildSupports("--trim")),
     };
     const built = await (options.buildApp ?? build)(buildOptions);
     // The app rides as an overlay after the wizard's own runtime image; the installed
@@ -196,11 +201,64 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
       format: "setup",
       path: outfile,
       // Uninstall.exe is the wizard with the app cut off, which cuts the signature off with it.
-      note: `installs per user into %LOCALAPPDATA%\\Programs\\${manifest.directory}; silent: ${basename(outfile)} /S [--dir=…]; ${sign ? `the installer and the app are signed with ${basename(sign.certificate)} (the Uninstall.exe it installs is not)` : "unsigned: set package.json tarve.windows.sign (or --certificate) to sign the installer and the app"}`,
+      note: `installs per user into %LOCALAPPDATA%\\Programs\\${manifest.directory}; silent: ${basename(outfile)} /S [--dir=…]; ${sign ? `the installer and the app are signed with ${basename(sign.certificate)} (the Uninstall.exe it installs is not)` : installerRuntime === "txiki" ? "unsigned: a txiki.js installer cannot be signed" : "unsigned: set package.json tarve.windows.sign (or --certificate) to sign the installer and the app"}`,
     };
   } catch (error) {
     discardAfter(error, staging);
   }
   discard(staging);
   return artifact;
+}
+
+/**
+ * The installer of a Rust app: the app itself, built from its crate (`cargo`) with the tarve
+ * crate's installer feature and the setup manifest baked in (rust/tarve/src/installer), at
+ * `executable`, which names the installed file too (and, without `outDir`, the folder the setup
+ * goes to). That one executable is the setup (a copy, signed when asked, which signs the app it
+ * installs), what the other formats pack and the update artifact: an update built without the
+ * installer would leave Apps & features an entry that starts the app instead of removing it, so the
+ * crate must declare the installer, which then goes into every build of it (rust-build.ts). The
+ * Apps & features entry runs the installed copy with --tarve-uninstall.
+ */
+async function packageRustSetup(options: SetupPackageOptions, cargo: string): Promise<PackageArtifact> {
+  if (options.runtime !== undefined) throw new Error(`--runtime ${options.runtime}: a Rust app's installer is the app itself (the tarve crate's installer feature), with no JavaScript runtime.`);
+  const { buildRust, declaresInstaller } = await import("./rust-build");
+  if (!declaresInstaller(rustPackage(cargo))) {
+    throw new Error(`${cargo} has no [package.metadata.tarve.installer] table. A crate shipped as a setup builds the installer into every build, tarve build's too: an update built without it would leave installed copies unable to uninstall. Add these lines to it (an empty table takes the defaults):\n\n[package.metadata.tarve.installer]\n`);
+  }
+  const executable = resolve(options.executable);
+  const overrides = {
+    name: options.name, version: options.version, description: options.description, publisher: options.publisher,
+    copyright: options.copyright, icon: options.icon, appId: options.appId,
+  };
+  const metadata = resolveAppMetadata(cargo, overrides);
+  const arch = "x64";
+  const sign = resolveWindowsSign({ platform: "win32", arch }, { ...options, entrypoint: cargo });
+  // The wizard shows its own file's size as the space required: the manifest is inside that file.
+  const manifest = setupManifest(executable, metadata, { ...options, entrypoint: cargo }, [], 0);
+  const outDir = resolve(options.outDir ?? dirname(executable));
+  mkdirSync(outDir, { recursive: true });
+  const outfile = join(outDir, setupFileName(metadata, arch));
+  // Nothing is left under the release name unless the whole installer, signed when asked, is.
+  rmSync(outfile, { force: true });
+  const features = options.nativeFeatures;
+  const built = await (options.buildRust ?? buildRust)({
+    entrypoint: cargo, outfile: executable, target: "windows-x64",
+    nativeFeatures: typeof features === "string" || features === undefined ? features : features.join(","),
+    ...overrides, setup: manifest,
+  });
+  // A signed copy, as the other formats sign theirs: the built executable stays as it was.
+  const partial = `${outfile}.partial`;
+  try {
+    if (sign) writeFileSync(partial, signedWindowsBytes(readFileSync(built), basename(built), sign, options.signRunner));
+    else copyFileSync(built, partial);
+    moveOver(partial, outfile);
+  } catch (error) {
+    discardAfter(error, partial);
+  }
+  return {
+    format: "setup",
+    path: outfile,
+    note: `installs per user into %LOCALAPPDATA%\\Programs\\${manifest.directory}; silent: ${basename(outfile)} /S [--dir=…]; it is ${built} itself, the executable the other formats pack and the windows-x64 update artifact (so updated copies still uninstall); ${sign ? `signed with ${basename(sign.certificate)}` : "unsigned: set tarve.windows.sign (or --certificate) to sign it"}`,
+  };
 }

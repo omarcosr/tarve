@@ -7,9 +7,9 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 manifest="$root/native/Cargo.toml"
-cargo test --manifest-path "$manifest" --lib "$@" --no-run
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" --no-run
 # -noreset: otherwise Xvfb resets once a test's last connection closes, and drops the next test's
 # connection while it does.
 xvfb-run -a -s "-noreset -screen 0 640x480x24 -screen 1 640x480x24" \
-  cargo test --manifest-path "$manifest" --lib "$@" -- --ignored --test-threads=1 global_hotkeys::tests::x11_display
-cargo test --manifest-path "$manifest" --lib "$@" -- global_hotkeys::
+  cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- --ignored --test-threads=1 global_hotkeys::tests::x11_display
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- global_hotkeys::

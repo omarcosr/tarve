@@ -67,6 +67,48 @@ fn send_from_thread(hwnd: usize, message: u32, wparam: usize) -> std::thread::Jo
     std::thread::spawn(move || unsafe { SendMessageW(hwnd as HWND, message, wparam, 0) })
 }
 
+/// A Rust app's callback gets the records as typed events on the window's thread and answers a
+/// waiting message; the typed info is what JavaScript's JSON says.
+#[test]
+fn a_rust_callback_hears_typed_events_and_answers() {
+    let (sender, heard) = mpsc::channel::<(u32, u64, Vec<u8>, std::thread::ThreadId)>();
+    let id = open_rust(
+        options(serde_json::json!({
+            "messageOnly": true,
+            "waitReplies": [WM_APP + 7],
+            "replyTimeout": 5000,
+        })),
+        Arc::new(move |event| {
+            if let MessageWindowEvent::Message {
+                message,
+                sequence,
+                data,
+                ..
+            } = event
+            {
+                let thread = std::thread::current().id();
+                let _ = sender.send((message, sequence, data.to_vec(), thread));
+            }
+        }),
+    )
+    .unwrap();
+    let typed = info_typed(id).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&info(id).unwrap()).unwrap();
+    assert_eq!(json["hwnd"], typed.hwnd.to_string());
+    assert_eq!(json["threadId"], typed.thread_id);
+    assert_eq!(json["className"], typed.class_name.as_str());
+    assert_eq!(json["shellHook"], typed.shell_hook);
+    let answer = send_from_thread(typed.hwnd as usize, WM_APP + 7, 3);
+    let (message, sequence, data, thread) = heard.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(message, WM_APP + 7);
+    assert_ne!(sequence, 0, "its sender waits");
+    assert!(data.is_empty());
+    assert_ne!(thread, std::thread::current().id());
+    assert!(reply(id, sequence, 42));
+    assert_eq!(answer.join().unwrap(), 42);
+    assert!(close(id));
+}
+
 #[test]
 fn a_wait_for_javascript_still_answers_what_its_thread_sends_meanwhile() {
     let _turn = threadsafe::test_turn();

@@ -261,15 +261,21 @@ fn golden() -> Vec<(Frequent, Option<&'static str>)> {
     ]
 }
 
-fn event(frequent: &Frequent, window: Option<&str>) -> Event {
-    Event::Frequent(frequent.clone(), window.map(Arc::from))
+fn json(frequent: &Frequent, window: Option<&str>) -> Vec<u8> {
+    Event::Frequent(frequent.clone()).json_bytes(
+        Envelope {
+            window,
+            held_at: None,
+        },
+        false,
+    )
 }
 
 #[test]
 fn each_frequent_event_is_the_json_its_json_macro_was() {
     for (frequent, window) in golden() {
         assert_eq!(
-            String::from_utf8(event(&frequent, window).to_json()).unwrap(),
+            String::from_utf8(json(&frequent, window)).unwrap(),
             legacy(&frequent, window).to_string(),
         );
     }
@@ -277,18 +283,19 @@ fn each_frequent_event_is_the_json_its_json_macro_was() {
 
 #[test]
 fn a_frequent_event_held_for_the_app_is_its_json_with_the_hold() {
-    let (frequent, window) = golden().swap_remove(5);
-    let mut held = event(&frequent, window);
-    let object = held.as_object_mut().unwrap();
-    object.insert("held".into(), Value::Bool(true));
-    object.insert("heldAt".into(), json!(1_700_000_000_123_u64));
-    let mut expected = legacy(&frequent, window);
-    expected["held"] = json!(true);
-    expected["heldAt"] = json!(1_700_000_000_123_u64);
-    assert_eq!(
-        String::from_utf8(held.to_json()).unwrap(),
-        expected.to_string()
-    );
+    for (frequent, window) in [golden().swap_remove(5), golden().swap_remove(6)] {
+        let held = Event::Frequent(frequent.clone()).json_bytes(
+            Envelope {
+                window,
+                held_at: Some(1_700_000_000_123.5),
+            },
+            false,
+        );
+        let mut expected = legacy(&frequent, window);
+        expected["held"] = json!(true);
+        expected["heldAt"] = json!(1_700_000_000_123.5_f64);
+        assert_eq!(String::from_utf8(held).unwrap(), expected.to_string());
+    }
 }
 
 #[test]
@@ -340,7 +347,7 @@ fn the_golden_fixtures_are_what_native_writes() {
             records(
                 golden
                     .iter()
-                    .map(|(frequent, window)| event(frequent, *window).to_json()),
+                    .map(|(frequent, window)| json(frequent, *window)),
             ),
         ),
     ];

@@ -11,7 +11,6 @@ use crate::protocol::{Command, SystemMediaSession};
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::jdouble;
-use serde_json::Value;
 use std::sync::Mutex;
 use winit::event_loop::EventLoopProxy;
 
@@ -195,7 +194,7 @@ pub(crate) fn sync(playing: &[String], proxy: &EventLoopProxy<Command>) {
 
 /// A control from the notification, lock screen or a headset. With an app session the app
 /// handles it (`systemMedia` event); without one, play and pause act on the media here.
-pub(crate) fn action(media: &mut crate::media::Media, action: &str) -> Vec<Value> {
+pub(crate) fn action(media: &mut crate::media::Media, action: &str) -> Vec<crate::event::Event> {
     let mut state = state();
     if state.session.is_some() {
         return Vec::new();

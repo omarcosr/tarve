@@ -1,28 +1,24 @@
-//! A node's `scene3d` read into what the scene world applies. Absent or malformed values read
-//! as their defaults: the app's types check them before they are sent.
+//! A node's `scene3d` (`protocol::scene3d`) read into what the scene world applies. Absent or
+//! malformed values read as their defaults: the app's types check them before they are sent.
+use crate::protocol::scene3d::{self as app, Scene3d};
+pub(crate) use crate::protocol::scene3d::{Access, Address, Binding};
 use crate::protocol::{Node, NodeKind};
-use serde_json::Value;
 
 pub(crate) type Vec3 = [f32; 3];
 
 /// A colour in sRGB, straight alpha, 0..1.
 pub(crate) type Rgba = [f32; 4];
 
-fn number(value: &Value) -> Option<f32> {
-    value.as_f64().map(|n| n as f32).filter(|n| n.is_finite())
-}
+static UNSET: Scene3d = Scene3d::EMPTY;
 
-fn vec3(value: &Value) -> Option<Vec3> {
-    let array = value.as_array()?;
-    if array.len() != 3 {
-        return None;
-    }
-    Some([number(&array[0])?, number(&array[1])?, number(&array[2])?])
+/// What `node` set in `scene3d`.
+fn of(node: &Node) -> &Scene3d {
+    node.extra().scene3d.as_deref().unwrap_or(&UNSET)
 }
 
 /// A CSS colour (`#rrggbb`, `rgb()`, a name…) in sRGB.
-pub(crate) fn color(value: &Value) -> Option<Rgba> {
-    let text = value.as_str()?.trim();
+pub(crate) fn color(text: Option<&str>) -> Option<Rgba> {
+    let text = text?.trim();
     if text.eq_ignore_ascii_case("transparent") {
         return Some([0.0; 4]);
     }
@@ -92,16 +88,11 @@ pub(crate) struct Common {
 }
 
 impl Common {
-    fn read(value: &Value) -> Self {
-        let scale = match &value["scale"] {
-            Value::Number(_) => number(&value["scale"]).map(|s| [s; 3]),
-            other => vec3(other),
-        };
-        let transition = value["transition"].as_object().and_then(|transition| {
-            let ms = transition.get("duration").and_then(number)?;
-            (ms > 0.0).then(|| Transition {
-                seconds: ms / 1000.0,
-                easing: match transition.get("easing").and_then(Value::as_str) {
+    fn read(props: &Scene3d) -> Self {
+        let transition = props.transition.as_ref().and_then(|transition| {
+            (transition.duration > 0.0).then(|| Transition {
+                seconds: transition.duration / 1000.0,
+                easing: match transition.easing.as_deref() {
                     Some("linear") => Easing::Linear,
                     Some("ease-in") => Easing::EaseIn,
                     Some("ease-out") => Easing::EaseOut,
@@ -111,11 +102,15 @@ impl Common {
             })
         });
         Self {
-            position: vec3(&value["position"]).unwrap_or([0.0; 3]),
-            rotation: vec3(&value["rotation"]),
-            scale: scale.unwrap_or([1.0; 3]),
-            visible: value["visible"].as_bool().unwrap_or(true),
-            spin: vec3(&value["spin"]).unwrap_or([0.0; 3]),
+            position: props.position.unwrap_or([0.0; 3]),
+            rotation: props.rotation,
+            scale: match props.scale {
+                Some(app::Scale::Uniform(scale)) => [scale; 3],
+                Some(app::Scale::Axes(axes)) => axes,
+                None => [1.0; 3],
+            },
+            visible: props.visible.unwrap_or(true),
+            spin: props.spin.unwrap_or([0.0; 3]),
             transition,
         }
     }
@@ -132,23 +127,20 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    pub(crate) fn read(value: &Value) -> Self {
-        let ambient = value["ambient"].as_object().map(|ambient| {
+    pub(crate) fn read(props: Option<&Scene3d>) -> Self {
+        let props = props.unwrap_or(&UNSET);
+        let ambient = props.ambient.as_ref().map(|ambient| {
             (
-                ambient.get("color").and_then(color).unwrap_or([1.0; 4]),
-                ambient.get("intensity").and_then(number),
+                color(ambient.color.as_deref()).unwrap_or([1.0; 4]),
+                ambient.intensity,
             )
         });
         Self {
-            background: color(&value["background"]).unwrap_or([0.0; 4]),
+            background: color(props.background.as_deref()).unwrap_or([0.0; 4]),
             ambient,
-            msaa: if value["msaa"].as_u64() == Some(1) {
-                1
-            } else {
-                4
-            },
-            tonemapping: value["tonemapping"].as_bool().unwrap_or(true),
-            bloom: value["bloom"].as_bool().unwrap_or(false),
+            msaa: if props.msaa == Some(1) { 1 } else { 4 },
+            tonemapping: props.tonemapping.unwrap_or(true),
+            bloom: props.bloom.unwrap_or(false),
         }
     }
 }
@@ -200,36 +192,42 @@ pub(crate) enum Geometry {
 }
 
 impl Geometry {
-    fn read(value: &Value) -> Self {
-        let or = |key: &str, fallback: f32| number(&value[key]).unwrap_or(fallback);
-        match value["type"].as_str().unwrap_or("box") {
+    fn read(geometry: Option<&app::Geometry>) -> Self {
+        let or = |field: fn(&app::Geometry) -> Option<f32>, fallback: f32| {
+            geometry.and_then(field).unwrap_or(fallback)
+        };
+        let size = geometry.and_then(|geometry| geometry.size.as_deref());
+        match geometry
+            .and_then(|geometry| geometry.r#type.as_deref())
+            .unwrap_or("box")
+        {
             "sphere" => Self::Sphere {
-                radius: or("radius", 0.5),
-                segments: value["segments"]
-                    .as_u64()
+                radius: or(|geometry| geometry.radius, 0.5),
+                segments: geometry
+                    .and_then(|geometry| geometry.segments)
                     .map_or(32, |n| n.clamp(3, 512) as u32),
             },
             "plane" => Self::Plane {
-                size: value["size"]
-                    .as_array()
-                    .filter(|size| size.len() == 2)
-                    .and_then(|size| Some([number(&size[0])?, number(&size[1])?]))
+                size: size
+                    .and_then(|size| <[f32; 2]>::try_from(size).ok())
                     .unwrap_or([1.0, 1.0]),
             },
             "cylinder" => Self::Cylinder {
-                radius: or("radius", 0.5),
-                height: or("height", 1.0),
+                radius: or(|geometry| geometry.radius, 0.5),
+                height: or(|geometry| geometry.height, 1.0),
             },
             "torus" => Self::Torus {
-                radius: or("radius", 0.5),
-                tube: or("tube", 0.2),
+                radius: or(|geometry| geometry.radius, 0.5),
+                tube: or(|geometry| geometry.tube, 0.2),
             },
             "capsule" => Self::Capsule {
-                radius: or("radius", 0.5),
-                length: or("length", 1.0),
+                radius: or(|geometry| geometry.radius, 0.5),
+                length: or(|geometry| geometry.length, 1.0),
             },
             _ => Self::Box {
-                size: vec3(&value["size"]).unwrap_or([1.0; 3]),
+                size: size
+                    .and_then(|size| <[f32; 3]>::try_from(size).ok())
+                    .unwrap_or([1.0; 3]),
             },
         }
     }
@@ -267,93 +265,6 @@ pub(crate) enum Side {
     Double,
 }
 
-/// How a shader uses a resource it binds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Access {
-    /// A texture read through a sampler or `textureLoad`.
-    Sampled,
-    Read,
-    Write,
-    ReadWrite,
-}
-
-impl Access {
-    fn read(value: Option<&Value>, default: Self) -> Self {
-        match value.and_then(Value::as_str) {
-            Some("sampled") => Self::Sampled,
-            Some("read") => Self::Read,
-            Some("write") => Self::Write,
-            Some("read_write") => Self::ReadWrite,
-            _ => default,
-        }
-    }
-
-    pub(crate) fn writes(self) -> bool {
-        matches!(self, Self::Write | Self::ReadWrite)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Address {
-    Clamp,
-    Repeat,
-    Mirror,
-}
-
-/// One named binding of a shader: a `<buffer>`, a `<texture>` or a sampler.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Binding {
-    Buffer {
-        resource: String,
-        access: Access,
-        /// The WGSL type the shader sees it as.
-        wgsl: String,
-    },
-    Texture {
-        resource: String,
-        access: Access,
-    },
-    Sampler {
-        linear: bool,
-        address: Address,
-    },
-}
-
-impl Binding {
-    fn read(value: &Value) -> Option<Self> {
-        let value = value.as_object()?;
-        if let Some(resource) = value.get("buffer").and_then(Value::as_str) {
-            return Some(Self::Buffer {
-                resource: resource.to_string(),
-                access: match Access::read(value.get("access"), Access::Read) {
-                    Access::Sampled | Access::Read => Access::Read,
-                    _ => Access::ReadWrite,
-                },
-                wgsl: value
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("array<f32>")
-                    .to_string(),
-            });
-        }
-        if let Some(resource) = value.get("texture").and_then(Value::as_str) {
-            return Some(Self::Texture {
-                resource: resource.to_string(),
-                access: Access::read(value.get("access"), Access::Sampled),
-            });
-        }
-        let filter = value.get("sampler").and_then(Value::as_str)?;
-        Some(Self::Sampler {
-            linear: filter != "nearest",
-            address: match value.get("address").and_then(Value::as_str) {
-                Some("repeat") => Address::Repeat,
-                Some("mirror") => Address::Mirror,
-                _ => Address::Clamp,
-            },
-        })
-    }
-}
-
 /// A shader's bindings by WGSL name, and its uniform block: 1 to 4 numbers each (`f32`,
 /// `vec2/3/4<f32>`) or 16 (`mat4x4<f32>`, column by column).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -363,34 +274,16 @@ pub(crate) struct Bindings {
 }
 
 impl Bindings {
-    fn read(value: &Value) -> Self {
-        let resources = value["bindings"]
-            .as_object()
-            .map_or_else(Vec::new, |bindings| {
-                bindings
-                    .iter()
-                    .filter_map(|(name, binding)| Some((name.clone(), Binding::read(binding)?)))
-                    .collect()
-            });
-        let uniforms = value["uniforms"]
-            .as_object()
-            .map_or_else(Vec::new, |uniforms| {
-                uniforms
-                    .iter()
-                    .filter_map(|(name, value)| {
-                        let values: Vec<f32> = match value {
-                            Value::Array(items) => {
-                                items.iter().map(number).collect::<Option<_>>()?
-                            }
-                            other => vec![number(other)?],
-                        };
-                        matches!(values.len(), 1..=4 | 16).then(|| (name.clone(), values))
-                    })
-                    .collect()
-            });
+    fn of(bindings: &app::Bindings, uniforms: &app::Uniforms) -> Self {
         Self {
-            resources,
-            uniforms,
+            resources: bindings
+                .iter()
+                .map(|(name, binding)| (name.clone(), binding.clone()))
+                .collect(),
+            uniforms: uniforms
+                .iter()
+                .map(|(name, values)| (name.clone(), values.clone()))
+                .collect(),
         }
     }
 
@@ -417,14 +310,16 @@ pub(crate) struct Shader {
 }
 
 impl Shader {
-    fn read(value: &Value) -> Option<Self> {
-        let code = value["code"].as_str()?.to_string();
-        Some(Self {
-            code,
-            fragment: value["fragment"].as_str().unwrap_or("fragment").to_string(),
-            vertex: value["vertex"].as_str().map(str::to_string),
-            bindings: Bindings::read(value),
-        })
+    fn of(shader: &app::Shader) -> Self {
+        Self {
+            code: shader.code.clone(),
+            fragment: shader
+                .fragment
+                .clone()
+                .unwrap_or_else(|| "fragment".to_string()),
+            vertex: shader.vertex.clone(),
+            bindings: Bindings::of(&shader.bindings, &shader.uniforms),
+        }
     }
 
     pub(crate) fn same_layout(&self, other: &Self) -> bool {
@@ -445,27 +340,12 @@ pub(crate) struct Compute {
 }
 
 pub(crate) fn compute(node: &Node) -> Compute {
-    let value = &node.extra().scene3d;
-    let count = |value: &Value| {
-        value
-            .as_u64()
-            .map_or(1, |n| n.min(u64::from(u32::MAX)) as u32)
-    };
-    let workgroups = match &value["workgroups"] {
-        Value::Array(counts) => {
-            let mut workgroups = [1; 3];
-            for (slot, value) in workgroups.iter_mut().zip(counts) {
-                *slot = count(value);
-            }
-            workgroups
-        }
-        other => [count(other), 1, 1],
-    };
+    let props = of(node);
     Compute {
-        code: value["code"].as_str().unwrap_or_default().to_string(),
-        entry: value["entry"].as_str().unwrap_or("main").to_string(),
-        workgroups,
-        bindings: Bindings::read(value),
+        code: props.code.clone().unwrap_or_default(),
+        entry: props.entry.clone().unwrap_or_else(|| "main".to_string()),
+        workgroups: props.workgroups.unwrap_or([1; 3]),
+        bindings: Bindings::of(&props.bindings, &props.uniforms),
     }
 }
 
@@ -509,34 +389,22 @@ pub(crate) enum Resource {
 
 /// A `<buffer>` or `<texture>` node's name and description; `None` without a name.
 pub(crate) fn resource(node: &Node) -> Option<(String, Resource)> {
-    let value = &node.extra().scene3d;
-    let name = value["name"].as_str().filter(|name| !name.is_empty())?;
+    let props = of(node);
+    let name = props.name.as_deref().filter(|name| !name.is_empty())?;
     let resource = match node.kind {
-        NodeKind::Buffer => {
-            let kind = value["dataType"].as_str();
-            let data = value["data"].as_array().map(|values| {
-                let mut bytes = Vec::with_capacity(values.len() * 4);
-                for value in values {
-                    bytes.extend_from_slice(&match kind {
-                        Some("u32") => (value.as_u64().unwrap_or(0) as u32).to_le_bytes(),
-                        Some("i32") => (value.as_i64().unwrap_or(0) as i32).to_le_bytes(),
-                        _ => number(value).unwrap_or(0.0).to_le_bytes(),
-                    });
-                }
-                bytes
-            });
-            Resource::Buffer {
-                size: value["size"].as_u64().unwrap_or(0),
-                data,
-            }
-        }
+        NodeKind::Buffer => Resource::Buffer {
+            size: match props.size {
+                Some(app::Size::Bytes(size)) => size,
+                _ => 0,
+            },
+            data: props.data.as_ref().map(app::BufferData::bytes),
+        },
         NodeKind::Texture => {
-            let size: Vec<u32> = value["size"].as_array().map_or_else(Vec::new, |size| {
-                size.iter()
-                    .map(|n| n.as_u64().unwrap_or(1).clamp(1, u64::from(u32::MAX)) as u32)
-                    .collect()
-            });
-            let three_d = value["dimension"].as_str() == Some("3d") || size.len() == 3;
+            let size: &[u32] = match &props.size {
+                Some(app::Size::Texels(size)) => size,
+                _ => &[],
+            };
+            let three_d = props.dimension.as_deref() == Some("3d") || size.len() == 3;
             Resource::Texture {
                 size: [
                     size.first().copied().unwrap_or(1),
@@ -548,7 +416,7 @@ pub(crate) fn resource(node: &Node) -> Option<(String, Resource)> {
                     },
                 ],
                 three_d,
-                format: match value["format"].as_str() {
+                format: match props.format.as_deref() {
                     Some("rgba8unorm") => Format::Rgba8Unorm,
                     Some("rgba32float") => Format::Rgba32Float,
                     Some("r32float") => Format::R32Float,
@@ -579,33 +447,33 @@ pub(crate) struct Material {
 }
 
 impl Material {
-    fn read(value: &Value) -> Self {
+    fn read(material: Option<&app::Material>) -> Self {
+        let unset = app::Material::default();
+        let material = material.unwrap_or(&unset);
         Self {
-            color: color(&value["color"]).unwrap_or([1.0; 4]),
-            metallic: number(&value["metallic"]).unwrap_or(0.0).clamp(0.0, 1.0),
-            roughness: number(&value["roughness"]).unwrap_or(0.5).clamp(0.0, 1.0),
-            emissive: color(&value["emissive"]).unwrap_or([0.0, 0.0, 0.0, 1.0]),
-            emissive_intensity: number(&value["emissiveIntensity"]).unwrap_or(1.0),
-            opacity: number(&value["opacity"]).unwrap_or(1.0).clamp(0.0, 1.0),
-            unlit: value["unlit"].as_bool().unwrap_or(false),
-            texture: value["texture"]
-                .as_str()
+            color: color(material.color.as_deref()).unwrap_or([1.0; 4]),
+            metallic: material.metallic.unwrap_or(0.0).clamp(0.0, 1.0),
+            roughness: material.roughness.unwrap_or(0.5).clamp(0.0, 1.0),
+            emissive: color(material.emissive.as_deref()).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+            emissive_intensity: material.emissive_intensity.unwrap_or(1.0),
+            opacity: material.opacity.unwrap_or(1.0).clamp(0.0, 1.0),
+            unlit: material.unlit.unwrap_or(false),
+            texture: material
+                .texture
+                .as_deref()
                 .filter(|path| !path.is_empty())
                 .map(str::to_string),
-            blend: match value["blend"].as_str() {
+            blend: match material.blend.as_deref() {
                 Some("alpha") => Blend::Alpha,
                 Some("additive") => Blend::Additive,
                 _ => Blend::Normal,
             },
-            side: match value["side"].as_str() {
+            side: match material.side.as_deref() {
                 Some("back") => Side::Back,
                 Some("double") => Side::Double,
                 _ => Side::Front,
             },
-            shader: value["shader"]
-                .is_object()
-                .then(|| Shader::read(&value["shader"]))
-                .flatten(),
+            shader: material.shader.as_ref().map(Shader::of),
         }
     }
 }
@@ -625,15 +493,22 @@ pub(crate) struct Animation {
 }
 
 impl Animation {
-    fn read(value: &Value) -> Self {
+    fn read(animation: Option<&app::Animation>) -> Self {
         Self {
-            clip: match &value["clip"] {
-                Value::String(name) => Clip::Name(name.clone()),
-                other => Clip::Index(other.as_u64().unwrap_or(0) as usize),
+            clip: match animation.and_then(|animation| animation.clip.as_ref()) {
+                Some(app::Clip::Name(name)) => Clip::Name(name.clone()),
+                Some(app::Clip::Index(index)) => Clip::Index(*index as usize),
+                None => Clip::Index(0),
             },
-            looped: value["loop"].as_bool().unwrap_or(true),
-            speed: number(&value["speed"]).unwrap_or(1.0),
-            playing: value["playing"].as_bool().unwrap_or(true),
+            looped: animation
+                .and_then(|animation| animation.r#loop)
+                .unwrap_or(true),
+            speed: animation
+                .and_then(|animation| animation.speed)
+                .unwrap_or(1.0),
+            playing: animation
+                .and_then(|animation| animation.playing)
+                .unwrap_or(true),
         }
     }
 }
@@ -678,99 +553,78 @@ pub(crate) struct Entity {
 
 /// An entity node's properties; `None` for a node no scene holds as an entity.
 pub(crate) fn entity(node: &Node) -> Option<Entity> {
-    let value = &node.extra().scene3d;
+    let props = of(node);
+    let name = |name: &Option<String>| {
+        name.as_deref()
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    };
     let kind = match node.kind {
         NodeKind::Group => Kind::Group,
-        NodeKind::Camera => Kind::Camera(camera(value)),
+        NodeKind::Camera => Kind::Camera(camera(props)),
         NodeKind::Light => Kind::Light(Light {
-            kind: match value["type"].as_str() {
+            kind: match props.r#type.as_deref() {
                 Some("point") => LightType::Point,
                 Some("spot") => LightType::Spot,
                 _ => LightType::Directional,
             },
-            color: color(&value["color"]).unwrap_or([1.0; 4]),
-            intensity: number(&value["intensity"]),
-            range: number(&value["range"]),
-            angle: number(&value["angle"]),
-            shadows: value["shadows"].as_bool().unwrap_or(false),
+            color: color(props.color.as_deref()).unwrap_or([1.0; 4]),
+            intensity: props.intensity,
+            range: props.range,
+            angle: props.angle,
+            shadows: props.shadows.unwrap_or(false),
         }),
         NodeKind::Mesh => Kind::Mesh(
-            Geometry::read(&value["geometry"]),
-            Material::read(&value["material"]),
+            Geometry::read(props.geometry.as_deref()),
+            Material::read(props.material.as_deref()),
         ),
         NodeKind::Model => Kind::Model {
-            src: node.extra().src.clone(),
-            animation: Animation::read(&value["animation"]),
-            material: value["material"]
-                .is_object()
-                .then(|| Material::read(&value["material"])),
-            vertices: value["vertices"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .map(str::to_string),
-            indices: value["indices"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .map(str::to_string),
+            src: node.extra().src.as_str().to_owned(),
+            animation: Animation::read(props.animation.as_deref()),
+            material: props
+                .material
+                .as_deref()
+                .map(|material| Material::read(Some(material))),
+            vertices: name(&props.vertices),
+            indices: name(&props.indices),
         },
         NodeKind::Instances => Kind::Instances {
-            geometry: Geometry::read(&value["geometry"]),
-            material: Material::read(&value["material"]),
-            billboard: value["billboard"].as_bool().unwrap_or(false),
+            geometry: Geometry::read(props.geometry.as_deref()),
+            material: Material::read(props.material.as_deref()),
+            billboard: props.billboard.unwrap_or(false),
         },
         _ => return None,
     };
     Some(Entity {
-        common: Common::read(value),
+        common: Common::read(props),
         kind,
     })
 }
 
-fn camera(value: &Value) -> Camera {
-    let orbit = match &value["orbit"] {
-        Value::Bool(true) => Some(Orbit {
-            target: None,
-            min_distance: 0.0,
-            max_distance: f32::INFINITY,
-            auto_rotate: 0.0,
-        }),
-        Value::Object(orbit) => {
-            let get = |key: &str| orbit.get(key).and_then(number);
-            Some(Orbit {
-                target: orbit.get("target").and_then(vec3),
-                min_distance: get("minDistance").unwrap_or(0.0).max(0.0),
-                max_distance: get("maxDistance").unwrap_or(f32::INFINITY),
-                auto_rotate: get("autoRotate").unwrap_or(0.0),
-            })
-        }
-        _ => None,
-    };
+fn camera(props: &Scene3d) -> Camera {
+    let orbit = props.orbit.as_ref().map(|orbit| Orbit {
+        target: orbit.target,
+        min_distance: orbit.min_distance.unwrap_or(0.0).max(0.0),
+        max_distance: orbit.max_distance.unwrap_or(f32::INFINITY),
+        auto_rotate: orbit.auto_rotate.unwrap_or(0.0),
+    });
     Camera {
-        orthographic: value["projection"].as_str() == Some("orthographic"),
-        fov_degrees: number(&value["fov"]).unwrap_or(50.0).clamp(1.0, 179.0),
-        near: number(&value["near"]).filter(|near| *near > 0.0),
-        far: number(&value["far"]).filter(|far| *far > 0.0),
-        look_at: vec3(&value["lookAt"]),
+        orthographic: props.projection.as_deref() == Some("orthographic"),
+        fov_degrees: props.fov.unwrap_or(50.0).clamp(1.0, 179.0),
+        near: props.near.filter(|near| *near > 0.0),
+        far: props.far.filter(|far| *far > 0.0),
+        look_at: props.look_at,
         orbit,
     }
+}
+
+/// `<instances>`' numbers as sent, 7 a copy (`instances`).
+pub(crate) fn copies(node: &Node) -> Option<&[f32]> {
+    node.extra().scene3d.as_deref()?.instances.as_deref()
 }
 
 /// `<instances>`' copies: position, Euler rotation (XYZ) and uniform scale, 7 numbers each. A
 /// trailing partial copy is left out.
 pub(crate) fn instances(node: &Node) -> Vec<[f32; 7]> {
-    let Some(values) = node.extra().scene3d["instances"].as_array() else {
-        return Vec::new();
-    };
-    values
-        .as_chunks::<7>()
-        .0
-        .iter()
-        .map(|chunk| {
-            let mut copy = [0.0; 7];
-            for (slot, value) in copy.iter_mut().zip(chunk) {
-                *slot = number(value).unwrap_or(0.0);
-            }
-            copy
-        })
-        .collect()
+    copies(node).map_or_else(Vec::new, |values| values.as_chunks::<7>().0.to_vec())
 }

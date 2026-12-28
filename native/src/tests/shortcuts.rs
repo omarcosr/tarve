@@ -49,6 +49,7 @@ fn press_altgr(
         || latin_layout,
     );
     app_shortcut(tree, &key, modifiers)
+        .map(|shortcut| serde_json::from_slice(&Event::Shortcut(shortcut).to_json()).unwrap())
 }
 
 /// The event's shortcut and fallback names.

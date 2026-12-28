@@ -21,9 +21,12 @@ use windows as platform;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::is_intl_change;
 
+use crate::event::{
+    BatteryState, Event, LocaleState, MemoryPressure, NetworkState, PowerState, RequestAnswer,
+    StartAtLoginAnswer,
+};
 use crate::protocol::requests;
 use crate::runtime::EventSink;
-use serde_json::{Value, json};
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -92,63 +95,161 @@ pub(crate) struct Locale {
     pub(crate) currency_symbol: String,
 }
 
-fn unsupported_event(kind: &str, error: String) -> Value {
-    json!({"type": kind, "supported": false, "error": error})
-}
-
 /// A `power` event: `on_battery` (None where unknown), and `event` for a suspend or a resume.
-pub(crate) fn power_event(reading: Result<Option<bool>, String>, event: Option<&str>) -> Value {
-    let mut value = match reading {
-        Ok(on_battery) => json!({"type": "power", "supported": true, "onBattery": on_battery}),
-        Err(error) => unsupported_event("power", error),
+pub(crate) fn power_event(reading: Result<Option<bool>, String>, event: Option<&str>) -> Event {
+    let (supported, on_battery, error) = match reading {
+        Ok(on_battery) => (true, Some(on_battery), None),
+        Err(error) => (false, None, Some(error)),
     };
-    if let Some(event) = event {
-        value["event"] = json!(event);
-    }
-    value
+    Event::Power(PowerState {
+        error,
+        event: event.map(str::to_string),
+        on_battery,
+        request_id: None,
+        supported,
+    })
 }
 
-pub(crate) fn battery_event(reading: Result<Battery, String>) -> Value {
-    match reading {
-        Ok(battery) => json!({
-            "type": "battery", "supported": true, "present": battery.present,
-            "level": battery.level, "charging": battery.charging,
-            "chargingTime": battery.charging_time, "dischargingTime": battery.discharging_time,
-        }),
-        Err(error) => unsupported_event("battery", error),
+/// A number JSON can hold: JSON has `null` for the others, and so does this.
+fn finite(value: Option<f64>) -> Option<f64> {
+    value.filter(|value| value.is_finite())
+}
+
+pub(crate) fn battery_event(reading: Result<Battery, String>) -> Event {
+    Event::Battery(match reading {
+        Ok(battery) => BatteryState {
+            charging: Some(battery.charging),
+            charging_time: Some(finite(battery.charging_time)),
+            discharging_time: Some(finite(battery.discharging_time)),
+            error: None,
+            level: Some(finite(battery.level)),
+            present: Some(battery.present),
+            request_id: None,
+            supported: true,
+        },
+        Err(error) => BatteryState {
+            charging: None,
+            charging_time: None,
+            discharging_time: None,
+            error: Some(error),
+            level: None,
+            present: None,
+            request_id: None,
+            supported: false,
+        },
+    })
+}
+
+pub(crate) fn network_event(reading: Result<Network, String>) -> Event {
+    Event::Network(match reading {
+        Ok(network) => NetworkState {
+            error: None,
+            metered: Some(network.metered),
+            online: Some(network.online),
+            request_id: None,
+            supported: true,
+        },
+        Err(error) => NetworkState {
+            error: Some(error),
+            metered: None,
+            online: None,
+            request_id: None,
+            supported: false,
+        },
+    })
+}
+
+pub(crate) fn memory_event(reading: Result<bool, String>) -> Event {
+    let (supported, low, error) = match reading {
+        Ok(low) => (true, low, None),
+        Err(error) => (false, false, Some(error)),
+    };
+    Event::MemoryPressure(MemoryPressure {
+        error,
+        low,
+        request_id: None,
+        supported,
+    })
+}
+
+pub(crate) fn locale_event(reading: Result<Locale, String>) -> Event {
+    Event::Locale(Box::new(match reading {
+        Ok(locale) => LocaleState {
+            currency: Some(locale.currency),
+            currency_symbol: Some(locale.currency_symbol),
+            decimal_separator: Some(locale.decimal_separator),
+            error: None,
+            first_day_of_week: Some(locale.first_day_of_week),
+            format_locale: Some(locale.format_locale),
+            group_separator: Some(locale.group_separator),
+            hour12: Some(locale.hour12),
+            languages: Some(locale.languages),
+            long_date: Some(locale.long_date),
+            long_time: Some(locale.long_time),
+            region: Some(locale.region),
+            request_id: None,
+            short_date: Some(locale.short_date),
+            short_time: Some(locale.short_time),
+            supported: true,
+        },
+        Err(error) => LocaleState {
+            currency: None,
+            currency_symbol: None,
+            decimal_separator: None,
+            error: Some(error),
+            first_day_of_week: None,
+            format_locale: None,
+            group_separator: None,
+            hour12: None,
+            languages: None,
+            long_date: None,
+            long_time: None,
+            region: None,
+            request_id: None,
+            short_date: None,
+            short_time: None,
+            supported: false,
+        },
+    }))
+}
+
+/// Whether two readings of a topic are the same state.
+fn same_state(last: &Event, now: &Event) -> bool {
+    match (last, now) {
+        (Event::Power(last), Event::Power(now)) => last == now,
+        (Event::Battery(last), Event::Battery(now)) => last == now,
+        (Event::Network(last), Event::Network(now)) => last == now,
+        (Event::MemoryPressure(last), Event::MemoryPressure(now)) => last == now,
+        (Event::Locale(last), Event::Locale(now)) => last == now,
+        _ => false,
     }
 }
 
-pub(crate) fn network_event(reading: Result<Network, String>) -> Value {
-    match reading {
-        Ok(network) => json!({
-            "type": "network", "supported": true, "online": network.online, "metered": network.metered,
-        }),
-        Err(error) => unsupported_event("network", error),
-    }
-}
-
-pub(crate) fn memory_event(reading: Result<bool, String>) -> Value {
-    match reading {
-        Ok(low) => json!({"type": "memoryPressure", "supported": true, "low": low}),
-        Err(error) => {
-            json!({"type": "memoryPressure", "supported": false, "low": false, "error": error})
+/// `event`, a topic's state, as the answer to `request_id`.
+fn answering(event: Event, request_id: String) -> Event {
+    let id = Some(request_id);
+    match event {
+        Event::Power(mut state) => {
+            state.request_id = id;
+            Event::Power(state)
         }
-    }
-}
-
-pub(crate) fn locale_event(reading: Result<Locale, String>) -> Value {
-    match reading {
-        Ok(locale) => json!({
-            "type": "locale", "supported": true, "languages": locale.languages,
-            "formatLocale": locale.format_locale, "region": locale.region,
-            "shortDate": locale.short_date, "longDate": locale.long_date,
-            "shortTime": locale.short_time, "longTime": locale.long_time,
-            "hour12": locale.hour12, "firstDayOfWeek": locale.first_day_of_week,
-            "decimalSeparator": locale.decimal_separator, "groupSeparator": locale.group_separator,
-            "currency": locale.currency, "currencySymbol": locale.currency_symbol,
-        }),
-        Err(error) => unsupported_event("locale", error),
+        Event::Battery(mut state) => {
+            state.request_id = id;
+            Event::Battery(state)
+        }
+        Event::Network(mut state) => {
+            state.request_id = id;
+            Event::Network(state)
+        }
+        Event::MemoryPressure(mut state) => {
+            state.request_id = id;
+            Event::MemoryPressure(state)
+        }
+        Event::Locale(mut state) => {
+            state.request_id = id;
+            Event::Locale(state)
+        }
+        other => other,
     }
 }
 
@@ -232,7 +333,7 @@ pub(crate) fn network_from_windows(level: Option<i32>, cost: Option<i32>) -> Net
 #[derive(Clone)]
 pub(crate) struct Reporter {
     sink: EventSink,
-    last: Arc<Mutex<Option<Value>>>,
+    last: Arc<Mutex<Option<Event>>>,
 }
 
 impl Reporter {
@@ -249,25 +350,25 @@ impl Reporter {
         clippy::significant_drop_tightening,
         reason = "pushed under the lock: two changes' events go out in the order they were read"
     )]
-    pub(crate) fn update(&self, read: impl FnOnce() -> Value) {
+    pub(crate) fn update(&self, read: impl FnOnce() -> Event) {
         let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
-        let value = read();
-        if last.as_ref() != Some(&value) {
-            *last = Some(value.clone());
-            self.sink.push(value);
+        let event = read();
+        if !last.as_ref().is_some_and(|last| same_state(last, &event)) {
+            *last = Some(event.clone());
+            self.sink.push(event);
         }
     }
 
     /// An event that is no state (a suspend, a resume): always pushed.
-    pub(crate) fn push(&self, value: Value) {
-        self.sink.push(value);
+    pub(crate) fn push(&self, event: Event) {
+        self.sink.push(event);
     }
 
     /// An event the app should see before the system goes on (a suspend): pushed, then waits
     /// until the app took it, at most `bound`. True when it did.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn push_and_wait_taken(&self, value: Value, bound: std::time::Duration) -> bool {
-        self.sink.push_and_wait_taken(value, bound)
+    pub(crate) fn push_and_wait_taken(&self, event: Event, bound: std::time::Duration) -> bool {
+        self.sink.push_and_wait_taken(event, bound)
     }
 }
 
@@ -383,7 +484,7 @@ impl SystemState {
 
     /// One topic's state, read off the windows' thread and answered with `request_id`.
     pub(crate) fn state(&self, request: requests::SystemState, events: &EventSink) {
-        let read: fn() -> Value = match request.topic.as_str() {
+        let read: fn() -> Event = match request.topic.as_str() {
             "power" => || power_event(platform::power(), None),
             "battery" => || battery_event(platform::battery()),
             "network" => || network_event(platform::network()),
@@ -396,11 +497,7 @@ impl SystemState {
             }
         };
         let events = events.clone();
-        answer_off_thread(move || {
-            let mut answer = read();
-            answer["requestId"] = json!(request.request_id);
-            events.push(answer);
-        });
+        answer_off_thread(move || events.push(answering(read(), request.request_id)));
     }
 
     pub(crate) fn keep_awake(&mut self, request: requests::KeepAwake, events: &EventSink) {
@@ -409,12 +506,15 @@ impl SystemState {
         self.keep_awake.set(
             &request,
             Box::new(move |result: Result<(), (bool, String)>| {
-                let mut answer = json!({"type": "keepAwake", "requestId": id, "supported": true});
-                if let Err((supported, error)) = result {
-                    answer["supported"] = json!(supported);
-                    answer["error"] = json!(error);
-                }
-                events.push(answer);
+                let (supported, error) = match result {
+                    Ok(()) => (true, None),
+                    Err((supported, error)) => (supported, Some(error)),
+                };
+                events.push(Event::KeepAwake(RequestAnswer {
+                    error,
+                    request_id: id,
+                    supported,
+                }));
             }),
         );
     }
@@ -449,19 +549,16 @@ fn answer_off_thread(work: impl FnOnce() + Send + 'static) {
 pub(crate) fn start_at_login(request: requests::StartAtLogin, events: &EventSink) {
     let events = events.clone();
     answer_off_thread(move || {
-        let mut answer = json!({"type": "startAtLogin", "requestId": request.request_id});
-        match platform::start_at_login(&request) {
-            Ok(enabled) => {
-                answer["supported"] = json!(true);
-                answer["enabled"] = json!(enabled);
-            }
-            Err(failure) => {
-                answer["supported"] = json!(failure.supported);
-                answer["enabled"] = json!(failure.enabled);
-                answer["error"] = json!(failure.error);
-            }
-        }
-        events.push(answer);
+        let (supported, enabled, error) = match platform::start_at_login(&request) {
+            Ok(enabled) => (true, enabled, None),
+            Err(failure) => (failure.supported, failure.enabled, Some(failure.error)),
+        };
+        events.push(Event::StartAtLogin(StartAtLoginAnswer {
+            enabled,
+            error,
+            request_id: request.request_id,
+            supported,
+        }));
     });
 }
 

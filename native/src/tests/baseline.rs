@@ -22,13 +22,13 @@ fn baselines(children: Vec<Node>) -> Vec<f64> {
         .map(|id| {
             let entry = &tree.entries[id.as_str()];
             let top = entry.rect.y0;
-            let padding = entry
-                .node
-                .style
-                .get("padding")
-                .and_then(|p| p.get("top"))
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0);
+            let padding = crate::protocol::StyleRead::at(
+                &entry.node.style,
+                crate::protocol::StyleKey::Padding,
+            )
+            .get("top")
+            .as_f64()
+            .unwrap_or(0.0);
             top + padding
                 + f64::from(
                     tree.text

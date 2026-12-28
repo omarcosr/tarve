@@ -5,7 +5,8 @@
 //! tree order.
 use super::Gpu;
 use super::props::{self, Access, Address, Binding, Format};
-use super::world::scene_event;
+use super::world::scene_error;
+use crate::event::Event;
 use crate::protocol::{Node, NodeKind};
 use bevy::asset::Assets;
 use bevy::ecs::entity::Entity;
@@ -17,7 +18,6 @@ use bevy::mesh::{Indices, Mesh, Mesh3d, PrimitiveTopology, VertexAttributeValues
 use bevy::tasks::{AsyncComputeTaskPool, Task};
 use bevy::time::Time;
 use bevy::transform::components::GlobalTransform;
-use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -58,8 +58,8 @@ fn timestamp_writes(
     })
 }
 
-fn error(id: &str, message: String) -> Value {
-    scene_event(id, "error", json!({ "message": message }))
+fn error(id: &str, message: String) -> Event {
+    scene_error(id, message)
 }
 
 /// What the scene's device can do with a texel format.
@@ -428,7 +428,7 @@ pub(crate) struct Writer {
 }
 
 /// Tells `message` to the model `id`, unless it is the one `told` last.
-fn tell(told: &mut Option<String>, id: &str, message: &str, events: &mut Vec<Value>) {
+fn tell(told: &mut Option<String>, id: &str, message: &str, events: &mut Vec<Event>) {
     if told.as_deref() != Some(message) {
         events.push(error(id, message.to_string()));
         *told = Some(message.to_string());
@@ -630,7 +630,7 @@ impl Work {
 
     /// Brings the resources, then the compute passes, up to date with the scene's `<buffer>`,
     /// `<texture>` and `<compute>` nodes (in tree order).
-    pub(crate) fn sync(&mut self, nodes: &[Arc<Node>], events: &mut Vec<Value>) -> Synced {
+    pub(crate) fn sync(&mut self, nodes: &[Arc<Node>], events: &mut Vec<Event>) -> Synced {
         if self.settled
             && nodes.len() == self.synced.len()
             && nodes
@@ -767,7 +767,7 @@ impl Work {
         node: &Arc<Node>,
         name: String,
         description: props::Resource,
-        events: &mut Vec<Value>,
+        events: &mut Vec<Event>,
     ) {
         if let Some(resource) = self.resources.get_mut(&name) {
             if Arc::ptr_eq(&resource.node, node) {
@@ -1148,7 +1148,7 @@ impl Work {
         node: &Arc<Node>,
         props: props::Compute,
         existing: Option<Compute>,
-        events: &mut Vec<Value>,
+        events: &mut Vec<Event>,
     ) -> Compute {
         let (key, told, uniforms, unresolved) = match existing {
             Some(existing) => {
@@ -1228,7 +1228,7 @@ impl Work {
         &mut self,
         node: &Arc<Node>,
         mut compute: Compute,
-        events: &mut Vec<Value>,
+        events: &mut Vec<Event>,
     ) -> Compute {
         let props = props::compute(node);
         if compute.failed
@@ -1503,7 +1503,7 @@ impl Work {
         id: &str,
         writer: &mut Writer,
         world: &World,
-        events: &mut Vec<Value>,
+        events: &mut Vec<Event>,
         owner: usize,
     ) -> Option<Dispatch> {
         if writer.count == 0 {
@@ -1653,7 +1653,7 @@ impl Work {
         &mut self,
         world: &World,
         writers: impl Iterator<Item = (&'a str, &'a mut Writer)>,
-        events: &mut Vec<Value>,
+        events: &mut Vec<Event>,
     ) {
         let mut batch = std::mem::take(&mut self.batch);
         let mut commands = std::mem::take(&mut self.commands);
@@ -1809,7 +1809,7 @@ impl Work {
         commands: &mut Vec<wgpu::CommandBuffer>,
         computes: &mut [Compute],
         models: &[&str],
-        events: &mut Vec<Value>,
+        events: &mut Vec<Event>,
     ) {
         if batch.is_empty() {
             return;

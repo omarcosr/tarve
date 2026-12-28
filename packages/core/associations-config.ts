@@ -1,8 +1,9 @@
 // The deep links and file types an app declares for its packages (`tarve package`,
 // `tarve build --target android`): package.json `tarve.protocols` / `tarve.fileTypes`
-// (and `tarve.apps["<entry>"]` for one entry of a multi-app package), plus CLI flags.
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+// (and `tarve.apps["<entry>"]` for one entry of a multi-app package; a Rust app's Cargo.toml
+// `[package.metadata.tarve]`), plus CLI flags.
+import { relative, resolve } from "node:path";
+import { appManifest } from "./app-manifest";
 import { fileTypeMime, normalizeExtension, normalizeScheme, type FileTypeAssociation } from "./src/associations";
 
 export type { FileTypeAssociation } from "./src/associations";
@@ -53,22 +54,19 @@ export function resolveAppAssociations(entrypoint: string, overrides: Partial<Ap
   const protocols: string[] = [];
   const fileTypes: FileTypeAssociation[] = [];
   let startAtLogin = overrides.startAtLogin === true;
-  for (let directory = dirname(entry); ; directory = dirname(directory)) {
-    const path = join(directory, "package.json");
-    if (existsSync(path)) {
-      const tarve = (JSON.parse(readFileSync(path, "utf8")) as { tarve?: Record<string, unknown> }).tarve;
-      const key = relative(directory, entry).replaceAll("\\", "/");
-      const apps = tarve?.apps as Record<string, Record<string, unknown>> | undefined;
-      const own = apps?.[key] ?? apps?.["./" + key];
-      protocols.push(...readProtocols(tarve?.protocols, "package.json tarve.protocols"), ...readProtocols(own?.protocols, `package.json tarve.apps["${key}"].protocols`));
-      fileTypes.push(...readTypes(tarve?.fileTypes, "package.json tarve.fileTypes", directory), ...readTypes(own?.fileTypes, `package.json tarve.apps["${key}"].fileTypes`, directory));
-      for (const [where, value] of [["tarve.startAtLogin", tarve?.startAtLogin], [`tarve.apps["${key}"].startAtLogin`, own?.startAtLogin]] as const) {
-        if (value !== undefined && typeof value !== "boolean") throw new TypeError(`package.json ${where} must be true or false`);
-      }
-      startAtLogin ||= (own?.startAtLogin ?? tarve?.startAtLogin) === true;
-      break;
+  const found = appManifest(entry);
+  if (found) {
+    const { root: directory, source } = found;
+    const tarve = found.manifest.tarve as Record<string, unknown> | undefined;
+    const key = relative(directory, entry).replaceAll("\\", "/");
+    const apps = tarve?.apps as Record<string, Record<string, unknown>> | undefined;
+    const own = apps?.[key] ?? apps?.["./" + key];
+    protocols.push(...readProtocols(tarve?.protocols, `${source} tarve.protocols`), ...readProtocols(own?.protocols, `${source} tarve.apps["${key}"].protocols`));
+    fileTypes.push(...readTypes(tarve?.fileTypes, `${source} tarve.fileTypes`, directory), ...readTypes(own?.fileTypes, `${source} tarve.apps["${key}"].fileTypes`, directory));
+    for (const [where, value] of [["tarve.startAtLogin", tarve?.startAtLogin], [`tarve.apps["${key}"].startAtLogin`, own?.startAtLogin]] as const) {
+      if (value !== undefined && typeof value !== "boolean") throw new TypeError(`${source} ${where} must be true or false`);
     }
-    if (dirname(directory) === directory) break;
+    startAtLogin ||= (own?.startAtLogin ?? tarve?.startAtLogin) === true;
   }
   protocols.push(...(overrides.protocols ?? []).map(normalizeScheme));
   fileTypes.push(...readTypes(overrides.fileTypes ?? [], "fileTypes", process.cwd()));

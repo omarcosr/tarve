@@ -5,23 +5,24 @@
 //! and `tarve_media_sessions_watch` (bridge/entry_points/media_sessions.rs) as
 //! `systemMediaSessions()`, `controlSystemMediaSession()` and `onSystemMediaSessionsChange()`.
 use serde::Serialize;
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 mod mpris;
 
 /// One app's media session, as `ExternalMediaSession` in packages/core/src/media-sessions.ts.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ExternalMediaSession {
+pub struct ExternalMediaSession {
     pub app_id: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
-    /// The thumbnail's bytes (PNG or JPEG as the app published it), base64.
+    /// The thumbnail (PNG or JPEG as the app published it); base64 text in JSON.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub artwork: Option<String>,
+    pub artwork: Option<MediaArtwork>,
     pub playing: bool,
     /// Seconds from the start of the track.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -33,9 +34,53 @@ pub(crate) struct ExternalMediaSession {
     pub current: bool,
 }
 
+/// A media session's thumbnail: its bytes for a Rust app; for JavaScript the base64 text it gets,
+/// made once when the thumbnail is read rather than on every list.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux")),
+    allow(dead_code, reason = "read on Windows and Linux")
+)]
+pub enum MediaArtwork {
+    Bytes(Vec<u8>),
+    Base64(String),
+}
+
+impl Serialize for MediaArtwork {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        match self {
+            Self::Bytes(bytes) => {
+                serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+            }
+            Self::Base64(text) => serializer.serialize_str(text),
+        }
+    }
+}
+
+/// Which [`MediaArtwork`] a read makes: bytes for a Rust app, base64 for JavaScript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArtworkForm {
+    Bytes,
+    Base64,
+}
+
+impl ArtworkForm {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn of(self, bytes: Vec<u8>) -> MediaArtwork {
+        use base64::Engine as _;
+        match self {
+            Self::Bytes => MediaArtwork::Bytes(bytes),
+            Self::Base64 => {
+                MediaArtwork::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+            }
+        }
+    }
+}
+
 /// What `controlSystemMediaSession` asks of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MediaAction {
+pub enum MediaAction {
     Play,
     Pause,
     Toggle,
@@ -57,18 +102,43 @@ impl MediaAction {
     }
 }
 
+/// Who a watch tells of each change, with the list's version.
+#[derive(Clone)]
+pub(crate) enum Listener {
+    /// A C function taking a u64 (a threadsafe callback): JavaScript's, which reads the list as
+    /// JSON ([`sessions_json`]).
+    Ffi(u64),
+    /// A Rust app's, which reads it typed ([`sessions_shared`]).
+    Rust(Arc<dyn Fn(u64) + Send + Sync>),
+}
+
+impl Listener {
+    /// The artwork its reader takes.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn artwork_form(&self) -> ArtworkForm {
+        match self {
+            Self::Ffi(_) => ArtworkForm::Base64,
+            Self::Rust(_) => ArtworkForm::Bytes,
+        }
+    }
+}
+
 /// The largest thumbnail read; a bigger one is left out.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 const MAX_ARTWORK_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Every app's media session, the current one marked. Empty off Windows and Linux.
-pub(crate) fn sessions() -> Result<Vec<ExternalMediaSession>, String> {
+/// Every app's media session, the current one marked, artwork in `form`. Empty off Windows and
+/// Linux.
+pub(crate) fn sessions(form: ArtworkForm) -> Result<Vec<ExternalMediaSession>, String> {
     #[cfg(target_os = "windows")]
-    return in_apartment(windows_impl::sessions);
+    return in_apartment(move || windows_impl::sessions(form));
     #[cfg(target_os = "linux")]
-    return mpris::sessions();
+    return mpris::sessions(form);
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    Ok(Vec::new())
+    {
+        let _ = form;
+        Ok(Vec::new())
+    }
 }
 
 /// The session list as JSON: while watched ([`watch`]), the list the last change left, read
@@ -78,21 +148,37 @@ pub(crate) fn sessions_json() -> Result<Vec<u8>, String> {
     if let Some(snapshot) = kept::snapshot() {
         return Ok(snapshot);
     }
-    serde_json::to_vec(&sessions()?).map_err(|error| error.to_string())
+    serde_json::to_vec(&sessions(ArtworkForm::Base64)?).map_err(|error| error.to_string())
+}
+
+/// The session list for a Rust app: while a Rust listener watches ([`watch_with`]), the list the
+/// last change left, shared; otherwise a fresh read.
+pub(crate) fn sessions_shared() -> Result<Arc<[ExternalMediaSession]>, String> {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if let Some(list) = kept::shared() {
+        return Ok(list);
+    }
+    sessions(ArtworkForm::Bytes).map(Arc::from)
+}
+
+/// [`watch_with`] JavaScript's callback (a C function taking the list's version, u64: a
+/// threadsafe callback).
+pub(crate) fn watch(callback: u64) -> Result<(), String> {
+    watch_with(Listener::Ffi(callback))
 }
 
 /// Starts following every session's changes (sessions coming and going, the current one, what
 /// plays, play state, timeline) on a thread of its own, keeping the list up to date; each change
-/// calls `callback` (a C function taking the list's version, u64: a threadsafe callback). Already
-/// watching: only the callback changes. Windows and Linux.
-pub(crate) fn watch(callback: u64) -> Result<(), String> {
+/// tells `listener` the list's version, on that thread. Already watching: only the listener
+/// changes. Windows and Linux.
+pub(crate) fn watch_with(listener: Listener) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    return watcher::start(callback);
+    return watcher::start(listener);
     #[cfg(target_os = "linux")]
-    return mpris::start(callback);
+    return mpris::start(listener);
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = callback;
+        let _ = listener;
         Err("media sessions can only be watched on Windows and Linux".into())
     }
 }
@@ -203,8 +289,7 @@ fn in_apartment<T: Send + 'static>(
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use super::{ExternalMediaSession, MAX_ARTWORK_BYTES, MediaAction};
-    use base64::Engine;
+    use super::{ArtworkForm, ExternalMediaSession, MAX_ARTWORK_BYTES, MediaAction, MediaArtwork};
     use windows::Foundation::TimeSpan;
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession as Session,
@@ -226,13 +311,14 @@ mod windows_impl {
             .map(|id| id.to_string())
     }
 
-    pub(super) fn sessions() -> Result<Vec<ExternalMediaSession>> {
+    pub(super) fn sessions(form: ArtworkForm) -> Result<Vec<ExternalMediaSession>> {
         let manager = manager()?;
         let current = current_app(&manager);
         let mut list = Vec::new();
         for session in manager.GetSessions()? {
             // One app closing between the listing and the read only drops that app.
-            if let Ok(session) = describe(&session, current.as_deref(), &properties(&session)) {
+            let properties = properties(&session, form);
+            if let Ok(session) = describe(&session, current.as_deref(), &properties) {
                 list.push(session);
             }
         }
@@ -246,10 +332,10 @@ mod windows_impl {
         title: String,
         artist: Option<String>,
         album: Option<String>,
-        artwork: Option<String>,
+        artwork: Option<MediaArtwork>,
     }
 
-    pub(super) fn properties(session: &Session) -> Properties {
+    pub(super) fn properties(session: &Session, form: ArtworkForm) -> Properties {
         let Some(properties) = session
             .TryGetMediaPropertiesAsync()
             .and_then(|operation| operation.join())
@@ -270,7 +356,7 @@ mod windows_impl {
                 .ok()
                 .and_then(|thumbnail| read_artwork(&thumbnail).ok())
                 .filter(|bytes| !bytes.is_empty())
-                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+                .map(|bytes| form.of(bytes)),
         }
     }
 
@@ -361,6 +447,7 @@ mod windows_impl {
 mod watcher {
     use super::kept::{self, MAX_DELAY, QUIET};
     use super::windows_impl::{self, Properties};
+    use super::{ArtworkForm, Listener};
     use std::{
         collections::HashMap,
         sync::{
@@ -395,9 +482,10 @@ mod watcher {
         reason = "held until the watch thread reports, so a concurrent start or stop never sees \
                   a half-started watch"
     )]
-    pub(super) fn start(callback: u64) -> Result<(), String> {
+    pub(super) fn start(listener: Listener) -> Result<(), String> {
         let mut watch = WATCH.lock().unwrap_or_else(|p| p.into_inner());
-        kept::set_callback(callback);
+        let form = listener.artwork_form();
+        kept::set_listener(Some(listener));
         if watch.is_some() {
             return Ok(());
         }
@@ -406,7 +494,7 @@ mod watcher {
         let sender = events.clone();
         let thread = std::thread::Builder::new()
             .name("tarve-media-sessions-watch".into())
-            .spawn(move || run(sender, receiver, ready))
+            .spawn(move || run(sender, receiver, ready, form))
             .map_err(|error| error.to_string())?;
         match started.recv() {
             Ok(Ok(())) => {
@@ -415,12 +503,12 @@ mod watcher {
             }
             Ok(Err(message)) => {
                 let _ = thread.join();
-                kept::set_callback(0);
+                kept::set_listener(None);
                 Err(format!("media sessions: {message}"))
             }
             Err(_) => {
                 let _ = thread.join();
-                kept::set_callback(0);
+                kept::set_listener(None);
                 Err("media sessions: the watch thread ended".into())
             }
         }
@@ -428,7 +516,7 @@ mod watcher {
 
     pub(super) fn stop() {
         let watch = WATCH.lock().unwrap_or_else(|p| p.into_inner()).take();
-        kept::set_callback(0);
+        kept::set_listener(None);
         if let Some(watch) = watch {
             let _ = watch.events.send(Event::Stop);
             let _ = watch.thread.join();
@@ -448,16 +536,18 @@ mod watcher {
         sessions: Vec<Watched>,
         properties: HashMap<String, Properties>,
         events: Sender<Event>,
+        form: ArtworkForm,
     }
 
     fn run(
         events: Sender<Event>,
         receiver: Receiver<Event>,
         ready: mpsc::SyncSender<Result<(), String>>,
+        form: ArtworkForm,
     ) {
         use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
         let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-        match State::new(events) {
+        match State::new(events, form) {
             Err(error) => {
                 let _ = ready.send(Err(error.message()));
             }
@@ -474,7 +564,7 @@ mod watcher {
     }
 
     impl State {
-        fn new(events: Sender<Event>) -> windows::core::Result<Self> {
+        fn new(events: Sender<Event>, form: ArtworkForm) -> windows::core::Result<Self> {
             let manager = windows_impl::manager()?;
             let sender = events.clone();
             let sessions_token =
@@ -494,6 +584,7 @@ mod watcher {
                 sessions: Vec::new(),
                 properties: HashMap::new(),
                 events,
+                form,
             };
             state.resubscribe();
             Ok(state)
@@ -604,7 +695,7 @@ mod watcher {
                 .RemoveCurrentSessionChanged(self.manager_tokens[1]);
         }
 
-        /// Rebuilds the list; when it differs from the kept one, keeps it and calls the callback.
+        /// Rebuilds the list; when it differs from the kept one, keeps it and tells the listener.
         fn publish(&mut self) {
             let current = windows_impl::current_app(&self.manager);
             let mut list = Vec::with_capacity(self.sessions.len());
@@ -612,65 +703,94 @@ mod watcher {
                 let properties = self
                     .properties
                     .entry(watched.app_id.clone())
-                    .or_insert_with(|| windows_impl::properties(&watched.session));
+                    .or_insert_with(|| windows_impl::properties(&watched.session, self.form));
                 if let Ok(session) =
                     windows_impl::describe(&watched.session, current.as_deref(), properties)
                 {
                     list.push(session);
                 }
             }
-            kept::publish(&list);
+            kept::publish(list);
         }
     }
 }
 
-/// The list a watch keeps up to date (Windows and Linux) and the callback told of its changes.
+/// The list a watch keeps up to date (Windows and Linux) and the listener told of its changes.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod kept {
-    use super::ExternalMediaSession;
-    use std::sync::Mutex;
+    use super::{ExternalMediaSession, Listener};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    static SNAPSHOT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-    static CALLBACK: AtomicU64 = AtomicU64::new(0);
+    /// The list as the listener reads it: JavaScript's as JSON, a Rust app's typed.
+    #[derive(PartialEq)]
+    enum Snapshot {
+        Json(Vec<u8>),
+        Typed(Arc<[ExternalMediaSession]>),
+    }
+
+    static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+    static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
     static VERSION: AtomicU64 = AtomicU64::new(0);
     /// Events closer than this are one change.
     pub(super) const QUIET: Duration = Duration::from_millis(40);
     /// A steady stream of events still publishes this often.
     pub(super) const MAX_DELAY: Duration = Duration::from_millis(250);
 
+    /// The kept list as JSON, while JavaScript's listener keeps it.
     pub(super) fn snapshot() -> Option<Vec<u8>> {
-        SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        match &*SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some(Snapshot::Json(json)) => Some(json.clone()),
+            _ => None,
+        }
     }
 
-    pub(super) fn set_callback(callback: u64) {
-        CALLBACK.store(callback, Ordering::Release);
+    /// The kept list, while a Rust app's listener keeps it.
+    pub(super) fn shared() -> Option<Arc<[ExternalMediaSession]>> {
+        match &*SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some(Snapshot::Typed(list)) => Some(Arc::clone(list)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_listener(listener: Option<Listener>) {
+        *LISTENER.lock().unwrap_or_else(|p| p.into_inner()) = listener;
     }
 
     pub(super) fn clear() {
         *SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
-    /// Keeps `list`; when it differs from the kept one, calls the callback with its version.
-    pub(super) fn publish(list: &[ExternalMediaSession]) {
-        let Ok(json) = serde_json::to_vec(list) else {
-            return;
+    /// Keeps `list`; when it differs from the kept one, tells the listener its version.
+    pub(super) fn publish(list: Vec<ExternalMediaSession>) {
+        let listener = LISTENER.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let next = if let Some(Listener::Rust(_)) = listener {
+            Snapshot::Typed(list.into())
+        } else {
+            let Ok(json) = serde_json::to_vec(&list) else {
+                return;
+            };
+            Snapshot::Json(json)
         };
         {
             let mut snapshot = SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner());
-            if snapshot.as_ref() == Some(&json) {
+            if snapshot.as_ref() == Some(&next) {
                 return;
             }
-            *snapshot = Some(json);
+            *snapshot = Some(next);
         }
         let version = VERSION.fetch_add(1, Ordering::AcqRel) + 1;
-        let callback = CALLBACK.load(Ordering::Acquire);
-        if callback != 0 {
-            // SAFETY: the caller of `watch` handed a C function taking a u64 (a threadsafe
-            // callback, which stays safe to call after it was closed).
-            let call: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(callback as usize) };
-            call(version);
+        match listener {
+            Some(Listener::Ffi(callback)) if callback != 0 => {
+                // SAFETY: the caller of `watch` handed a C function taking a u64 (a threadsafe
+                // callback, which stays safe to call after it was closed).
+                let call: extern "C" fn(u64) -> u64 =
+                    unsafe { std::mem::transmute(callback as usize) };
+                call(version);
+            }
+            Some(Listener::Rust(listener)) => listener(version),
+            _ => {}
         }
     }
 }
@@ -678,6 +798,10 @@ mod kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The watcher is one per process: tests that start it take turns.
+    #[cfg(target_os = "windows")]
+    static WATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(target_os = "windows")]
     #[test]
@@ -687,6 +811,7 @@ mod tests {
             CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             0
         }
+        let _turn = WATCHING.lock().unwrap_or_else(|p| p.into_inner());
         watch(changed as extern "C" fn(u64) -> u64 as usize as u64)
             .expect("watching media sessions");
         // The first list is published before `watch` returns.
@@ -704,9 +829,27 @@ mod tests {
         unwatch();
     }
 
+    /// A Rust app's listener hears each change; the list is kept typed for it, not as JSON.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_rust_listener_reads_the_kept_list_typed() {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let _turn = WATCHING.lock().unwrap_or_else(|p| p.into_inner());
+        watch_with(Listener::Rust(Arc::new(|_| {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })))
+        .expect("watching media sessions");
+        assert!(CALLS.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        let kept = kept::shared().expect("kept typed");
+        assert!(Arc::ptr_eq(&kept, &sessions_shared().unwrap()));
+        assert!(kept::snapshot().is_none());
+        unwatch();
+        assert!(kept::shared().is_none());
+    }
+
     #[test]
     fn listing_sessions_succeeds_and_serializes() {
-        let sessions = sessions().expect("listing media sessions");
+        let sessions = sessions(ArtworkForm::Base64).expect("listing media sessions");
         let json = serde_json::to_value(&sessions).unwrap();
         assert!(json.is_array());
         assert!(sessions.iter().filter(|session| session.current).count() <= 1);
@@ -822,5 +965,18 @@ mod tests {
             serde_json::to_value(&session).unwrap(),
             serde_json::json!({ "appId": "Spotify.exe", "title": "Song", "playing": true, "position": 1.5, "duration": 3.0, "current": true })
         );
+        // The artwork goes out as base64 after the album, whether read as bytes or as base64.
+        let expected = r#"{"appId":"Spotify.exe","title":"Song","album":"Album","artwork":"iVBORyBmYWtl","playing":true,"position":1.5,"duration":3.0,"current":true}"#;
+        for artwork in [
+            MediaArtwork::Bytes(b"\x89PNG fake".to_vec()),
+            MediaArtwork::Base64("iVBORyBmYWtl".into()),
+        ] {
+            let with_artwork = ExternalMediaSession {
+                album: Some("Album".into()),
+                artwork: Some(artwork),
+                ..session.clone()
+            };
+            assert_eq!(serde_json::to_string(&with_artwork).unwrap(), expected);
+        }
     }
 }

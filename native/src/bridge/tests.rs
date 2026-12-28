@@ -37,7 +37,7 @@ fn available_bytes(file: &std::fs::File) -> u32 {
 #[test]
 fn named_pipe_wakes_once_per_empty_to_nonempty_queue_transition() {
     let events = Events::new(false).expect("wake pipe");
-    let name = events.wake_pipe_name();
+    let name = events.wake_pipe_name().unwrap();
     let mut client = OpenOptions::new()
         .read(true)
         .write(true)
@@ -70,7 +70,7 @@ fn named_pipe_wakes_once_per_empty_to_nonempty_queue_transition() {
 #[test]
 fn named_pipe_survives_wake_backpressure() {
     let events = Events::new(false).expect("wake pipe");
-    let name = events.wake_pipe_name();
+    let name = events.wake_pipe_name().unwrap();
     let client = OpenOptions::new()
         .read(true)
         .write(true)
@@ -105,7 +105,7 @@ fn named_pipe_survives_wake_backpressure() {
 fn named_pipe_large_fifo_has_no_lost_wake() {
     const TOTAL: usize = 50_000;
     let events = Arc::new(Events::new(false).expect("wake pipe"));
-    let name = events.wake_pipe_name();
+    let name = events.wake_pipe_name().unwrap();
     let mut client = OpenOptions::new()
         .read(true)
         .write(true)
@@ -196,4 +196,47 @@ fn a_wake_pipe_whose_next_names_were_taken_takes_the_first_free_one_and_accepts_
     let mut byte = [0u8; 1];
     client.read_exact(&mut byte).expect("read wake");
     assert_eq!(byte, [1]);
+}
+
+const DELIVERY_CHILD: &str = "bridge::tests::an_event_from_another_thread_is_a_command_sent";
+
+/// A Rust app's event raised on another thread goes to the windows' thread as a command sent
+/// (Android's background loop polls after one): its own process, winit makes one loop per process.
+#[test]
+fn events_from_other_threads_count_as_commands_sent() {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            DELIVERY_CHILD,
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && output.contains("1 passed"),
+        "{output}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[test]
+#[ignore = "run by events_from_other_threads_count_as_commands_sent: one event loop per process"]
+fn an_event_from_another_thread_is_a_command_sent() {
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    let event_loop = winit::event_loop::EventLoop::<crate::protocol::Command>::with_user_event()
+        .with_any_thread(true)
+        .build()
+        .expect("event loop");
+    let handler = super::Handler::new(|_| panic!("told on this thread, not through the loop"));
+    *handler.proxy.lock().unwrap() = Some(event_loop.create_proxy());
+    assert!(!crate::runtime::background_poll::any_sent());
+    handler.deliver(crate::event::HostEvent {
+        event: crate::event::Event::Json(serde_json::json!({ "type": "click", "id": "a" })),
+        window: None,
+        held: false,
+    });
+    assert!(crate::runtime::background_poll::any_sent());
 }

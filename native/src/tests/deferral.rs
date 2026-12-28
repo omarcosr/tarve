@@ -1049,7 +1049,9 @@ fn a_keystroke_moving_a_fields_baseline_moves_the_boxes_aligned_by_it_above() {
             vec![],
         );
         field.extra_mut().value = Some("x2".into());
-        field.extra_mut().runs = json!([{"start":1,"end":2,"style":{"baselineShift":shift}}]);
+        field.extra_mut().runs = crate::protocol::runs_from_json(
+            json!([{"start":1,"end":2,"style":{"baselineShift":shift}}]),
+        );
         let doc = root(vec![node(
             "p",
             "row",

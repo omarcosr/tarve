@@ -1,0 +1,25 @@
+{
+  "name": "Rust",
+  "description": "a counter in Rust: one executable, no JavaScript (Cargo and the tarve crate)",
+  "entry": "src/main.rs",
+  "kind": "rust",
+  "crates": {
+    "git": "https://github.com/omarcosr/tarve",
+    "tag": "v0.17.3",
+    "withoutCratesThrough": "0.17.3"
+  },
+  "patches": [
+    "accesskit_windows",
+    "accesskit_atspi_common",
+    "taffy",
+    "parley",
+    "android-activity",
+    "accesskit_android",
+    "vello",
+    "vello_encoding",
+    "vello_shaders",
+    "softbuffer",
+    "winit",
+    "arboard"
+  ]
+}

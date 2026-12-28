@@ -15,8 +15,8 @@ use windows::UI::Composition::{
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{
-    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
-    RO_INIT_SINGLETHREADED, RoInitialize,
+    DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions, RO_INIT_SINGLETHREADED,
+    RoInitialize,
 };
 use windows::core::Interface;
 use windows_numerics::{Vector2, Vector3};
@@ -76,14 +76,13 @@ impl HostBackdrop {
         // WinRT is usable either way.
         let _ = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
         if DispatcherQueue::GetForCurrentThread().is_err() {
-            let controller = unsafe {
-                CreateDispatcherQueueController(DispatcherQueueOptions {
+            let controller =
+                crate::system_dll::create_dispatcher_queue_controller(DispatcherQueueOptions {
                     dwSize: size_of::<DispatcherQueueOptions>() as u32,
                     threadType: DQTYPE_THREAD_CURRENT,
                     apartmentType: DQTAT_COM_NONE,
-                })
-            }
-            .map_err(win)?;
+                })?
+                .map_err(win)?;
             QUEUE.with(|queue| *queue.borrow_mut() = Some(controller));
         }
         let on: i32 = 1;

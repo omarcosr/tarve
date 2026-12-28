@@ -1,24 +1,32 @@
 //! The screens (monitors, work areas, scale) with the pointer position, and `screensChange`.
-use serde_json::{Value, json};
+use crate::event::{Screen, ScreenPoint, ScreenRect};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 /// Every monitor (physical px, work area, scale, primary), the pointer's screen position and
 /// `windowScreen`, the window's monitor (an index into `screens`; `null` without a window or
 /// where unknown). Not `window`: that key routes an event to one of the app's windows.
-pub(crate) fn screens(event_loop: &ActiveEventLoop, window: Option<&Window>) -> Value {
+pub(crate) fn screens(
+    event_loop: &ActiveEventLoop,
+    window: Option<&Window>,
+    request_id: String,
+) -> crate::event::Event {
     let monitors: Vec<_> = event_loop.available_monitors().collect();
     let current = window
         .and_then(Window::current_monitor)
         .and_then(|current| monitors.iter().position(|monitor| *monitor == current));
-    json!({
-        "screens": screen_list(event_loop, &monitors),
-        "cursor": cursor_position(),
-        "windowScreen": current,
+    crate::event::Event::Screens(crate::event::ScreensAnswer {
+        cursor: cursor_position(),
+        request_id,
+        screens: screen_list(event_loop, &monitors),
+        window_screen: current,
     })
 }
 
-fn screen_list(event_loop: &ActiveEventLoop, monitors: &[winit::monitor::MonitorHandle]) -> Value {
+fn screen_list(
+    event_loop: &ActiveEventLoop,
+    monitors: &[winit::monitor::MonitorHandle],
+) -> Vec<Screen> {
     let primary = event_loop.primary_monitor();
     monitors
         .iter()
@@ -30,13 +38,21 @@ fn screen_list(event_loop: &ActiveEventLoop, monitors: &[winit::monitor::Monitor
                 size.width as i32,
                 size.height as i32,
             ));
-            json!({
-                "name": monitor.name(),
-                "x": position.x, "y": position.y, "width": size.width, "height": size.height,
-                "workArea": {"x": wx, "y": wy, "width": ww, "height": wh},
-                "scale": monitor.scale_factor(),
-                "primary": primary.as_ref() == Some(monitor),
-            })
+            Screen {
+                height: size.height,
+                name: monitor.name(),
+                primary: primary.as_ref() == Some(monitor),
+                scale: monitor.scale_factor(),
+                width: size.width,
+                work_area: ScreenRect {
+                    height: wh,
+                    width: ww,
+                    x: wx,
+                    y: wy,
+                },
+                x: position.x,
+                y: position.y,
+            }
         })
         .collect()
 }
@@ -47,7 +63,7 @@ fn screen_list(event_loop: &ActiveEventLoop, monitors: &[winit::monitor::Monitor
 /// (crate::system_state).
 static SCREENS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The screens the last `screensChange` reported.
-static LAST_SCREENS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+static LAST_SCREENS: std::sync::Mutex<Option<Vec<Screen>>> = std::sync::Mutex::new(None);
 
 /// Counts those messages for whoever reads more of a display than `screensChange` reports
 /// (a window's refresh rate: `App::sync_display_rate`).
@@ -66,7 +82,7 @@ pub(crate) fn display_generation() -> u64 {
 
 /// A `screensChange` event when the screens differ from the last one reported, once for every
 /// message that arrived since the last call (a burst of them reads the screens once).
-pub(crate) fn screens_change(event_loop: &ActiveEventLoop) -> Option<Value> {
+pub(crate) fn screens_change(event_loop: &ActiveEventLoop) -> Option<crate::event::Event> {
     use std::sync::atomic::Ordering::Relaxed;
     if !SCREENS_DIRTY.load(Relaxed) {
         return None;
@@ -82,7 +98,9 @@ pub(crate) fn screens_change(event_loop: &ActiveEventLoop) -> Option<Value> {
     }
     *last = Some(screens.clone());
     drop(last);
-    Some(json!({"type": "screensChange", "screens": screens}))
+    Some(crate::event::Event::ScreensChange(
+        crate::event::ScreensChange { screens },
+    ))
 }
 
 /// The monitor's work area (x, y, width, height; physical px): without the taskbar and docked
@@ -106,24 +124,25 @@ pub(crate) fn work_area(_: &winit::monitor::MonitorHandle) -> Option<(i32, i32, 
 }
 
 #[cfg(target_os = "windows")]
-fn cursor_position() -> Value {
+fn cursor_position() -> Option<ScreenPoint> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut point = POINT { x: 0, y: 0 };
     if unsafe { GetCursorPos(&mut point) } == 0 {
-        return Value::Null;
+        return None;
     }
-    json!({"x": point.x, "y": point.y})
+    Some(ScreenPoint {
+        x: point.x,
+        y: point.y,
+    })
 }
 
 #[cfg(target_os = "linux")]
-fn cursor_position() -> Value {
-    crate::x11_state::cursor_position()
-        .map(|(x, y)| json!({"x": x, "y": y}))
-        .unwrap_or(Value::Null)
+fn cursor_position() -> Option<ScreenPoint> {
+    crate::x11_state::cursor_position().map(|(x, y)| ScreenPoint { x, y })
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn cursor_position() -> Value {
-    Value::Null
+fn cursor_position() -> Option<ScreenPoint> {
+    None
 }

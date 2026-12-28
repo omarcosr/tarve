@@ -48,7 +48,7 @@ fn secondary_click(tree: &mut Tree, x: f64, y: f64) -> Vec<Event> {
 
 /// The open menu's items that can run, by name.
 fn enabled(tree: &mut Tree) -> Vec<String> {
-    let menu = tree.edit_menu_snapshot();
+    let menu = tree.edit_menu_snapshot_json();
     menu["items"]
         .as_array()
         .expect("a menu is open")
@@ -81,7 +81,7 @@ fn a_secondary_click_on_a_field_focuses_it_and_opens_the_menu_at_the_pointer() {
         vec![json!({"type":"context", "id":"field", "x":200.0, "y":20.0})]
     );
     assert_eq!(tree.focused.as_deref(), Some("field"));
-    let menu = tree.edit_menu_snapshot();
+    let menu = tree.edit_menu_snapshot_json();
     assert_eq!(
         (menu["x"].as_f64(), menu["y"].as_f64()),
         (Some(200.0), Some(20.0))
@@ -185,7 +185,7 @@ fn cut_copy_and_paste_go_through_the_clipboard_as_their_shortcuts_do() {
     assert_eq!(
         tree.clipboard_edit(cut, &mut clipboard),
         Some(vec![
-            json_event!({"type":"change", "id":"field", "value":" world"})
+            json_event!({"type":"change", "id":"field", "value":" world", "edits":1})
         ])
     );
 
@@ -196,7 +196,7 @@ fn cut_copy_and_paste_go_through_the_clipboard_as_their_shortcuts_do() {
     assert_eq!(
         tree.clipboard_edit(paste, &mut clipboard),
         Some(vec![
-            json_event!({"type":"change", "id":"field", "value":"bye world"})
+            json_event!({"type":"change", "id":"field", "value":"bye world", "edits":2})
         ])
     );
     // Paste and Cut are undo steps of their own.
@@ -321,7 +321,7 @@ fn the_menu_key_opens_the_menu_under_the_caret_and_reaches_any_focused_node() {
         (events[0]["x"].as_f64(), events[0]["y"].as_f64()),
         (Some(caret.x0), Some(caret.y1))
     );
-    let menu = tree.edit_menu_snapshot();
+    let menu = tree.edit_menu_snapshot_json();
     assert_eq!(
         (menu["x"].clone(), menu["y"].clone()),
         (events[0]["x"].clone(), events[0]["y"].clone())
@@ -329,9 +329,15 @@ fn the_menu_key_opens_the_menu_under_the_caret_and_reaches_any_focused_node() {
     // From the keyboard the first item that can run is picked; the arrows skip the others.
     assert_eq!(menu["items"][0]["highlighted"], true);
     tree.key("ArrowDown");
-    assert_eq!(tree.edit_menu_snapshot()["items"][6]["highlighted"], true);
+    assert_eq!(
+        tree.edit_menu_snapshot_json()["items"][6]["highlighted"],
+        true
+    );
     tree.key("ArrowDown");
-    assert_eq!(tree.edit_menu_snapshot()["items"][0]["highlighted"], true);
+    assert_eq!(
+        tree.edit_menu_snapshot_json()["items"][0]["highlighted"],
+        true
+    );
     tree.key("ArrowUp");
     tree.key("Enter");
     assert_eq!(tree.take_edit_action(), Some(EditAction::SelectAll));
@@ -345,7 +351,7 @@ fn the_menu_key_opens_the_menu_under_the_caret_and_reaches_any_focused_node() {
         pad.key("ContextMenu"),
         vec![json!({"type":"context", "id":"pad", "x":rect.center().x, "y":rect.center().y})]
     );
-    assert_eq!(pad.edit_menu_snapshot(), Value::Null);
+    assert_eq!(pad.edit_menu_snapshot_json(), Value::Null);
 }
 
 #[test]
@@ -357,7 +363,7 @@ fn selectable_text_gets_copy_and_select_all() {
     let events = secondary_click(&mut tree, at.0, at.1);
     // The field lets go: Select All and Copy are the page selection's.
     assert_eq!(events, vec![json!({"type":"blur", "id":"field"})]);
-    assert_eq!(tree.edit_menu_snapshot()["target"], "words");
+    assert_eq!(tree.edit_menu_snapshot_json()["target"], "words");
     assert_eq!(enabled(&mut tree), ["selectAll"]);
     assert!(choose(&mut tree, EditAction::SelectAll).is_empty());
     assert_eq!(tree.selected_text().as_deref(), Some("Selectable words"));
@@ -443,7 +449,7 @@ fn a_secondary_press_reaches_the_nearest_node_holding_it_with_on_context_menu() 
         secondary_click(&mut tree, 20.0, 15.0),
         vec![json!({"type":"context", "id":"outer", "x":20.0, "y":15.0})]
     );
-    assert_eq!(tree.edit_menu_snapshot(), Value::Null);
+    assert_eq!(tree.edit_menu_snapshot_json(), Value::Null);
 
     // A node's own handler wins over the ones around it.
     let mut own = nested_pressables(true);
@@ -601,14 +607,14 @@ fn a_field_keeps_its_event_and_menu_inside_a_node_with_on_context_menu() {
         secondary_click(&mut tree, 200.0, 20.0),
         vec![json!({"type":"context", "id":"field", "x":200.0, "y":20.0})]
     );
-    assert_eq!(tree.edit_menu_snapshot()["target"], "field");
+    assert_eq!(tree.edit_menu_snapshot_json()["target"], "field");
 
     tree.escape();
     let events = tree.key("ContextMenu");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["id"], "field");
     assert!(events[0]["seq"].is_null(), "the card cannot hold its menu");
-    assert_eq!(tree.edit_menu_snapshot()["target"], "field");
+    assert_eq!(tree.edit_menu_snapshot_json()["target"], "field");
     assert_eq!(tree.accessibility_context("field")[0]["id"], "field");
 }
 
@@ -627,7 +633,7 @@ fn a_diffs_select_all_is_disabled_as_ctrl_a_selects_nothing_there() {
     tree.scene(1.0);
     let rect = tree.entries["diff"].rect;
     secondary_click(&mut tree, rect.x0 + 40.0, rect.y0 + 13.0 * 1.5 * 1.5);
-    assert_eq!(tree.edit_menu_snapshot()["target"], "diff");
+    assert_eq!(tree.edit_menu_snapshot_json()["target"], "diff");
     assert!(enabled(&mut tree).is_empty());
     tree.escape();
     tree.key("SelectAll");
@@ -650,13 +656,16 @@ fn the_open_menu_takes_the_pointer_and_keys() {
     let turn = crate::tree::WheelTurn::new(crate::tree::WheelKind::Plain, (0.0, 40.0), None);
     assert_eq!(tree.wheel_turn(turn, true), (vec![], vec![]));
     // Hovering an item lights it; a click on it chooses it.
-    let copy = tree.edit_menu_snapshot()["items"][3].clone();
+    let copy = tree.edit_menu_snapshot_json()["items"][3].clone();
     let (x, y) = (
         copy["x"].as_f64().unwrap() + 20.0,
         copy["y"].as_f64().unwrap() + copy["height"].as_f64().unwrap() / 2.0,
     );
     assert!(tree.pointer_move(x, y).is_empty());
-    assert_eq!(tree.edit_menu_snapshot()["items"][3]["highlighted"], true);
+    assert_eq!(
+        tree.edit_menu_snapshot_json()["items"][3]["highlighted"],
+        true
+    );
     assert!(tree.pointer_down().is_empty());
     assert!(tree.pointer_up().is_empty());
     assert_eq!(tree.take_edit_action(), Some(EditAction::Copy));
@@ -892,7 +901,7 @@ fn a_text_menu_the_host_shows_is_no_longer_current_once_a_control_takes_focus() 
 fn the_tree_draws_the_open_menu_over_the_page() {
     let mut tree = page("input", "hello", |_| {});
     secondary_click(&mut tree, 20.0, 20.0);
-    let menu = tree.edit_menu_snapshot();
+    let menu = tree.edit_menu_snapshot_json();
     let rect = vello::kurbo::Rect::new(
         menu["x"].as_f64().unwrap(),
         menu["y"].as_f64().unwrap(),

@@ -58,6 +58,7 @@ mod text_geometry;
 mod text_style;
 mod titlebar_index;
 mod touch_select;
+mod typed_ahead;
 mod visibility_sticky_order;
 mod window_options;
 
@@ -1194,8 +1195,9 @@ fn text_ellipsis_line_clamp_and_clickable_runs() {
         vec![],
     );
     link.text = "Read the docs now".into();
-    link.extra_mut().runs =
-        json!([{"start":9,"end":13,"style":{"textDecoration":"underline"},"id":"docs"}]);
+    link.extra_mut().runs = crate::protocol::runs_from_json(
+        json!([{"start":9,"end":13,"style":{"textDecoration":"underline"},"id":"docs"}]),
+    );
     let mut tree = Tree::new(root(vec![line, clamp, link]));
     tree.compute(800.0, 600.0).unwrap();
     // nowrap keeps one 24px line; the clamp keeps two.
@@ -1349,13 +1351,47 @@ fn custom_window_chrome_border_is_suppressed_when_maximized_or_fullscreen() {
     tree.scene(1.0);
     assert!(tree.entries["child"].rect.x0.abs() < 0.1);
     assert!((tree.entries["child"].rect.width() - 100.0).abs() < 0.1);
-    assert_eq!(tree.entries["root"].node.number("radius", 0.0), 8.0);
-    assert_eq!(tree.entries["root"].node.insets("borderWidth"), [1.0; 4]);
+    assert_eq!(
+        tree.entries["root"]
+            .node
+            .number(protocol::StyleKey::Radius, 0.0),
+        8.0
+    );
+    assert_eq!(
+        tree.entries["root"]
+            .node
+            .insets(protocol::StyleKey::BorderWidth),
+        [1.0; 4]
+    );
 
     assert!(tree.set_window_chrome_suppressed(false));
     tree.compute(100.0, 80.0).unwrap();
     assert!((tree.entries["child"].rect.x0 - 1.0).abs() < 0.1);
     assert!((tree.entries["child"].rect.width() - 98.0).abs() < 0.1);
+}
+
+#[test]
+fn a_root_with_suppressed_window_chrome_still_paints_its_background_layers() {
+    // Layers are background, not chrome: maximized, fullscreen, on Android and on the web the root
+    // paints them, without its radius, border and shadow.
+    let mut tree = Tree::new(node(
+        "root",
+        "window",
+        json!({"background":"#ffffff","backgroundLayers":[{"type":"linear","stops":[{"color":"#ff0000","offset":0},{"color":"#0000ff","offset":1}]}],
+            "radius":8,"borderWidth":1,"borderColor":"#27272a","boxShadow":[{"y":4,"blur":8,"color":"#00000040"}]}),
+        vec![],
+    ));
+    assert!(tree.set_window_chrome_suppressed(true));
+    tree.compute(100.0, 80.0).unwrap();
+    let mut images = std::collections::HashMap::new();
+    let mut recorder = crate::cpu_display::CpuRecorder::after(&mut images, None);
+    tree.paint(1.0, &mut recorder);
+    let snapshot = recorder.finish().snapshot();
+    assert_eq!(
+        snapshot,
+        "fill rrect(0,0 100x80 r 0) #ffffffff\nfill rrect(0,0 100x80 r 0) linear-gradient(#ff0000ff 0, #0000ffff 1)\n",
+        "{snapshot}"
+    );
 }
 #[test]
 fn pointer_move_reaches_every_reporting_ancestor_and_leave_waits_for_its_box() {
@@ -1449,7 +1485,7 @@ fn hover_and_color_update_do_not_invalidate_layout_or_text() {
         "#8b5cf6"
     );
     tree.scene(1.0);
-    button.style["background"] = json!("#ffffff");
+    protocol::set_style_json(&mut button.style, "background", json!("#ffffff"));
     tree.update(root(vec![button]));
     assert!(tree.dirty.paint && !tree.dirty.layout && !tree.dirty.text);
 }
@@ -1583,9 +1619,15 @@ fn semantic_link_foreground_and_hover_inherit_into_nested_text() {
     .unwrap();
     let mut tree = Tree::new(root);
     tree.compute(300.0, 120.0).unwrap();
-    assert_eq!(tree.resolved_text_foreground("label", "#18181b"), "#2563eb");
+    assert_eq!(
+        tree.resolved_text_foreground("label", "#18181b"),
+        crate::tree::color("#2563eb")
+    );
     tree.pointer_move(20.0, 18.0);
-    assert_eq!(tree.resolved_text_foreground("label", "#18181b"), "#dc2626");
+    assert_eq!(
+        tree.resolved_text_foreground("label", "#18181b"),
+        crate::tree::color("#dc2626")
+    );
 }
 
 #[test]
@@ -1777,7 +1819,7 @@ fn password_input_masks_rendered_text_and_does_not_copy_selection() {
     let _ = tree.focus("password");
     tree.key("SelectAll");
     assert_eq!(tree.selected_text(), None);
-    let snapshots = tree.snapshots();
+    let snapshots = tree.snapshots_json();
     let password = snapshots
         .iter()
         .find(|entry| entry["id"] == "password")
@@ -1927,7 +1969,7 @@ fn ime_focus_change_commits_and_controlled_reconciliation_rejects_stale_commit()
     assert_eq!(
         events,
         vec![
-            json!({"type":"change", "id":"first", "value":"serve再r"}),
+            json!({"type":"change", "id":"first", "value":"serve再r", "edits":1}),
             json!({"type":"blur", "id":"first"}),
             json!({"type":"focus", "id":"second"}),
         ]
@@ -2180,10 +2222,10 @@ fn outline_updates_are_paint_only_and_do_not_affect_layout() {
     tree.scene(1.0);
     let before = tree.entries["panel"].rect;
     let mut changed = panel;
-    changed.style["outlineWidth"] = json!(5);
-    changed.style["outlineOffset"] = json!(6);
-    changed.style["outlineColor"] = json!("#22c55e");
-    changed.style["outlineStyle"] = json!("dashed");
+    protocol::set_style_json(&mut changed.style, "outlineWidth", json!(5));
+    protocol::set_style_json(&mut changed.style, "outlineOffset", json!(6));
+    protocol::set_style_json(&mut changed.style, "outlineColor", json!("#22c55e"));
+    protocol::set_style_json(&mut changed.style, "outlineStyle", json!("dashed"));
     tree.update(root(vec![changed]));
     assert!(tree.dirty.paint);
     assert!(!tree.dirty.layout);
@@ -2642,7 +2684,7 @@ fn variable_virtual_list_scroll_request_applies_each_generation_once_and_inspect
             && event["offset"] == 120.0
             && event["source"] == "program"
     }));
-    let snapshots = tree.snapshots();
+    let snapshots = tree.snapshots_json();
     let list = snapshots
         .iter()
         .find(|snapshot| snapshot["id"] == "requested-list")
@@ -2991,7 +3033,7 @@ fn bidirectional_scroll_tracks_trackpad_axes_and_snapshot_positions() {
     );
 
     let content = tree
-        .snapshots()
+        .snapshots_json()
         .into_iter()
         .find(|item| item["id"] == "content")
         .unwrap();
@@ -3308,7 +3350,11 @@ fn user_select_auto_text_and_all_work_for_static_text() {
         Some("First selectable text\nSecond selectable text")
     );
 
-    tree.entries.get_mut("first").unwrap().node.style["userSelect"] = json!("text");
+    protocol::set_style_json(
+        &mut tree.entries.get_mut("first").unwrap().node.style,
+        "userSelect",
+        json!("text"),
+    );
     assert_eq!(
         tree.user_select_mode("first"),
         crate::tree::UserSelectMode::Text
@@ -4050,6 +4096,8 @@ fn unrelated_control_updates_do_not_repeat_text_search() {
     assert_eq!(tree.highlight_searches, searches);
 }
 
+// Without `syntax-theme` a node holds no theme: one changed sets nothing to rebuild.
+#[cfg(feature = "syntax-theme")]
 #[test]
 fn syntax_theme_patch_rebuilds_paint_layout_without_reparsing_rich_content() {
     let mut diff = node("diff", "diff", json!({"width":460}), vec![]);
@@ -4059,7 +4107,7 @@ fn syntax_theme_patch_rebuilds_paint_layout_without_reparsing_rich_content() {
     tree.scene(1.0);
     let parsed = tree.entries["diff"].node.rich.as_ref().unwrap().clone();
     assert!(!tree.text.diff_layouts[&tree.key_of("diff")].is_empty());
-    diff.extra_mut().syntax_theme = json!({"keyword":"#ff00aa"});
+    diff.extra_mut().syntax_theme = serde_json::from_value(json!({"keyword":"#ff00aa"})).unwrap();
     tree.patch(vec![diff]).unwrap();
     assert!(Arc::ptr_eq(
         &parsed,
@@ -4398,7 +4446,7 @@ fn protocol_validates_text_decoration_values_and_keeps_updates_paint_only() {
     let mut tree = Tree::new(root(vec![label.clone()]));
     tree.compute(240.0, 100.0).unwrap();
     tree.scene(1.0);
-    label.style["textDecoration"] = json!("line-through");
+    protocol::set_style_json(&mut label.style, "textDecoration", json!("line-through"));
     tree.update(root(vec![label]));
     assert!(tree.dirty.paint);
     assert!(!tree.dirty.layout);
@@ -4443,7 +4491,7 @@ fn text_updates_retain_layout_nodes_and_removals_release_them() {
     let created = tree.layout_nodes_created;
     let old_width = tree.entries["label"].rect.width();
     label.text = "A much longer text that needs more room".into();
-    label.style["width"] = json!("auto");
+    protocol::set_style_json(&mut label.style, "width", json!("auto"));
     tree.update(root(vec![label.clone(), sibling.clone()]));
     tree.compute(600.0, 200.0).unwrap();
     assert_eq!(
@@ -5235,6 +5283,287 @@ fn new_texts_after_handles_wrap_around_keep_their_state_past_the_frame() {
 }
 
 #[test]
+fn new_texts_after_handles_wrap_around_keep_their_state_while_removed_ones_wait_for_slices() {
+    let text = |id: &str| {
+        let mut text = node(id, "text", json!({}), vec![]);
+        text.text = format!("label {id}");
+        text
+    };
+    let mut tree = Tree::new(root(vec![text("t0"), text("t1")]));
+    tree.compute(800.0, 600.0).unwrap();
+    let _ = tree.scene(1.0);
+    tree.release_retired_text();
+    let removed = tree.key_of("t0");
+    tree.mutate(vec![
+        TreeMutation::Children {
+            id: "root".into(),
+            children: vec!["t1".into()],
+        },
+        TreeMutation::Remove { id: "t0".into() },
+    ])
+    .unwrap();
+    // A frame went past the removed text: it waits for the slices, not freed yet.
+    tree.retire_frame();
+    assert!(tree.releasing_retired());
+    tree.entries.set_next(removed.0, true);
+    tree.mutate(vec![
+        TreeMutation::Create {
+            node: Box::new(text("n")),
+        },
+        TreeMutation::Children {
+            id: "root".into(),
+            children: vec!["t1".into(), "n".into()],
+        },
+    ])
+    .unwrap();
+    assert_ne!(tree.key_of("n"), removed);
+    tree.compute(800.0, 600.0).unwrap();
+    let _ = tree.scene(1.0);
+    tree.retire_frame();
+    while tree.release_retired_slice(std::time::Duration::ZERO) {}
+    assert!(
+        tree.text.cached_size(tree.key_of("n"), None).is_some(),
+        "the new text keeps its measured size"
+    );
+    assert!(!tree.text.remembers(removed));
+}
+
+#[test]
+fn texts_sent_again_under_their_ids_keep_their_state_while_the_removed_ones_wait_for_slices() {
+    let text = |id: &str| {
+        let mut text = node(id, "text", json!({}), vec![]);
+        text.text = format!("label {id}");
+        text
+    };
+    let ids: Vec<String> = (0..300).map(|i| format!("t{i}")).collect();
+    let texts = || ids.iter().map(|id| text(id)).collect::<Vec<_>>();
+    let mut tree = Tree::new(root(texts()));
+    tree.compute(800.0, 600.0).unwrap();
+    tree.release_retired_text();
+    let remove_all = |tree: &mut Tree| {
+        let mut removal = vec![TreeMutation::Children {
+            id: "root".into(),
+            children: vec![],
+        }];
+        removal.extend(ids.iter().map(|id| TreeMutation::Remove { id: id.clone() }));
+        tree.mutate(removal).unwrap();
+        tree.compute(800.0, 600.0).unwrap();
+    };
+    let created_again = || {
+        let mut batch: Vec<TreeMutation> = texts()
+            .into_iter()
+            .map(|text| TreeMutation::Create {
+                node: Box::new(text),
+            })
+            .collect();
+        batch.push(TreeMutation::Children {
+            id: "root".into(),
+            children: ids.clone(),
+        });
+        batch
+    };
+    let keep_their_state = |tree: &Tree, after: &str| {
+        for id in &ids {
+            assert!(
+                tree.text.layouts.contains_key(&tree.key_of(id)),
+                "{id} after {after}"
+            );
+            assert!(
+                tree.text.cached_size(tree.key_of(id), None).is_some(),
+                "{id} size after {after}"
+            );
+        }
+    };
+    // A whole update (hot reload) with the same ids while the removed ones wait, some past a frame.
+    remove_all(&mut tree);
+    tree.retire_frame();
+    assert!(tree.release_retired_slice(std::time::Duration::ZERO));
+    tree.update(root(texts()));
+    tree.compute(800.0, 600.0).unwrap();
+    while tree.release_retired_slice(std::time::Duration::ZERO) {}
+    tree.retire_frame();
+    while tree.release_retired_slice(std::time::Duration::ZERO) {}
+    tree.compute(800.0, 600.0).unwrap();
+    keep_their_state(&tree, "the update");
+    // Batches bringing the same ids back while removed ones wait, some not yet past a frame.
+    remove_all(&mut tree);
+    tree.retire_frame();
+    assert!(tree.release_retired_slice(std::time::Duration::ZERO));
+    tree.mutate(created_again()).unwrap();
+    tree.compute(800.0, 600.0).unwrap();
+    remove_all(&mut tree);
+    tree.mutate(created_again()).unwrap();
+    tree.compute(800.0, 600.0).unwrap();
+    tree.retire_frame();
+    while tree.release_retired_slice(std::time::Duration::ZERO) {}
+    tree.compute(800.0, 600.0).unwrap();
+    keep_their_state(&tree, "the batches");
+}
+
+/// `count` texts laid out, then all removed in one batch, with what of them the test holds: each
+/// node's version, and its shaped layout with the holds on it then (the recent-shapes cache keeps
+/// one). Freeing them leaves the nodes held by the test alone and the layouts with one hold fewer.
+fn removed_texts(count: usize) -> (Tree, Vec<Arc<Node>>, Vec<HeldLayout>) {
+    let texts = (0..count)
+        .map(|i| {
+            let mut text = node(&format!("t{i}"), "text", json!({}), vec![]);
+            text.text = format!("row {i}");
+            text
+        })
+        .collect();
+    let mut tree = Tree::new(root(texts));
+    tree.compute(800.0, 600.0).unwrap();
+    tree.release_retired_text();
+    let ids: Vec<String> = (0..count).map(|i| format!("t{i}")).collect();
+    let nodes = ids
+        .iter()
+        .map(|id| tree.entries[id.as_str()].node.version())
+        .collect();
+    let layouts = ids
+        .iter()
+        .map(|id| {
+            let layout = tree.text.layouts[&tree.key_of(id)].clone();
+            let holds = Arc::strong_count(&layout);
+            (layout, holds)
+        })
+        .collect();
+    let mut mutations = vec![TreeMutation::Children {
+        id: "root".into(),
+        children: vec![],
+    }];
+    mutations.extend(ids.into_iter().map(|id| TreeMutation::Remove { id }));
+    tree.mutate(mutations).unwrap();
+    (tree, nodes, layouts)
+}
+
+type HeldLayout = (Arc<parley::Layout<crate::text::TextBrush>>, usize);
+
+/// How many of them are freed: the node and the text engine's hold on its layout.
+fn freed(nodes: &[Arc<Node>], layouts: &[HeldLayout]) -> usize {
+    nodes
+        .iter()
+        .zip(layouts)
+        .filter(|(node, (layout, holds))| {
+            Arc::strong_count(node) == 1 && Arc::strong_count(layout) == holds - 1
+        })
+        .count()
+}
+
+#[test]
+fn a_small_removal_is_freed_in_one_go_after_its_frame() {
+    let (mut tree, nodes, layouts) = removed_texts(10);
+    assert!(!tree.release_retired_slice(std::time::Duration::ZERO));
+    assert_eq!(freed(&nodes, &layouts), 0, "kept until a frame went past");
+    tree.retire_frame();
+    assert!(!tree.release_retired_slice(std::time::Duration::ZERO));
+    assert_eq!(freed(&nodes, &layouts), 10);
+    assert!(!tree.releasing_retired());
+}
+
+#[test]
+fn a_large_removal_is_freed_a_slice_at_a_time() {
+    let (mut tree, nodes, layouts) = removed_texts(100);
+    tree.retire_frame();
+    let mut before = 0;
+    while tree.release_retired_slice(std::time::Duration::ZERO) {
+        let now = freed(&nodes, &layouts);
+        assert!(before < now && now < 100, "a slice frees some, not all");
+        before = now;
+    }
+    assert_eq!(freed(&nodes, &layouts), 100);
+    assert!(tree.text.layouts.is_empty());
+}
+
+/// A list of `count` rows under `root`, laid out, with its rows' ids.
+fn rows_tree(count: usize) -> (Tree, Vec<String>) {
+    let ids: Vec<String> = (0..count).map(|i| format!("r{i}")).collect();
+    let rows = ids
+        .iter()
+        .map(|id| node(id, "row", json!({}), vec![]))
+        .collect();
+    let mut tree = Tree::new(root(vec![node("list", "column", json!({}), rows)]));
+    tree.compute(800.0, 600.0).unwrap();
+    (tree, ids)
+}
+
+/// Removes `ids` from the list, leaving `keep` in it.
+fn remove_rows(tree: &mut Tree, ids: &[String], keep: &[String]) {
+    let mut removal = vec![TreeMutation::Children {
+        id: "list".into(),
+        children: keep.to_vec(),
+    }];
+    removal.extend(ids.iter().map(|id| TreeMutation::Remove { id: id.clone() }));
+    tree.mutate(removal).unwrap();
+    tree.compute(800.0, 600.0).unwrap();
+}
+
+#[test]
+fn a_removal_over_the_bound_frees_nothing_another_left() {
+    let (mut tree, ids) = rows_tree(300);
+    tree.retired_max = 50;
+    tree.retire_frame();
+    remove_rows(&mut tree, &ids[..100], &ids[100..]);
+    tree.retire_frame();
+    assert!(tree.release_retired_slice(std::time::Duration::ZERO));
+    let waiting = tree.waiting();
+    remove_rows(&mut tree, &ids[100..101], &ids[101..]);
+    assert_eq!(tree.waiting(), waiting + 1, "one node removed, none freed");
+    // This frame's removals over the bound go to the slices too, unfreed.
+    remove_rows(&mut tree, &ids[101..200], &ids[200..]);
+    assert_eq!(tree.waiting(), waiting + 100);
+    tree.retire_frame();
+    while tree.release_retired_slice(std::time::Duration::ZERO) {}
+    assert_eq!(tree.waiting(), 0);
+}
+
+#[test]
+fn a_tree_freeing_no_slices_frees_a_frames_removals_over_the_bound_at_once() {
+    let (mut tree, ids) = rows_tree(100);
+    tree.retired_max = 50;
+    remove_rows(&mut tree, &ids[..30], &ids[30..]);
+    assert_eq!(tree.waiting(), 30);
+    remove_rows(&mut tree, &ids[30..60], &ids[60..]);
+    assert_eq!(tree.waiting(), 30, "the first 30 freed, as before slices");
+}
+
+#[test]
+fn repeated_mounts_and_removals_keep_what_waits_bounded_and_no_removal_frees() {
+    const ROWS: usize = 300;
+    const BOUND: usize = 100;
+    let (mut tree, _) = rows_tree(0);
+    let ids: Vec<String> = (0..ROWS).map(|i| format!("r{i}")).collect();
+    tree.retired_max = BOUND;
+    let (mut most_waiting, mut most_held) = (0, 0);
+    for _ in 0..100 {
+        let mut mount: Vec<TreeMutation> = ids
+            .iter()
+            .map(|id| TreeMutation::Create {
+                node: Box::new(node(id, "row", json!({}), vec![])),
+            })
+            .collect();
+        mount.push(TreeMutation::Children {
+            id: "list".into(),
+            children: ids.clone(),
+        });
+        tree.mutate(mount).unwrap();
+        tree.compute(800.0, 600.0).unwrap();
+        most_held = most_held.max(tree.entries.len() + tree.waiting());
+        // Slices of no time: each frees only what it must.
+        tree.retire_frame();
+        tree.release_retired_slice(std::time::Duration::ZERO);
+        let waiting = tree.waiting();
+        remove_rows(&mut tree, &ids, &[]);
+        assert_eq!(tree.waiting(), waiting + ROWS, "the removal freed nothing");
+        most_waiting = most_waiting.max(tree.waiting());
+        tree.retire_frame();
+        tree.release_retired_slice(std::time::Duration::ZERO);
+    }
+    assert!(most_waiting <= BOUND + ROWS, "{most_waiting} waited");
+    // The largest tree (the root, the list and the rows), the bound, and one mount's new rows.
+    assert!(most_held <= 2 + ROWS + BOUND + ROWS, "{most_held} held");
+}
+
+#[test]
 fn inputs_sent_again_without_a_value_and_renamed_nodes_box_no_extra() {
     let input = || node("i", "input", json!({"width":100}), vec![]);
     let mut tree = Tree::new(root(vec![input()]));
@@ -5493,19 +5822,18 @@ fn report_size_sends_the_inner_size_once_per_change() {
 #[test]
 fn shift_runs_keeps_rich_text_styles_on_their_text_across_edits() {
     let runs = |pairs: &[(usize, usize)]| {
-        json!(
+        crate::protocol::runs_from_json(json!(
             pairs
                 .iter()
                 .map(|(s, e)| json!({"start":s, "end":e, "style":{}}))
                 .collect::<Vec<_>>()
-        )
+        ))
     };
-    let spans = |value: &serde_json::Value| -> Vec<(u64, u64)> {
-        value
-            .as_array()
+    let spans = |runs: &Option<crate::protocol::TextRuns>| -> Vec<(usize, usize)> {
+        runs.as_ref()
             .unwrap()
             .iter()
-            .map(|run| (run["start"].as_u64().unwrap(), run["end"].as_u64().unwrap()))
+            .map(|run| (run.start, run.end))
             .collect()
     };
     // Typing at the end of a bold run extends it.
@@ -5542,7 +5870,7 @@ fn layout_boxes_answer_a_synchronous_layout_read() {
     );
     let mut tree = Tree::new(root(vec![card]));
     tree.compute(300.0, 200.0).unwrap();
-    let boxes = tree.layout_boxes(&["card".to_string(), "missing".to_string()]);
+    let boxes = tree.layout_boxes_json(&["card".to_string(), "missing".to_string()]);
     assert_eq!(boxes.len(), 1, "unknown ids are skipped");
     let card = &boxes["card"];
     assert_eq!(card["borderWidth"], 120.0);
@@ -5570,7 +5898,7 @@ fn a_percentage_padding_is_of_the_containing_blocks_width_on_every_side() {
     let mut tree = Tree::new(root(vec![parent]));
     tree.compute(300.0, 200.0).unwrap();
     let ids = ["card".to_string(), "side".to_string()];
-    let details = tree.layout_details(&ids);
+    let details = tree.layout_details_json(&ids);
     assert_eq!(
         details["card"]["detail"]["padding"],
         json!({"top":25.0,"right":25.0,"bottom":25.0,"left":25.0}),
@@ -5604,8 +5932,8 @@ fn layout_details_add_the_box_model_and_a_grids_tracks_without_moving_anything()
     let mut tree = Tree::new(root(vec![parent]));
     tree.compute(300.0, 200.0).unwrap();
     let ids = ["parent".to_string(), "grid".to_string(), "a".to_string()];
-    let before = (tree.layout_boxes(&ids), tree.snapshots());
-    let details = tree.layout_details(&ids);
+    let before = (tree.layout_boxes_json(&ids), tree.snapshots_json());
+    let details = tree.layout_details_json(&ids);
     let detail = &details["grid"]["detail"];
     assert_eq!(
         detail["margin"],
@@ -5641,7 +5969,7 @@ fn layout_details_add_the_box_model_and_a_grids_tracks_without_moving_anything()
         before.0["grid"]["borderWidth"]
     );
     assert_eq!(
-        (tree.layout_boxes(&ids), tree.snapshots()),
+        (tree.layout_boxes_json(&ids), tree.snapshots_json()),
         before,
         "laying the grid out again moves nothing"
     );
@@ -5831,19 +6159,28 @@ fn dynamic_images_reject_oversized_dimensions_before_entering_the_cache() {
 #[test]
 fn window_icons_decode_png_and_ico_and_reject_garbage() {
     use crate::byte_handles::Payload;
-    let encode =
-        |bytes: &[u8]| Payload::Base64(base64::engine::general_purpose::STANDARD.encode(bytes));
+    use crate::image_data::{IconImage, IconPixels};
+    let icon = crate::image_codecs::install_icon();
+    let encode = |bytes: &[u8]| {
+        IconImage::encoded(
+            Payload::Base64(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            icon,
+        )
+    };
+    let decode = |icon: IconImage| crate::runtime::decode_window_icon(&icon).map(|_| ());
     let mut png = Vec::new();
     image::RgbaImage::from_pixel(300, 300, image::Rgba([10, 20, 30, 255]))
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .unwrap();
-    assert!(crate::runtime::decode_window_icon(&encode(&png)).is_ok());
-    assert!(crate::runtime::decode_window_icon(&Payload::Shared(Arc::from(&png[..]))).is_ok());
-    let too_large = Payload::Shared(Arc::from(vec![0u8; 16 * 1024 * 1024 + 1]));
+    assert!(decode(encode(&png)).is_ok());
+    let shared = IconImage::encoded(Payload::Shared(Arc::from(&png[..])), icon);
+    assert!(decode(shared).is_ok());
+    let too_large = IconImage::encoded(
+        Payload::Shared(Arc::from(vec![0u8; 16 * 1024 * 1024 + 1])),
+        icon,
+    );
     assert_eq!(
-        crate::runtime::decode_window_icon(&too_large)
-            .err()
-            .as_deref(),
+        decode(too_large).err().as_deref(),
         Some("the icon file exceeds 16 MB")
     );
     // A one-entry .ico wrapping a 32 px PNG, as the TypeScript side writes them.
@@ -5858,9 +6195,16 @@ fn window_icons_decode_png_and_ico_and_reject_garbage() {
     ico.extend_from_slice(&(small.len() as u32).to_le_bytes());
     ico.extend_from_slice(&22u32.to_le_bytes());
     ico.extend_from_slice(&small);
-    assert!(crate::runtime::decode_window_icon(&encode(&ico)).is_ok());
-    assert!(crate::runtime::decode_window_icon(&encode(b"not an image")).is_err());
-    assert!(crate::runtime::decode_window_icon(&Payload::Base64("%%%".into())).is_err());
+    assert!(decode(encode(&ico)).is_ok());
+    assert!(decode(encode(b"not an image")).is_err());
+    assert!(decode(IconImage::encoded(Payload::Base64("%%%".into()), icon)).is_err());
+    // Pixels need no decoder, and the window keeps them as given (at most `ICON_SIDE` px).
+    let rgba = IconImage::rgba(2, 1, Arc::from(&[1u8, 2, 3, 4, 5, 6, 7, 8][..]));
+    match crate::runtime::decode_window_icon(&rgba) {
+        Ok(IconPixels::Rgba(image)) => assert_eq!(image.into_raw(), [1, 2, 3, 4, 5, 6, 7, 8]),
+        _ => panic!("pixels"),
+    }
+    assert!(decode(IconImage::rgba(3, 1, Arc::from(&[0u8; 4][..]))).is_err());
 }
 
 #[test]
@@ -5955,7 +6299,7 @@ fn svg_images_decode_into_the_retained_image_cache() {
     )
     .unwrap();
     let mut image = node("svg", "image", json!({"width":24,"height":16}), vec![]);
-    image.extra_mut().src = path.to_string_lossy().into_owned();
+    image.extra_mut().src = path.to_string_lossy().into_owned().into();
     let mut tree = Tree::new(root(vec![image]));
     tree.compute(24.0, 16.0).unwrap();
     assert_eq!(tree.image_cache_len(), 1);
@@ -6024,7 +6368,7 @@ fn repaint_after_graphics_epoch_preserves_cpu_ui_and_decoded_images() {
         json!({"width":8,"height":8}),
         vec![],
     );
-    cached_image.extra_mut().src = path.to_string_lossy().into_owned();
+    cached_image.extra_mut().src = path.to_string_lossy().into_owned().into();
     let scroll = node(
         "recovery-scroll",
         "scroll",
@@ -6249,7 +6593,7 @@ fn focusing_an_offscreen_control_scrolls_it_into_view() {
     assert_eq!(tree.focused.as_deref(), Some("row-4"));
     assert!(tree.entries["scroll"].scroll > 0.0);
     let row = tree
-        .snapshots()
+        .snapshots_json()
         .into_iter()
         .find(|item| item["id"] == "row-4")
         .unwrap();
@@ -6343,7 +6687,7 @@ fn scroll_to_applies_after_the_layout_that_grew_the_content() {
         .unwrap();
     assert_eq!(scroll["source"], "program");
     assert_eq!(
-        tree.layout_boxes(&["list".into()])["list"]["scrollMaxY"],
+        tree.layout_boxes_json(&["list".into()])["list"]["scrollMaxY"],
         300.0
     );
     tree.request_scroll_to("list", None, Some(40.0), false)
@@ -7768,7 +8112,7 @@ fn a_motion_wait_answers_once_for_the_exit_that_asked() {
         tree.take_motion_events()
             .into_iter()
             .filter_map(|event| match event {
-                Event::Json(value) if value["type"] == "motionSettled" => value["key"].as_u64(),
+                Event::MotionSettled(settled) => Some(settled.key),
                 _ => None,
             })
             .collect()
@@ -7867,7 +8211,7 @@ fn native_undo_redo_coalesces_typing_and_restores_caret() {
     let events = tree.key("Undo");
     assert_eq!(
         events,
-        vec![json!({"type":"change", "id":"field", "value":"hi "})]
+        vec![json!({"type":"change", "id":"field", "value":"hi ", "edits":6})]
     );
     tree.key("Undo");
     assert_eq!(field_value(&tree), "");
@@ -9297,7 +9641,7 @@ fn js_updates_transition_colours_and_motion_from_stays_numeric() {
     assert!(fill_near(&fills_of(&mut tree), [0.5, 0.5, 0.5]));
 
     let mut entering = node("card", "view", json!({}), vec![]);
-    entering.extra_mut().motion_from = json!({"background": 1});
+    entering.extra_mut().motion_from = serde_json::from_value(json!({"background": 1})).unwrap();
     let error = protocol::validate(&root(vec![entering])).unwrap_err();
     assert!(error.contains("motionFrom"), "{error}");
 }
@@ -10048,23 +10392,33 @@ fn per_side_border_on_a_rounded_box_paints_one_ring_that_keeps_the_corner_arcs()
 
 #[test]
 fn per_corner_radius_parses_shrinks_inside_borders_and_animates_four_values() {
-    use crate::tree::corner_radii;
-    assert_eq!(corner_radii(&json!(8)), Some([8.0; 4]));
+    use protocol::{StyleKey, View, value_from_json};
+    let radius = |value: serde_json::Value| value_from_json(StyleKey::Radius, &value);
+    let corner_radii = |value: serde_json::Value| {
+        crate::tree::corner_radii(View::of(Some(&radius(value)), StyleKey::Radius))
+    };
+    let percent_corner_radii = |value: serde_json::Value, side: f64| {
+        crate::tree::percent_corner_radii(View::of(Some(&radius(value)), StyleKey::Radius), side)
+    };
+    assert_eq!(corner_radii(json!(8)), Some([8.0; 4]));
     assert_eq!(
-        corner_radii(&json!({"topLeft": 12, "topRight": 4, "bottomLeft": 2})),
+        corner_radii(json!({"topLeft": 12, "topRight": 4, "bottomLeft": 2})),
         Some([12.0, 4.0, 0.0, 2.0])
     );
-    assert_eq!(corner_radii(&json!({"topLeft": -3})), Some([0.0; 4]));
-    assert_eq!(corner_radii(&json!("8px")), None);
+    assert_eq!(corner_radii(json!({"topLeft": -3})), Some([0.0; 4]));
+    assert_eq!(corner_radii(json!("8px")), None);
+    assert_eq!(percent_corner_radii(json!("50%"), 20.0), Some([10.0; 4]));
     assert_eq!(
-        crate::tree::percent_corner_radii(&json!("50%"), 20.0),
-        Some([10.0; 4])
-    );
-    assert_eq!(
-        crate::tree::percent_corner_radii(&json!({"topLeft": "25%", "topRight": 3}), 40.0),
+        percent_corner_radii(json!({"topLeft": "25%", "topRight": 3}), 40.0),
         Some([10.0, 3.0, 0.0, 0.0])
     );
-    assert_eq!(corner_radii(&json!(f64::NAN)), None);
+    assert_eq!(
+        crate::tree::corner_radii(View::of(
+            Some(&protocol::StyleValue::Number(f64::NAN)),
+            StyleKey::Radius
+        )),
+        None
+    );
 
     // A uniform radius still transitions; so does a per-corner one, corner by corner.
     let card = node(
@@ -10094,7 +10448,7 @@ fn per_corner_radius_parses_shrinks_inside_borders_and_animates_four_values() {
             "transition": {"radius": {"duration": 100, "easing": "linear"}}}),
         vec![],
     );
-    entering.extra_mut().motion_from = json!({"radius": 0});
+    entering.extra_mut().motion_from = serde_json::from_value(json!({"radius": 0})).unwrap();
     let mut tree = Tree::new(root(vec![entering]));
     tree.compute(400.0, 300.0).unwrap();
     tree.advance_motion(0.0);
@@ -10271,7 +10625,8 @@ fn motion_from_transform_enters_from_an_offset_and_keeps_the_target_origin() {
             "transition": {"transform": {"duration": 100, "easing": "linear"}}}),
         vec![],
     );
-    card.extra_mut().motion_from = json!({"transform": {"y": 20, "scale": 0.5}});
+    card.extra_mut().motion_from =
+        serde_json::from_value(json!({"transform": {"y": 20, "scale": 0.5}})).unwrap();
     protocol::validate(&root(vec![card.clone()])).unwrap();
     tree.update(root(vec![card]));
     tree.compute(400.0, 300.0).unwrap();
@@ -10284,7 +10639,8 @@ fn motion_from_transform_enters_from_an_offset_and_keeps_the_target_origin() {
         ])
     );
     let mut bad = node("bad", "view", json!({}), vec![]);
-    bad.extra_mut().motion_from = json!({"transform": "translateY(4px)"});
+    bad.extra_mut().motion_from =
+        serde_json::from_value(json!({"transform": "translateY(4px)"})).unwrap();
     let error = protocol::validate(&root(vec![bad])).unwrap_err();
     assert!(error.contains("motionFrom.transform"), "{error}");
 }

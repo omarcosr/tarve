@@ -1,35 +1,10 @@
 use super::*;
 
-/// Feeds a JSON value to `hasher`; numbers hash by their `f64` value, so
-/// `1` and `1.0` agree, as they do for every style reader.
-pub(crate) fn hash_value(value: &Value, hasher: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    match value {
-        Value::Null => 0u8.hash(hasher),
-        Value::Bool(value) => (1u8, value).hash(hasher),
-        Value::Number(value) => (2u8, value.as_f64().unwrap_or(f64::NAN).to_bits()).hash(hasher),
-        Value::String(value) => (3u8, value).hash(hasher),
-        Value::Array(values) => {
-            (4u8, values.len()).hash(hasher);
-            for value in values {
-                hash_value(value, hasher);
-            }
-        }
-        Value::Object(map) => {
-            (5u8, map.len()).hash(hasher);
-            for (key, value) in map {
-                key.hash(hasher);
-                hash_value(value, hasher);
-            }
-        }
-    }
-}
-
 /// An `Enum` style key's value: absent, or a string the schema lists for it. `place` names the
 /// state style it sits in (`hover`, …) for the error.
 pub(super) fn validate_enum(
     key: StyleKey,
-    value: Option<&Value>,
+    value: Option<View<'_>>,
     id: &str,
     place: Option<&str>,
 ) -> Result<(), String> {
@@ -40,10 +15,14 @@ pub(super) fn validate_enum(
     let place = place
         .map(|place| format!(" in {place}"))
         .unwrap_or_default();
-    let Some(value) = value.as_str() else {
+    // A keyword is one of the key's strings already.
+    if matches!(value.value(), Some(StyleValue::Keyword(_))) {
+        return Ok(());
+    }
+    let Some(value) = value.text() else {
         return Err(format!("{name} must be a string{place} on {id}"));
     };
-    if !key.accepts(value) {
+    if !key.accepts(&value) {
         return Err(format!("Invalid {name}{place} on {id}: {value}"));
     }
     Ok(())
@@ -53,7 +32,7 @@ pub(super) fn validate_enum(
 /// `disabled` states.
 pub(super) fn validate_text_decoration(node: &Node) -> Result<(), String> {
     let key = StyleKey::TextDecoration;
-    validate_enum(key, node.style.get_key(key), &node.id, Some("style"))?;
+    validate_enum(key, node.style.field_of(key), &node.id, Some("style"))?;
     for state in [
         StyleKey::Hover,
         StyleKey::Focus,
@@ -61,8 +40,8 @@ pub(super) fn validate_text_decoration(node: &Node) -> Result<(), String> {
         StyleKey::Active,
         StyleKey::Disabled,
     ] {
-        if let Some(style) = node.style.get_key(state) {
-            validate_enum(key, style.get(key.name()), &node.id, Some(state.name()))?;
+        if let Some(style) = node.style.field_of(state) {
+            validate_enum(key, style.field(key.name()), &node.id, Some(state.name()))?;
         }
     }
     Ok(())
@@ -79,7 +58,7 @@ pub(crate) struct PositionTry {
 
 /// Parses CSS `position-try-fallbacks`: `none` or a comma-separated list of
 /// options, each a space-separated set of `flip-block` / `flip-inline`.
-pub(crate) fn position_try_fallbacks(value: &Value) -> Result<Vec<PositionTry>, String> {
+pub(crate) fn position_try_fallbacks(value: View<'_>) -> Result<Vec<PositionTry>, String> {
     let Some(value) = value.as_str() else {
         return Err("positionTryFallbacks must be a string".into());
     };
@@ -116,7 +95,7 @@ pub(crate) fn position_try_fallbacks(value: &Value) -> Result<Vec<PositionTry>, 
 }
 
 pub(super) fn validate_position_try(node: &Node) -> Result<(), String> {
-    match node.style.get_key(StyleKey::PositionTryFallbacks) {
+    match node.style.field_of(StyleKey::PositionTryFallbacks) {
         Some(value) => position_try_fallbacks(value)
             .map(drop)
             .map_err(|error| format!("{error} on {}", node.id)),
@@ -127,28 +106,26 @@ pub(super) fn validate_position_try(node: &Node) -> Result<(), String> {
 /// A node's `transition` (skipped where the style is known to pass, `style_known`) and its
 /// `motionFrom`.
 pub(super) fn validate_motion(node: &Node, style_known: bool) -> Result<(), String> {
-    if !style_known && let Some(value) = node.style.get_key(StyleKey::Transition) {
-        let Some(transitions) = value.as_object() else {
+    if !style_known && let Some(value) = node.style.field_of(StyleKey::Transition) {
+        let Some(transitions) = value.entries() else {
             return Err(format!("transition must be an object on {}", node.id));
         };
         for (property, value) in transitions {
             // `layout`: how a node with `layout` moves to a new box.
-            if !matches!(property.as_str(), "all" | "layout")
-                && !MOTION_PROPERTIES.contains(&property.as_str())
-            {
+            if !matches!(property, "all" | "layout") && !MOTION_PROPERTIES.contains(&property) {
                 return Err(format!(
                     "Unsupported transition property on {}: {property}",
                     node.id
                 ));
             }
-            let Some(config) = value.as_object() else {
+            let Some(config) = value.entries() else {
                 return Err(format!(
                     "transition.{property} must be an object on {}",
                     node.id
                 ));
             };
-            for key in config.keys() {
-                if !matches!(key.as_str(), "duration" | "delay" | "easing") {
+            for (key, _) in config {
+                if !matches!(key, "duration" | "delay" | "easing") {
                     return Err(format!(
                         "Unsupported transition option on {}: {property}.{key}",
                         node.id
@@ -156,7 +133,7 @@ pub(super) fn validate_motion(node: &Node, style_known: bool) -> Result<(), Stri
                 }
             }
             for key in ["duration", "delay"] {
-                if let Some(value) = config.get(key) {
+                if let Some(value) = value.field(key) {
                     let Some(value) = value.as_f64().filter(|value| value.is_finite()) else {
                         return Err(format!(
                             "transition.{property}.{key} must be a finite number on {}",
@@ -171,7 +148,7 @@ pub(super) fn validate_motion(node: &Node, style_known: bool) -> Result<(), Stri
                     }
                 }
             }
-            if let Some(easing) = config.get("easing")
+            if let Some(easing) = value.field("easing")
                 && let Err(error) = crate::tree::validate_easing(easing)
             {
                 return Err(format!(
@@ -182,64 +159,39 @@ pub(super) fn validate_motion(node: &Node, style_known: bool) -> Result<(), Stri
         }
     }
 
-    if !node.extra().motion_from.is_null() {
-        let Some(values) = node.extra().motion_from.as_object() else {
-            return Err(format!("motionFrom must be an object on {}", node.id));
-        };
-        for (property, value) in values {
-            if property == "transform" {
-                if !value.is_object() {
-                    return Err(format!(
-                        "motionFrom.transform must be a transform object on {}",
-                        node.id
-                    ));
-                }
-                continue;
-            }
-            if !NUMERIC_MOTION_PROPERTIES.contains(&property.as_str()) {
-                return Err(format!(
-                    "Unsupported motionFrom property on {}: {property}",
-                    node.id
-                ));
-            }
-            if value.as_f64().is_none_or(|value| !value.is_finite()) {
-                return Err(format!(
-                    "motionFrom.{property} must be a finite number on {}",
-                    node.id
-                ));
-            }
-        }
+    if let Some(from) = &node.extra().motion_from {
+        from.validate(&node.id)?;
     }
     Ok(())
 }
 
 pub(super) const MAX_BOX_SHADOWS: usize = 8;
 
-pub(super) fn valid_box_shadow(value: &Value) -> bool {
-    let one = |value: &Value| {
-        value.as_object().is_some_and(|shadow| {
-            shadow.get("color").is_some_and(Value::is_string)
-                && ["x", "y", "spread"].iter().all(|key| {
-                    shadow
-                        .get(*key)
-                        .is_none_or(|value| value.as_f64().is_some_and(f64::is_finite))
+pub(super) fn valid_box_shadow(value: View<'_>) -> bool {
+    let one = |shadow: View<'_>| {
+        shadow.is_object()
+            && shadow.field("color").is_some_and(View::is_string)
+            && ["x", "y", "spread"].iter().all(|key| {
+                shadow
+                    .field(key)
+                    .is_none_or(|value| value.as_f64().is_some_and(f64::is_finite))
+            })
+            && shadow.field("blur").is_none_or(|value| {
+                value
+                    .as_f64()
+                    .is_some_and(|blur| blur.is_finite() && blur >= 0.0)
+            })
+            && shadow
+                .field("inset")
+                .is_none_or(|inset| inset.as_bool().is_some())
+            && shadow.entries().is_some_and(|mut keys| {
+                keys.all(|(key, _)| {
+                    matches!(key, "x" | "y" | "blur" | "spread" | "color" | "inset")
                 })
-                && shadow.get("blur").is_none_or(|value| {
-                    value
-                        .as_f64()
-                        .is_some_and(|blur| blur.is_finite() && blur >= 0.0)
-                })
-                && shadow.get("inset").is_none_or(Value::is_boolean)
-                && shadow.keys().all(|key| {
-                    matches!(
-                        key.as_str(),
-                        "x" | "y" | "blur" | "spread" | "color" | "inset"
-                    )
-                })
-        })
+            })
     };
-    match value {
-        Value::Array(items) => items.len() <= MAX_BOX_SHADOWS && items.iter().all(one),
-        _ => one(value),
+    match value.as_array() {
+        Some(items) => items.len() <= MAX_BOX_SHADOWS && items.into_iter().all(one),
+        None => one(value),
     }
 }

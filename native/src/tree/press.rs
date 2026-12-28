@@ -4,7 +4,7 @@
 //! reaches them; and click counting at the system's double-click time and distance, which
 //! `clickCount`, `doubleClick`, a click's details and multi-click text selection share.
 use super::*;
-use crate::event::Keys;
+use crate::event::{Keys, PointerDetails, PointerEvent, WheelEvent};
 use crate::protocol::pointer_handlers;
 use std::time::{Duration, Instant};
 
@@ -311,34 +311,43 @@ impl Tree {
         }
     }
 
-    /// An element pointer event for `id` at the pointer, placed in `at` (`id`, or the text
+    /// An element pointer event's details for the pointer, placed in `at` (`id`, or the text
     /// holding a clicked run).
-    fn pointer_event(
-        &self,
-        kind: &str,
-        id: &str,
-        at: &str,
-        button: i64,
-        pressure: f64,
-        clicks: u32,
-    ) -> Value {
+    fn pointer_details(&self, at: &str, button: i64, pressure: f64, clicks: u32) -> PointerDetails {
         let (x, y) = self.pointer_in(at);
         let device = &self.press.device;
-        let keys = &self.press.keys;
-        json!({
-            "type": kind, "id": id, "x": x, "y": y,
-            "windowX": (self.mouse.0 * 10.0).round() / 10.0,
-            "windowY": (self.mouse.1 * 10.0).round() / 10.0,
-            "button": button, "clickCount": clicks, "pointerType": device.kind.name(),
-            "pressure": pressure, "tiltX": device.tilt_x, "tiltY": device.tilt_y, "twist": device.twist,
-            "ctrlKey": keys.ctrl, "altKey": keys.alt, "shiftKey": keys.shift, "metaKey": keys.meta
-        })
+        PointerDetails {
+            x,
+            y,
+            window_x: (self.mouse.0 * 10.0).round() / 10.0,
+            window_y: (self.mouse.1 * 10.0).round() / 10.0,
+            button,
+            click_count: clicks,
+            pointer_type: device.kind.name(),
+            pressure,
+            tilt_x: device.tilt_x,
+            tilt_y: device.tilt_y,
+            twist: device.twist,
+            keys: self.press.keys,
+        }
+    }
+
+    /// An element pointer event of `id` at the pointer.
+    fn pointer_event(&self, id: &str, button: i64, pressure: f64, clicks: u32) -> PointerEvent {
+        PointerEvent {
+            id: id.to_string(),
+            details: self.pointer_details(id, button, pressure, clicks),
+        }
     }
 
     /// The `click` of `id` (a button, a pressable, a text's run placed in `at`) with the
     /// press's details.
     pub(super) fn click_event(&self, id: &str, at: &str) -> Event {
-        Event::Json(self.pointer_event("click", id, at, 0, 0.0, self.press.count))
+        Event::Click(Click {
+            id: id.to_string(),
+            index: None,
+            pointer: Some(self.pointer_details(at, 0, 0.0, self.press.count)),
+        })
     }
 
     /// A press of `button` on `target` (the node under the pointer) begins: counted, and
@@ -364,14 +373,7 @@ impl Tree {
         let events = downs
             .iter()
             .map(|id| {
-                Event::Json(self.pointer_event(
-                    "pointerDown",
-                    id,
-                    id,
-                    button,
-                    pressure,
-                    self.press.count,
-                ))
+                Event::PointerDown(self.pointer_event(id, button, pressure, self.press.count))
             })
             .collect();
         self.press.downs = downs;
@@ -388,9 +390,7 @@ impl Tree {
         let path = self.hover_path();
         self.handler_targets(&path, pointer_handlers::PRESS)
             .iter()
-            .map(|id| {
-                Event::Json(self.pointer_event("pointerUp", id, id, button, 0.0, self.press.count))
-            })
+            .map(|id| Event::PointerUp(self.pointer_event(id, button, 0.0, self.press.count)))
             .collect()
     }
 
@@ -404,16 +404,7 @@ impl Tree {
         downs
             .iter()
             .filter(|id| self.entries.contains_key(id.as_str()))
-            .map(|id| {
-                Event::Json(self.pointer_event(
-                    "pointerCancel",
-                    id,
-                    id,
-                    button,
-                    0.0,
-                    self.press.count,
-                ))
-            })
+            .map(|id| Event::PointerCancel(self.pointer_event(id, button, 0.0, self.press.count)))
             .collect()
     }
 
@@ -429,7 +420,7 @@ impl Tree {
         targets
             .iter()
             .filter(|id| path.contains(id) && !self.blocked(id))
-            .map(|id| Event::Json(self.pointer_event("doubleClick", id, id, 0, 0.0, 2)))
+            .map(|id| Event::DoubleClick(self.pointer_event(id, 0, 0.0, 2)))
             .collect()
     }
 
@@ -485,12 +476,15 @@ impl Tree {
         let events = targets
             .iter()
             .map(|id| {
-                let mut event = self.pointer_event("wheel", id, id, 0, 0.0, 0);
-                let fields = event.as_object_mut().expect("an event is an object");
-                fields.insert("deltaX".into(), turn.delta.0.into());
-                fields.insert("deltaY".into(), turn.delta.1.into());
-                fields.insert("seq".into(), seq.into());
-                Event::Json(event)
+                Event::Wheel(WheelEvent {
+                    id: id.clone(),
+                    details: self.pointer_details(id, 0, 0.0, 0),
+                    turn: crate::event::WheelTurn {
+                        delta_x: turn.delta.0,
+                        delta_y: turn.delta.1,
+                        seq,
+                    },
+                })
             })
             .collect();
         self.press.wheels.push_back(HeldWheel {

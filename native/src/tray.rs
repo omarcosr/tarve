@@ -15,42 +15,42 @@
 //! `Command::TrayEvent`, naming the icon (`tray`). Whether an icon can be seen is the
 //! `trayAvailability` event (no tray host, no tray on the platform), never an error.
 
+use crate::event::{Event, TrayAvailability, TrayRectAnswer};
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+use crate::event::{TrayInput, TrayMenuChoice};
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 use crate::menu::MenuCommand;
 use crate::protocol::{Command, TrayOptions};
-use serde_json::{Value, json};
 use winit::event_loop::EventLoopProxy;
 
 /// The icon a `tray` command without an id names.
 pub const DEFAULT_ID: &str = "tray";
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-fn send(proxy: &EventLoopProxy<Command>, event: Value) {
+#[cfg(target_os = "linux")]
+fn send(proxy: &EventLoopProxy<Command>, event: Event) {
     let _ = proxy.send_event(Command::TrayEvent { event });
 }
 
 /// The `trayAvailability` event of icon `tray`: it can be seen, or why not.
-pub fn availability(tray: &str, supported: bool, reason: Option<String>) -> Value {
-    let available = supported && reason.is_none();
-    let mut event = json!({
-        "type":"trayAvailability", "tray":tray, "supported":supported, "available":available
-    });
-    if let Some(reason) = reason {
-        event["reason"] = json!(reason);
-    }
-    event
+pub fn availability(tray: &str, supported: bool, reason: Option<String>) -> Event {
+    Event::TrayAvailability(TrayAvailability {
+        available: supported && reason.is_none(),
+        reason,
+        supported,
+        tray: tray.to_string(),
+    })
 }
 
 /// A press on icon `tray` (`click`, `doubleClick`, `rightClick`), at a screen point (physical
 /// px) where the system tells it.
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
-pub fn input_event(tray: &str, action: &str, at: Option<(i32, i32)>) -> Value {
-    let mut event = json!({"type":"tray", "action":action, "tray":tray});
-    if let Some((x, y)) = at {
-        event["x"] = x.into();
-        event["y"] = y.into();
-    }
-    event
+pub fn input_event(tray: &str, action: &'static str, at: Option<(i32, i32)>) -> Event {
+    Event::Tray(TrayInput {
+        action,
+        tray: tray.to_string(),
+        x: at.map(|(x, _)| x),
+        y: at.map(|(_, y)| y),
+    })
 }
 
 /// Whether a keyboard selection of icon `uid` at `now` is the same keystroke as the last one
@@ -67,48 +67,68 @@ pub fn repeated_key_select(
 }
 
 /// What choosing an item of icon `tray`'s menu sends: `trayMenu` with the item's id, or
-/// `trayEdit` for an Edit role, which the runtime runs on the focused field. None for an item
+/// `TrayEdit` for an Edit role, which the runtime runs on the focused field. None for an item
 /// without an id.
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
-pub fn menu_event(tray: &str, command: &MenuCommand) -> Option<Value> {
+pub fn menu_event(tray: &str, command: &MenuCommand) -> Option<Command> {
     match command {
-        MenuCommand::Item(id) if !id.is_empty() => {
-            Some(json!({"type":"trayMenu", "id":id, "tray":tray}))
-        }
+        MenuCommand::Item(id) if !id.is_empty() => Some(Command::TrayEvent {
+            event: Event::TrayMenu(TrayMenuChoice {
+                id: id.clone(),
+                tray: tray.to_string(),
+            }),
+        }),
         MenuCommand::Item(_) => None,
-        MenuCommand::Edit(action) => Some(json!({"type":"trayEdit", "action":action.name()})),
+        MenuCommand::Edit(action) => Some(Command::TrayEdit { action: *action }),
     }
 }
 
 /// The `trayRect` answer: icon `tray`'s screen rectangle in physical px, or why there is none.
-pub fn rect_answer(request_id: &str, tray: &str, rect: Result<[i32; 4], (bool, String)>) -> Value {
-    match rect {
-        Ok([x, y, width, height]) => json!({
-            "type":"trayRect", "requestId":request_id, "tray":tray, "supported":true,
-            "x":x, "y":y, "width":width, "height":height
-        }),
-        Err((supported, error)) => json!({
-            "type":"trayRect", "requestId":request_id, "tray":tray, "supported":supported,
-            "error":error
-        }),
+pub fn rect_answer(request_id: &str, tray: &str, rect: Result<[i32; 4], (bool, String)>) -> Event {
+    let (supported, error, rect) = match rect {
+        Ok(rect) => (true, None, Some(rect)),
+        Err((supported, error)) => (supported, Some(error), None),
+    };
+    Event::TrayRect(TrayRectAnswer {
+        error,
+        height: rect.map(|rect| rect[3]),
+        request_id: request_id.to_string(),
+        supported,
+        tray: tray.to_string(),
+        width: rect.map(|rect| rect[2]),
+        x: rect.map(|rect| rect[0]),
+        y: rect.map(|rect| rect[1]),
+    })
+}
+
+/// The icon a tray command carries, decoded; None when it carries none or empty bytes.
+pub(crate) fn icon_pixels(
+    icon: Option<&crate::image_data::IconImage>,
+) -> Result<Option<crate::image_data::IconPixels>, String> {
+    use crate::image_data::{IconData, IconPixels};
+    let Some(icon) = icon else { return Ok(None) };
+    match icon.data().map_err(|error| format!("tray icon: {error}"))? {
+        IconData::Encoded(data) => Ok(icon_bytes(data)?
+            .map(|bytes| decode_icon(&bytes))
+            .transpose()?
+            .map(IconPixels::Rgba)),
+        IconData::Pixels(pixels) => Ok(Some(pixels)),
     }
 }
 
-/// The icon bytes a tray command carries; None when it carries none or empty ones.
-pub fn icon_bytes(
-    data: Option<&crate::protocol::Payload>,
+/// The bytes of an encoded tray icon; None when they are empty.
+fn icon_bytes(
+    data: &crate::protocol::Payload,
 ) -> Result<Option<crate::byte_handles::Bytes>, String> {
-    let Some(data) = data else { return Ok(None) };
     let bytes = data
         .bytes()
         .map_err(|error| format!("tray icon: invalid base64: {error}"))?;
     Ok((!bytes.is_empty()).then_some(bytes))
 }
 
-/// Decodes PNG/JPEG/WebP icon bytes.
+/// Decodes PNG/ICO/JPEG/WebP icon bytes.
 pub fn decode_icon(bytes: &[u8]) -> Result<image::RgbaImage, String> {
-    image::load_from_memory(bytes)
-        .map(|image| image.to_rgba8())
+    crate::image_codecs::decode_icon(bytes, "tray icon")
         .map_err(|error| format!("tray icon: {error}"))
 }
 
@@ -186,10 +206,14 @@ mod windows_impl {
         target[units.len()] = 0;
     }
 
-    fn emit(event: Value) {
+    fn emit(event: Event) {
+        post(Command::TrayEvent { event });
+    }
+
+    fn post(command: Command) {
         SHARED.with(|shared| {
             if let Some(shared) = shared.borrow().as_ref() {
-                send(&shared.proxy, event);
+                let _ = shared.proxy.send_event(command);
             }
         });
     }
@@ -227,12 +251,12 @@ mod windows_impl {
             );
             PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
-            let event = (command as usize)
+            let chosen = (command as usize)
                 .checked_sub(1)
                 .and_then(|index| commands.get(index))
                 .and_then(|command| menu_event(&tray, command));
-            if let Some(event) = event {
-                emit(event);
+            if let Some(chosen) = chosen {
+                post(chosen);
             }
         }
     }
@@ -280,7 +304,7 @@ mod windows_impl {
                     emit(input_event(&tray, "rightClick", Some(at)));
                     show_menu(hwnd, uid, at);
                 }
-                NIN_BALLOONUSERCLICK => emit(json!({"type":"notificationClick"})),
+                NIN_BALLOONUSERCLICK => emit(Event::NotificationClick(Default::default())),
                 _ => {}
             }
             return 0;
@@ -292,16 +316,21 @@ mod windows_impl {
         });
         if recreate {
             // Explorer restarted: the shell forgot every icon.
-            emit(json!({"type":"trayRecreate"}));
+            post(Command::TrayRecreate);
             return 0;
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    fn load_icon(bytes: &[u8]) -> Result<HICON, String> {
+    fn load_icon(pixels: &crate::image_data::IconPixels) -> Result<HICON, String> {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
-        sized_icon(&decode_icon(bytes)?, size)
-            .ok_or_else(|| "tray icon: CreateIconIndirect failed".into())
+        match pixels {
+            crate::image_data::IconPixels::Rgba(image) => {
+                sized_icon(image, size).ok_or_else(|| "tray icon: CreateIconIndirect failed".into())
+            }
+            crate::image_data::IconPixels::Resource => crate::image_data::module_icon_handle(size)
+                .map_err(|error| format!("tray icon: {error}")),
+        }
     }
 
     /// `image` as a `size`² icon; `None` when Windows cannot make it.
@@ -350,7 +379,7 @@ mod windows_impl {
 
         /// Adds or refreshes the shell icon (`force_add` re-adds after Explorer restarts);
         /// returns the `trayAvailability` event when whether it shows changed.
-        fn publish(&mut self, hwnd: HWND, force_add: bool) -> Option<Value> {
+        fn publish(&mut self, hwnd: HWND, force_add: bool) -> Option<Event> {
             if self.icon.is_null() {
                 return None;
             }
@@ -455,7 +484,7 @@ mod windows_impl {
             &mut self,
             tray: &str,
             options: Option<TrayOptions>,
-        ) -> Result<Option<Value>, String> {
+        ) -> Result<Option<Event>, String> {
             let at = self.icons.iter().position(|icon| icon.tray == tray);
             let Some(options) = options else {
                 if let Some(at) = at {
@@ -489,8 +518,8 @@ mod windows_impl {
             });
             let icon = &mut self.icons[at];
             if options.icon_data.is_some() || icon.icon.is_null() {
-                let (handle, owned) = match icon_bytes(options.icon_data.as_ref())? {
-                    Some(bytes) => (load_icon(&bytes)?, true),
+                let (handle, owned) = match icon_pixels(options.icon_data.as_ref())? {
+                    Some(pixels) => (load_icon(&pixels)?, true),
                     None => (unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }, false),
                 };
                 icon.release_icon();
@@ -515,7 +544,7 @@ mod windows_impl {
 
         /// Adds or refreshes every shell icon (`force_add` re-adds them after Explorer
         /// restarts); the `trayAvailability` events of those whose showing changed.
-        pub fn publish(&mut self, force_add: bool) -> Vec<Value> {
+        pub fn publish(&mut self, force_add: bool) -> Vec<Event> {
             let hwnd = self.hwnd;
             self.icons
                 .iter_mut()
@@ -627,7 +656,7 @@ impl Tray {
         &mut self,
         tray: &str,
         options: Option<TrayOptions>,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Event>, String> {
         Ok(options.map(|_| availability(tray, false, Some(UNSUPPORTED.into()))))
     }
     pub fn rect(&self, _tray: &str) -> Result<[i32; 4], (bool, String)> {
@@ -639,21 +668,22 @@ impl Tray {
 mod tests {
     use super::*;
     use crate::tree::EditAction;
+    use serde_json::{Value, json};
 
     #[test]
     fn menu_choices_name_their_icon_and_edit_roles_go_to_the_runtime() {
-        assert_eq!(
+        assert!(matches!(
             menu_event("player", &MenuCommand::Item("quit".into())),
-            Some(json!({"type":"trayMenu", "id":"quit", "tray":"player"}))
-        );
-        assert_eq!(
+            Some(Command::TrayEvent { event })
+                if event == json!({"type":"trayMenu", "id":"quit", "tray":"player"})
+        ));
+        assert!(matches!(
             menu_event("player", &MenuCommand::Edit(EditAction::Paste)),
-            Some(json!({"type":"trayEdit", "action":"paste"}))
-        );
-        assert_eq!(
-            menu_event("player", &MenuCommand::Item(String::new())),
-            None
-        );
+            Some(Command::TrayEdit {
+                action: EditAction::Paste
+            })
+        ));
+        assert!(menu_event("player", &MenuCommand::Item(String::new())).is_none());
         assert_eq!(
             input_event("player", "rightClick", Some((10, -4))),
             json!({"type":"tray", "action":"rightClick", "tray":"player", "x":10, "y":-4})
@@ -698,16 +728,21 @@ mod tests {
 
     #[test]
     fn tray_icon_bytes_come_from_a_byte_handle_or_base64() {
-        let parse = |value: Value| {
-            let options: TrayOptions = serde_json::from_value(value).unwrap();
-            icon_bytes(options.icon_data.as_ref()).map(|bytes| bytes.map(|bytes| bytes.to_vec()))
+        let bytes = |options: TrayOptions| match options.icon_data.as_ref().map(|icon| icon.data())
+        {
+            Some(Ok(crate::image_data::IconData::Encoded(data))) => {
+                icon_bytes(data).map(|bytes| bytes.map(|bytes| bytes.to_vec()))
+            }
+            None => Ok(None),
+            _ => Err("not encoded bytes".to_string()),
         };
+        let parse = |value: Value| bytes(serde_json::from_value(value).unwrap());
         let handle = crate::byte_handles::put(std::sync::Arc::from(&[1u8, 2, 3][..]));
         let options: TrayOptions = serde_json::from_value(json!({"iconData": handle})).unwrap();
         crate::byte_handles::release(handle);
         assert_eq!(
-            icon_bytes(options.icon_data.as_ref()).unwrap().as_deref(),
-            Some(&[1u8, 2, 3][..]),
+            bytes(options),
+            Ok(Some(vec![1u8, 2, 3])),
             "the bytes outlive the handle the host released after sending"
         );
         assert_eq!(parse(json!({"iconData": "AQID"})), Ok(Some(vec![1, 2, 3])));

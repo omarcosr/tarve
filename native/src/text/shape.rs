@@ -135,21 +135,21 @@ impl TextEngine {
     /// whose content changes every frame keeps its style). The kept style holds the object, so
     /// a new one is never at the same address.
     pub(super) fn style_hash(&mut self, node: &Node) -> u64 {
-        if !node.extra().syntax_theme.is_null()
-            || !node.extra().runs.is_null()
+        if node.extra().syntax_theme.is_set()
+            || node.extra().runs.is_some()
             || node.extra().show_line_numbers
         {
             return text_style_hash(node);
         }
         if let Some((style, hash)) = self.style_hashes.get(&node.key)
-            && std::ptr::eq::<serde_json::Value>(&**style, &*node.style)
+            && crate::protocol::NodeStyle::ptr_eq(style, &node.style)
         {
             return *hash;
         }
         let hash = match self.batch_style_hashes.as_mut() {
             Some(batch) => *batch
                 .entry((
-                    std::ptr::from_ref::<serde_json::Value>(&*node.style) as usize,
+                    node.style.as_ptr() as usize,
                     crate::environment::text_scale().to_bits(),
                 ))
                 .or_insert_with(|| text_style_hash(node)),
@@ -270,7 +270,7 @@ impl TextEngine {
         // default 8).
         let tab_spacing = content.contains('\t').then(|| {
             let space = self.space_advance(node);
-            (space * node.number("tabSize", 8.0).max(1.0), space)
+            (space * node.number(StyleKey::TabSize, 8.0).max(1.0), space)
         });
         let tabs: Vec<usize> = if tab_spacing.is_some() {
             content
@@ -299,7 +299,7 @@ impl TextEngine {
     /// The advance of a space in the node's font, for tab widths.
     pub(super) fn space_advance(&mut self, node: &Node) -> f32 {
         let size = node.font_size(14.0);
-        let family = node.optional_string("fontFamily");
+        let family = node.optional_string(StyleKey::FontFamily);
         if let Some((bits, last_family, advance)) = &self.space_advance
             && *bits == size.to_bits()
             && last_family.as_deref() == family
@@ -439,7 +439,7 @@ fn build_layout(
     // the font size. Fonts without the axis ignore it.
     builder.push_default(optical_size(node.font_size(14.0)));
     builder.push_default(StyleProperty::FontWeight(FontWeight::new(
-        node.number("fontWeight", 400.0),
+        node.number(StyleKey::FontWeight, 400.0),
     )));
     builder.push_default(StyleProperty::FontFamily(node_font_family(
         node,
@@ -454,13 +454,16 @@ fn build_layout(
         builder.push_default(StyleProperty::TextWrapMode(parley::TextWrapMode::NoWrap));
     }
     push_wrap_style(&mut builder, node);
-    if matches!(node.string("fontStyle", "normal"), "italic" | "oblique") {
+    if matches!(
+        node.string(StyleKey::FontStyle, "normal"),
+        "italic" | "oblique"
+    ) {
         builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
     }
-    if let Some(spacing) = node.style["letterSpacing"].as_f64() {
+    if let Some(spacing) = node.style.at(StyleKey::LetterSpacing).as_f64() {
         builder.push_default(StyleProperty::LetterSpacing(spacing as f32));
     }
-    if let Some(spacing) = node.style["wordSpacing"].as_f64() {
+    if let Some(spacing) = node.style.at(StyleKey::WordSpacing).as_f64() {
         builder.push_default(StyleProperty::WordSpacing(spacing as f32));
     }
     if let Some(features) = font_features(&node.style) {
@@ -550,7 +553,9 @@ fn build_layout(
     }
     let mut layout = compact(builder.build(content));
     // CSS `text-indent`: the text's first line, not each chunk's.
-    if let Some(indent) = node.style["textIndent"]
+    if let Some(indent) = node
+        .style
+        .at(StyleKey::TextIndent)
         .as_f64()
         .filter(|indent| indent.is_finite() && *indent != 0.0)
         && offset.is_none_or(|(at, _)| at == 0)
@@ -589,8 +594,8 @@ fn letter_spacing_at(node: &Node, runs: &[TextRun<'_>], index: usize) -> f32 {
     runs.iter()
         .rev()
         .find(|run| run.start <= index && index < run.end)
-        .and_then(|run| run.style["letterSpacing"].as_f64())
-        .or_else(|| node.style["letterSpacing"].as_f64())
+        .and_then(|run| run.style.at(StyleKey::LetterSpacing).as_f64())
+        .or_else(|| node.style.at(StyleKey::LetterSpacing).as_f64())
         .unwrap_or(0.0) as f32
 }
 

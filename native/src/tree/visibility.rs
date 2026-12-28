@@ -14,12 +14,12 @@ impl Tree {
         let node = &entry.node;
         let state = self.visual_state_for(&node.id, node);
         if let Some(track) = entry.motion("visibility").filter(|track| {
-            track.state_driven || !visual_state_overrides(node, "visibility", state)
+            track.state_driven || !visual_state_overrides(node, StyleKey::Visibility, state)
         }) {
             // CSS interpolates it discretely: visible all the way when either end is.
             return Some(track.current.first().is_none_or(|value| *value <= 0.0));
         }
-        match visual_value(node, "visibility", state).as_str() {
+        match visual_value(node, StyleKey::Visibility, state).as_str() {
             Some("hidden") => Some(true),
             Some("visible") => Some(false),
             _ => None,

@@ -615,7 +615,7 @@ fn removed_images_are_released_from_cache() {
     let path = std::env::temp_dir().join(format!("tarve-image-cache-{}.png", std::process::id()));
     image::RgbaImage::new(4, 4).save(&path).unwrap();
     let mut image = node("image", "image", json!({"width":4,"height":4}), vec![]);
-    image.extra_mut().src = path.to_string_lossy().into_owned();
+    image.extra_mut().src = path.to_string_lossy().into_owned().into();
     let mut tree = Tree::new(root(vec![image]));
     tree.compute(100.0, 100.0).unwrap();
     tree.scene(1.0);
@@ -648,7 +648,7 @@ fn released_image_pixels_come_back_when_a_texture_needs_them() {
         .save(&path)
         .unwrap();
     let mut image = node("image", "image", json!({"width":4,"height":4}), vec![]);
-    image.extra_mut().src = path.to_string_lossy().into_owned();
+    image.extra_mut().src = path.to_string_lossy().into_owned().into();
     let mut tree = Tree::new(root(vec![image]));
     tree.compute(100.0, 100.0).unwrap();
     tree.scene(1.0);

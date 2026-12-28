@@ -248,7 +248,7 @@ function nativeEnv(): NodeJS.ProcessEnv {
 }
 
 function nativeTest(): string {
-  const built = spawnSync("cargo", ["test", "--locked", "--manifest-path", join(root, "native/Cargo.toml"), "--profile", values.profile!, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
+  const built = spawnSync("cargo", ["test", "--locked", "--manifest-path", join(root, "native/Cargo.toml"), "-p", "tarve_native", "--profile", values.profile!, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
     { cwd: root, env: nativeEnv(), encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1 << 28 });
   if (built.status !== 0) throw new Error("the native test did not build");
   for (const line of built.stdout.split("\n")) {

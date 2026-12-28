@@ -9,7 +9,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { PROTOCOL_VERSION } from "../protocol/src/index";
 import { nativePath } from "#tarve/runtime";
-import { androidConfig, ANDROID_ABIS, isAndroidTarget } from "./android-build";
+import { abisOf, androidConfig, ANDROID_ABIS, isAndroidTarget } from "./android-build";
 import { ANDROID_RUNTIME_PACKAGE, androidRuntimeDirectory } from "./android-runtime";
 import { androidNdk, androidSdk, buildTools, jdk, platformJar } from "./android-sdk";
 import { NATIVE_RUNTIME_MANIFEST_NAME } from "./native-runtime";
@@ -20,6 +20,7 @@ import { discoverPlugins, findPackageRoot } from "./src/plugins/discovery";
 import { BUILD_TARGETS, PACKAGED_TARGETS, hostBuildTarget, isBuildTarget, targetConfig } from "./targets";
 import { privateKeyObject, loadUpdatePrivateKey } from "./updates-build";
 import { chosenSignTool, findSignTool, windowsSignConfig } from "./windows-sign";
+import { RUST_ANDROID_TRIPLES, RUST_TRIPLES, cargoMetadata, extraVersions, rustFeatures, rustManifestPath, rustPackage, tarveLockPath } from "./rust-app";
 
 export type DoctorStatus = "ok" | "info" | "warn" | "error";
 
@@ -62,6 +63,8 @@ export function isDoctorTarget(value: string): boolean {
 
 const MIN_BUN = "1.4.0";
 const MIN_NODE = "26.10.0";
+/** rust/tarve is edition 2024 and uses let chains, stable since Rust 1.88. */
+const MIN_RUST = "1.88.0";
 
 const runTool = (command: string, args: readonly string[]): ToolResult | undefined => {
   const result = spawnSync(command, [...args], { encoding: "utf8", windowsHide: true, timeout: 20_000 });
@@ -70,6 +73,22 @@ const runTool = (command: string, args: readonly string[]): ToolResult | undefin
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * A Rust app's Cargo.lock against the lock Tarve was tested with (create-tarve writes that one):
+ * crates built in more versions than Tarve builds them, as `cargo update` can leave them.
+ */
+function rustDependencies(manifest: string, add: (area: string, name: string, status: DoctorStatus, detail: string, fix?: string) => void): void {
+  const appLock = join(cargoMetadata(manifest).workspace_root, "Cargo.lock");
+  const tarveLock = tarveLockPath(manifest);
+  if (!tarveLock) return add("Project", "dependencies", "info", "the tarve crate's workspace has no Cargo.lock: versions not compared with Tarve's tested ones");
+  const extra = extraVersions(readFileSync(appLock, "utf8"), readFileSync(tarveLock, "utf8"));
+  if (!extra.length) return add("Project", "dependencies", "ok", "no crate built in more versions than in Tarve's tested lock");
+  // A per-crate `cargo update --precise` cannot undo it: the extra version is what a newer dependent
+  // requires (skrifa 0.50 needs read-fonts 0.47). Tarve's lock, seeded again, brings back every
+  // tested version; Cargo resolves the app's own crates that lock does not hold again.
+  add("Project", "dependencies", "warn", `${extra.length} crate${extra.length === 1 ? "" : "s"} built in more versions than in Tarve's tested lock, each a larger executable: ${extra.map(({ name, versions }) => `${name} ${versions.join(" + ")}`).join(", ")}`, `back to Tarve's tested versions: copy ${tarveLock} over ${appLock} and build (Cargo keeps them, and resolves your own dependencies again)`);
 }
 
 /** Every check, in report order. */
@@ -120,9 +139,44 @@ export function doctor(options: DoctorOptions = {}): DoctorCheck[] {
   add("Toolchains", "txiki.js", tjs ? "ok" : "info", tjs ?? "not found", tjs ? undefined : "only for tarve build --runtime txiki: install txiki.js (or set TARVE_TXIKI)");
   const go = version("go", ["version"], /go(\d+\.\d+(?:\.\d+)?)/);
   add("Toolchains", "Go", go ? "ok" : "info", go ?? "not found", go ? undefined : "only for Go apps (go/tarve): install Go from https://go.dev");
+  // A Rust app: the entry is its crate (directory or Cargo.toml), or the working directory is.
+  const rust = rustManifestPath(options.entry ? resolve(cwd, options.entry) : cwd);
+  const rustc = version("rustc", ["--version"], /rustc (\d+\.\d+\.\d+)/);
+  const cargo = version("cargo", ["--version"], /cargo (\d+\.\d+\.\d+)/);
+  if (!rustc || !cargo) {
+    add("Toolchains", "Rust", rust ? "error" : "info", `${[!rustc && "rustc", !cargo && "cargo"].filter(Boolean).join(" and ")} not found`, rust ? "install Rust from https://rustup.rs" : "only for Rust apps (rust/tarve): install Rust from https://rustup.rs");
+  } else if (compareVersions(rustc, MIN_RUST) < 0) {
+    add("Toolchains", "Rust", rust ? "error" : "warn", `rustc ${rustc}: Rust apps need ${MIN_RUST}+`, "rustup update");
+  } else {
+    add("Toolchains", "Rust", "ok", `rustc ${rustc}, cargo ${cargo}`);
+  }
+  if (rust && rustc) {
+    const installed = exec("rustup", ["target", "list", "--installed"]);
+    const triples = installed && installed.status === 0 ? installed.stdout.split(/\r?\n/).map(line => line.trim()) : undefined;
+    for (const target of targets) {
+      if (isAndroidTarget(target)) {
+        // The app's binary is linked for each ABI as its APK's library (tarve build --target android).
+        for (const abi of abisOf(target)) {
+          const triple = RUST_ANDROID_TRIPLES[abi];
+          if (!triples) add("Toolchains", `Rust ${abi}`, "info", `rustup not found: ${triple} not checked`, `the Rust standard library for ${triple} must be installed`);
+          else if (!triples.includes(triple)) add("Toolchains", `Rust ${abi}`, "error", `${triple} is not installed`, `rustup target add ${triple}`);
+          else add("Toolchains", `Rust ${abi}`, "ok", `${triple} installed`);
+        }
+        continue;
+      }
+      const triple = RUST_TRIPLES[target as keyof typeof RUST_TRIPLES];
+      if (!triple) add("Toolchains", `Rust ${target}`, "error", "Rust apps build for windows-x64 and linux-x64 only", "drop this --target");
+      else if (target === host) continue;
+      else if (!triples) add("Toolchains", `Rust ${target}`, "info", `rustup not found: ${triple} not checked`, `the Rust standard library for ${triple} must be installed`);
+      else if (!triples.includes(triple)) add("Toolchains", `Rust ${target}`, "error", `${triple} is not installed`, `rustup target add ${triple}; cross builds also need a linker for it`);
+      else add("Toolchains", `Rust ${target}`, "ok", `${triple} installed (cross builds also need a linker and C compiler for it)`);
+    }
+  }
 
   // ---- native runtime -----------------------------------------------------------------------
-  if (host) {
+  // A Rust app links the runtime into its executable: the shared library is not what it runs on.
+  if (rust) add("Native", "library", "info", "not used: a Rust app links Tarve's native runtime into its executable (tarve build); Cargo builds it from the tarve crate");
+  if (host && !rust) {
     let library: string | undefined;
     try {
       library = (options.nativeLibrary ?? nativePath)();
@@ -179,37 +233,52 @@ export function doctor(options: DoctorOptions = {}): DoctorCheck[] {
   if (sdk) {
     android("build-tools", () => buildTools(sdk!), buildsAndroid, 'sdkmanager "build-tools;35.0.0"');
     android("platform", () => platformJar(sdk!), buildsAndroid, 'sdkmanager "platforms;android-35"');
-    android("NDK", () => androidNdk(sdk), false, 'only for Go apps and building the runtime: sdkmanager "ndk;27.2.12479018"');
+    android("NDK", () => androidNdk(sdk), buildsAndroid && rust !== undefined, rust ? 'a Rust app is compiled and linked for Android by the NDK: sdkmanager "ndk;27.2.12479018", or set ANDROID_NDK_HOME' : 'only for Go apps and building the runtime: sdkmanager "ndk;27.2.12479018"');
   }
   android("JDK", () => dirname(jdk().java), buildsAndroid, "only for Android builds (signing, dex): install a JDK 17+ and set JAVA_HOME");
-  const runtimes = androidRuntimeDirectory(env, options.packageRoot);
-  const missingAbis = ANDROID_ABIS.filter(abi => runtimes === undefined || !existsSync(join(runtimes, abi, "libtarve_native.so")));
-  add("Android", "runtimes", missingAbis.length ? "info" : "ok", `${missingAbis.length ? `missing ${missingAbis.join(", ")}` : ANDROID_ABIS.join(", ")}${runtimes === undefined ? "" : ` in ${runtimes}`}`,
-    missingAbis.length ? `npm install @tarve/core brings them (its ${ANDROID_RUNTIME_PACKAGE} dependency); in a source checkout run bun run build:native:android` : undefined);
+  if (rust) {
+    add("Android", "runtimes", "info", "not used: a Rust app's APK carries its own library, the app and the runtime linked by Cargo");
+  } else {
+    const runtimes = androidRuntimeDirectory(env, options.packageRoot);
+    const missingAbis = ANDROID_ABIS.filter(abi => runtimes === undefined || !existsSync(join(runtimes, abi, "libtarve_native.so")));
+    add("Android", "runtimes", missingAbis.length ? "info" : "ok", `${missingAbis.length ? `missing ${missingAbis.join(", ")}` : ANDROID_ABIS.join(", ")}${runtimes === undefined ? "" : ` in ${runtimes}`}`,
+      missingAbis.length ? `npm install @tarve/core brings them (its ${ANDROID_RUNTIME_PACKAGE} dependency); in a source checkout run bun run build:native:android` : undefined);
+  }
   if (env.TARVE_ANDROID_KEYSTORE !== undefined && !existsSync(env.TARVE_ANDROID_KEYSTORE)) {
     add("Android", "keystore", buildsAndroid ? "error" : "info", `TARVE_ANDROID_KEYSTORE names a missing file: ${env.TARVE_ANDROID_KEYSTORE}`, "point it at your .jks, or unset it to sign with the debug keystore");
   }
 
   // ---- project ------------------------------------------------------------------------------
-  const entry = resolve(cwd, options.entry ?? "app.tsx");
-  const projectRoot = findPackageRoot(options.entry ? entry : cwd);
+  const entry = rust ?? resolve(cwd, options.entry ?? "app.tsx");
+  const projectRoot = rust ? dirname(rust) : findPackageRoot(options.entry ? entry : cwd);
+  // Where a fix goes: package.json "tarve", or a Rust app's Cargo.toml [package.metadata.tarve].
+  const settings = rust ? "Cargo.toml [package.metadata.tarve]" : 'package.json "tarve"';
   if (!projectRoot) {
     add("Project", "package.json", "info", `none at or above ${cwd}: project checks skipped`, "run tarve doctor in your app's folder (or pass its entry: tarve doctor app.tsx)");
   } else {
-    add("Project", "package.json", "ok", join(projectRoot, "package.json"));
+    add("Project", rust ? "Cargo.toml" : "package.json", "ok", rust ?? join(projectRoot, "package.json"));
     try {
       const metadata = resolveAppMetadata(entry);
       if (metadata.icon) appIconImages(metadata.icon);
       add("Project", "app metadata", "ok", `${metadata.name}${metadata.version ? ` ${metadata.version}` : ""}${metadata.appId ? ` (${metadata.appId})` : ""}`);
       if (!metadata.version) add("Project", "version", "warn", "no version: tarve package (deb, rpm, msix, setup) and updates need one", 'add "version" to package.json (with a "tarve" field) or pass --version');
       else if (!isValidVersion(metadata.version)) add("Project", "version", "error", `${metadata.version} is not a version updates can compare`, "use a semantic version such as 1.2.3 or 1.2.3-beta.1");
-      if (!metadata.appId) add("Project", "app id", "info", "no appId: Windows notifications, media controls and the Linux window class use the executable name", 'set "tarve": { "appId": "Company.App" }');
+      if (!metadata.appId) add("Project", "app id", "info", "no appId: Windows notifications, media controls and the Linux window class use the executable name", rust ? 'set appId = "Company.App" under [package.metadata.tarve] in Cargo.toml' : 'set "tarve": { "appId": "Company.App" }');
     } catch (error) {
-      add("Project", "app metadata", "error", message(error), 'fix package.json "tarve" (name, icon, appId)');
+      add("Project", "app metadata", "error", message(error), `fix ${settings} (name, icon, appId)`);
     }
-    for (const [name, read] of [["associations", () => resolveAppAssociations(entry)], ["Android config", () => androidConfig(entry)]] as const) {
-      try { read(); } catch (error) { add("Project", name, "error", message(error), 'fix package.json "tarve"'); }
+    const reads: [string, () => unknown][] = rust
+      ? [
+        ["associations", () => resolveAppAssociations(entry)],
+        ["tarve crate", () => add("Project", "tarve crate", "ok", rustFeatures(rustPackage(rust), undefined).report)],
+        ["dependencies", () => rustDependencies(rust, add)],
+      ]
+      : [["associations", () => resolveAppAssociations(entry)], ["Android config", () => androidConfig(entry)]];
+    for (const [name, read] of reads) {
+      try { read(); } catch (error) { add("Project", name, "error", message(error), name === "dependencies" ? "fix what Cargo reports (cargo metadata)" : `fix ${settings}`); }
     }
+  }
+  if (projectRoot && !rust) {
     const { plugins, problems } = discoverPlugins({ root: projectRoot });
     for (const problem of problems) add("Project", `plugin ${problem.package}`, "error", problem.message, "update or remove the plugin");
     if (plugins.length) add("Project", "plugins", "ok", plugins.map(plugin => `${plugin.name}@${plugin.version}`).join(", "));
@@ -236,7 +305,8 @@ export function doctor(options: DoctorOptions = {}): DoctorCheck[] {
         if (siblingVersion !== coreVersion) add("Project", `@tarve/${sibling}`, "warn", `${siblingVersion} beside @tarve/core ${coreVersion}`, `install the same version: bun add @tarve/${sibling}@${coreVersion}`);
       }
     }
-
+  }
+  if (projectRoot) {
     // ---- signing ----------------------------------------------------------------------------
     // The passwordEnv value is never printed: a password put there by mistake would show.
     const failure: DoctorStatus = buildsWindows ? "error" : "info";
@@ -244,7 +314,7 @@ export function doctor(options: DoctorOptions = {}): DoctorCheck[] {
     try {
       const sign = windowsSignConfig(entry);
       if (!sign) {
-        add("Signing", "Windows", "info", "not configured: Windows executables, MSIX and installers ship unsigned (SmartScreen warns)", 'set "tarve": { "windows": { "sign": { "certificate": "cert.pfx", "passwordEnv": "CODESIGN_PASSWORD" } } }');
+        add("Signing", "Windows", "info", "not configured: Windows executables, MSIX and installers ship unsigned (SmartScreen warns)", rust ? 'set windows = { sign = { certificate = "cert.pfx", passwordEnv = "CODESIGN_PASSWORD" } } under [package.metadata.tarve] in Cargo.toml' : 'set "tarve": { "windows": { "sign": { "certificate": "cert.pfx", "passwordEnv": "CODESIGN_PASSWORD" } } }');
       } else {
         const problems: string[] = [];
         if (!existsSync(sign.certificate)) problems.push(`certificate ${sign.certificate} not found`);
@@ -256,7 +326,7 @@ export function doctor(options: DoctorOptions = {}): DoctorCheck[] {
         else add("Signing", "Windows", "ok", `${basename(sign.certificate)} with ${basename(tool!)}${sign.passwordEnv ? " (password from the passwordEnv variable)" : ""}${sign.timestampUrl ? "" : "; no timestampUrl: signatures expire with the certificate"}`);
       }
     } catch (error) {
-      add("Signing", "Windows", failure, message(error) + onlyWindows, "fix package.json tarve.windows.sign");
+      add("Signing", "Windows", failure, message(error) + onlyWindows, rust ? "fix windows.sign in Cargo.toml [package.metadata.tarve]" : "fix package.json tarve.windows.sign");
     }
   }
   const keyFile = join(projectRoot ?? cwd, "tarve-update.key");

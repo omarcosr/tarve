@@ -44,6 +44,118 @@ fn a_shared_style_checked_once_leaves_each_node_its_own_checks() {
     );
 }
 
+/// Checking a style takes no handle of it, so a style no node holds any more goes (the interner
+/// lets it go); a style written after its check is checked again.
+#[test]
+fn a_checked_style_is_held_by_nothing_and_checked_again_once_written() {
+    let node: Node = serde_json::from_value(
+        json!({"id":"a","kind":"text","style":{"width":40,"userSelect":"text"},"children":[]}),
+    )
+    .unwrap();
+    let handles = NodeStyle::strong_count(&node.style);
+    assert_eq!(validate_patch(std::slice::from_ref(&node)), Ok(()));
+    assert_eq!(
+        NodeStyle::strong_count(&node.style),
+        handles,
+        "checking it took no handle"
+    );
+    let mut own: Node =
+        serde_json::from_value(json!({"id":"b","kind":"text","children":[]})).unwrap();
+    own.style = NodeStyle::new()
+        .with(StyleKey::Width, 41)
+        .with(StyleKey::UserSelect, "text");
+    assert_eq!(validate_patch(std::slice::from_ref(&own)), Ok(()));
+    own.style
+        .set_typed(StyleKey::UserSelect, StyleValue::str("sideways"));
+    assert_eq!(
+        validate_patch(std::slice::from_ref(&own)),
+        Err("Invalid userSelect on b: sideways".into()),
+        "written in place, its only handle"
+    );
+}
+
+/// A Rust app's typed nodes are refused what JSON refuses, with JSON's message, the node named
+/// where JSON's message does not: a document, an update, a patch and a mutation batch.
+#[test]
+fn a_typed_node_is_refused_what_json_refuses() {
+    let node = |value: Value| -> Node { serde_json::from_value(value).unwrap() };
+    let with_children = |children: Vec<Node>| {
+        let mut root = document(json!([]));
+        root.children = children;
+        root
+    };
+    let mut zero = node(json!({"id":"s","kind":"scroll","children":[]}));
+    zero.extra_mut().scroll_speed = 0.0;
+    let mut nan = zero.clone();
+    nan.extra_mut().scroll_speed = f64::NAN;
+    let mut shadow = node(json!({"id":"t","kind":"text","children":[]}));
+    shadow.style = NodeStyle::new().with(
+        StyleKey::TextShadow,
+        value_from_json(
+            StyleKey::TextShadow,
+            &json!({"color":"#000000","blur":1.0e9}),
+        ),
+    );
+    let mut bogus = node(json!({"id":"x","kind":"view","children":[]}));
+    bogus.set_kind("bogus");
+    let speed = "Scroll speed must be finite and greater than zero";
+    let blur = "Invalid textShadow on t: expected { x?, y?, blur?, color } (blur 0..=200)";
+    for (refused, json, rust) in [
+        (&zero, speed.to_string(), format!("{speed} on s")),
+        (&nan, speed.to_string(), format!("{speed} on s")),
+        (&shadow, blur.to_string(), blur.to_string()),
+        (
+            &bogus,
+            "Unknown component: bogus".to_string(),
+            "Unknown component: bogus on x".to_string(),
+        ),
+    ] {
+        let root = with_children(vec![refused.clone()]);
+        assert_eq!(validate(&root), Err(json.clone()), "{}", refused.id);
+        assert_eq!(
+            validate_structure(&root),
+            Err(rust.clone()),
+            "{}",
+            refused.id
+        );
+        let create = [TreeMutation::Create {
+            node: Box::new(refused.clone()),
+        }];
+        assert_eq!(
+            validate_mutations(&create),
+            Err(json.clone()),
+            "{}",
+            refused.id
+        );
+        assert_eq!(
+            validate_mutations_structure(&create),
+            Err(rust.clone()),
+            "{}",
+            refused.id
+        );
+        let patch = std::slice::from_ref(refused);
+        assert_eq!(validate_patch_structure(patch), Err(rust), "{}", refused.id);
+        if refused.kind != NodeKind::Unknown {
+            assert_eq!(validate_patch(patch), Err(json), "{}", refused.id);
+        }
+    }
+    // A textAlign a patch lets through leaves its style unchecked: an update refuses it.
+    let mut align = node(json!({"id":"a","kind":"text","children":[]}));
+    align.style = NodeStyle::new()
+        .with(StyleKey::Width, 43)
+        .with(StyleKey::TextAlign, "middle");
+    assert_eq!(
+        validate_patch_structure(std::slice::from_ref(&align)),
+        Ok(())
+    );
+    let root = with_children(vec![align]);
+    assert_eq!(
+        validate_structure(&root),
+        Err("Invalid textAlign on a: middle".into())
+    );
+    assert_eq!(validate(&root), validate_structure(&root));
+}
+
 /// The window applies a command the bridge validated without checking it again: it leaves
 /// the tree, and reports the errors the tree's own checks find, as the validating entry does.
 #[test]
@@ -61,7 +173,11 @@ fn a_prevalidated_command_applies_as_the_validating_one() {
     let same = |step: &str, validated: &mut Tree, prevalidated: &mut Tree| {
         validated.compute(400.0, 300.0).unwrap();
         prevalidated.compute(400.0, 300.0).unwrap();
-        assert_eq!(validated.snapshots(), prevalidated.snapshots(), "{step}");
+        assert_eq!(
+            validated.snapshots_json(),
+            prevalidated.snapshots_json(),
+            "{step}"
+        );
         assert_eq!(validated.focused, prevalidated.focused, "{step}");
         assert_eq!(
             validated.active_modal(),

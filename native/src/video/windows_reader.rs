@@ -10,6 +10,10 @@ use crate::downmix::Downmix;
 use crate::media::OutputMix;
 use crate::media::remote::{Stream, is_remote};
 use crate::stretch::Stretcher;
+use crate::system_dll::media_foundation::{
+    MFCreateAttributes, MFCreateMFByteStreamOnStream, MFCreateMediaType,
+    MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromURL, MFStartup,
+};
 use rodio::{Player, Source};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

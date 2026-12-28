@@ -9,10 +9,10 @@
 
 use super::permissions::load_class;
 use super::{LOG_WARN, log, with_env};
+use crate::event::{Event, OpenRequest, ShareReceived};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObjectArray, JString};
 use jni::sys::jboolean;
-use serde_json::json;
 
 fn strings(env: &mut JNIEnv, array: &JObjectArray) -> Vec<String> {
     if array.is_null() {
@@ -39,9 +39,11 @@ extern "system" fn native_open(
     if urls.is_empty() && files.is_empty() {
         return;
     }
-    crate::bridge::entry_points::emit(
-        json!({"type":"open", "urls":urls, "files":files, "initial": initial != 0}),
-    );
+    crate::bridge::entry_points::emit(Event::Open(OpenRequest {
+        files,
+        initial: initial != 0,
+        urls,
+    }));
 }
 
 /// A SEND or SEND_MULTIPLE intent: its MIME type, text and subject, and the paths its streams
@@ -64,14 +66,13 @@ extern "system" fn native_shared(
     let text = optional(&text);
     let subject = optional(&subject);
     let files = strings(&mut env, &files);
-    let mut event = json!({"type":"shareReceived", "mimeType":mime_type, "files":files, "initial": initial != 0});
-    if let Some(text) = text {
-        event["text"] = json!(text);
-    }
-    if let Some(subject) = subject {
-        event["subject"] = json!(subject);
-    }
-    crate::bridge::entry_points::emit(event);
+    crate::bridge::entry_points::emit(Event::ShareReceived(ShareReceived {
+        files,
+        initial: initial != 0,
+        mime_type,
+        subject,
+        text,
+    }));
 }
 
 /// Called once the app's host exists (`tarve_start`): registers `nativeOpen` and has

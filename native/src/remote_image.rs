@@ -340,7 +340,7 @@ mod disk {
 /// Built without the native "net" feature: remote images report an error, but for what the disk
 /// cache holds and may show (fresh, or stale as when the server cannot be reached).
 #[cfg(not(feature = "net"))]
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
     disk::dir()
         .and_then(|dir| disk::read(&dir, url))
         .filter(|entry| entry.meta.expiry > now() || entry.meta.stale_ok)
@@ -349,7 +349,7 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(feature = "net")]
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
     fetch_cached(disk::dir().as_deref(), url, now())
 }
 

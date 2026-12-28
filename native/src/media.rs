@@ -8,10 +8,10 @@
 //! chunk arrives, the rest downloads behind it with HTTP range requests, and a
 //! seek fetches the chunk it lands in first.
 
+use crate::event::{Event, MediaState};
 use crate::stretch::Stretcher;
 use rodio::mixer::{Mixer, MixerSource};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
-use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
@@ -446,24 +446,27 @@ pub struct Media {
     next_update: Option<Instant>,
 }
 
-fn event(id: &str, name: &str, track: Option<&Track>) -> Value {
-    let mut event = json!({
-        "type": "media",
-        "id": id,
-        "event": name,
-        "time": track.map_or(0.0, Track::time),
-        "duration": track.and_then(|track| track.duration),
-        "paused": track.is_none_or(|track| track.player.is_paused()),
-    });
+fn event(id: &str, name: &str, track: Option<&Track>) -> Event {
+    Event::Media(state(id, name, track))
+}
+
+fn state(id: &str, name: &str, track: Option<&Track>) -> MediaState {
+    let mut state = MediaState::new(
+        id,
+        name,
+        track.map_or(0.0, Track::time),
+        track.and_then(|track| track.duration),
+        track.is_none_or(|track| track.player.is_paused()),
+    );
     if let Some(track) = track {
         if let Some(duration) = track.duration.filter(|duration| *duration > 0.0) {
-            event["buffered"] = json!(match &track.origin {
+            state.buffered = Some(match &track.origin {
                 Origin::Remote(stream) => duration * stream.buffered_from(track.time() / duration),
                 Origin::File => duration,
             });
         }
         if name == "loadedmetadata" {
-            event["filename"] = json!(match &track.origin {
+            state.filename = Some(match &track.origin {
                 Origin::Remote(stream) => stream.filename(),
                 Origin::File => track
                     .src
@@ -474,7 +477,7 @@ fn event(id: &str, name: &str, track: Option<&Track>) -> Value {
             });
         }
     }
-    event
+    state
 }
 
 /// "<reason> (<source>)": the reason first, so a cut-off message still says it,
@@ -499,7 +502,7 @@ fn decoder_failure(src: &str, error: rodio::decoder::DecoderError) -> String {
     }
 }
 
-fn error(id: &str, message: impl Into<String>) -> Value {
+fn error(id: &str, message: impl Into<String>) -> Event {
     crate::video::media_error(id, message)
 }
 
@@ -730,7 +733,7 @@ impl Media {
     }
 
     /// `playbackRate`: the sound plays this much faster at its own pitch.
-    pub fn set_rate(&mut self, id: &str, rate: f64) -> Vec<Value> {
+    pub fn set_rate(&mut self, id: &str, rate: f64) -> Vec<Event> {
         let rate = rate.clamp(0.0625, 16.0);
         if (rate - 1.0).abs() < 1e-9 {
             self.rates.remove(id);
@@ -755,7 +758,7 @@ impl Media {
         volume: Option<f64>,
         muted: Option<bool>,
         looped: Option<bool>,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         let volume = volume.map(|volume| volume.clamp(0.0, 1.0) as f32);
         match action {
             "load" => {
@@ -937,7 +940,7 @@ impl Media {
 
     /// Installs remote tracks whose first chunk arrived, replaying what the
     /// page asked of them while they connected.
-    fn finish_loads(&mut self) -> Vec<Value> {
+    fn finish_loads(&mut self) -> Vec<Event> {
         let mut events = vec![];
         let ids: Vec<String> = self.pending.keys().cloned().collect();
         for id in ids {
@@ -977,7 +980,7 @@ impl Media {
 
     /// Swaps in seekable decoders that finished building and performs the seek
     /// that asked for them, keeping play or pause as it was.
-    fn finish_rebuilds(&mut self) -> Vec<Value> {
+    fn finish_rebuilds(&mut self) -> Vec<Event> {
         let mut events = vec![];
         let mixer = self.mix.as_ref().map(|(mixer, _)| mixer.clone());
         for (id, track) in &mut self.tracks {
@@ -1016,7 +1019,7 @@ impl Media {
     }
 
     /// Reports seeks the audio thread performed, starting the one asked for meanwhile.
-    fn finish_seeks(&mut self) -> Vec<Value> {
+    fn finish_seeks(&mut self) -> Vec<Event> {
         let mut events = vec![];
         for (id, track) in &mut self.tracks {
             let Some(seek) = &track.seeking else {
@@ -1074,7 +1077,7 @@ impl Media {
     /// Opens a new output stream on the current default device. The old one is
     /// closed first, so the mix has one listener and every track goes on from
     /// the sample it was at.
-    fn reopen_output(&mut self) -> Vec<Value> {
+    fn reopen_output(&mut self) -> Vec<Event> {
         self.sink = None;
         match self.mixer() {
             Ok(_) => vec![],
@@ -1083,7 +1086,7 @@ impl Media {
     }
 
     /// timeupdate for playing tracks, and ended (or a restart, with loop).
-    pub fn tick(&mut self, now: Instant) -> Vec<Value> {
+    pub fn tick(&mut self, now: Instant) -> Vec<Event> {
         let mut events = vec![];
         if self.output_stale(now) {
             events.extend(self.reopen_output());
@@ -1131,11 +1134,11 @@ impl Media {
                 }
                 track.ended = true;
                 track.player.pause();
-                let mut ended = event(&id, "ended", Some(track));
+                let mut ended = state(&id, "ended", Some(track));
                 if let Some(duration) = track.duration {
-                    ended["time"] = json!(duration);
+                    ended.time = duration;
                 }
-                events.push(ended);
+                events.push(Event::Media(ended));
                 continue;
             }
             events.push(event(&id, "timeupdate", Some(track)));

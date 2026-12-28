@@ -1,6 +1,6 @@
 use crate::{
     paint::{FauxBold, PaintGlyph, PaintTarget},
-    protocol::{Node, NodeKey, NodeKind},
+    protocol::{Node, NodeKey, NodeKind, NodeStyle, StyleKey, StyleRead},
     rich::{
         DiffRow, DiffRowKind, FirstChange, MarkdownBlock, MarkdownBlockKind, RichContent, Span,
         TaskMarker, ToneRole,
@@ -15,7 +15,6 @@ use parley::{
 };
 #[cfg(feature = "fxhash")]
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use serde_json::Value;
 #[cfg(not(feature = "fxhash"))]
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -456,7 +455,7 @@ fn draw_markdown_blocks<P: PaintTarget>(
             MarkdownBlockKind::Code { .. } => target.fill(
                 Fill::NonZero,
                 transform,
-                crate::tree::color(node.string("markdownCodeBackground", "#f6f8fa")),
+                crate::tree::node_color(node, StyleKey::MarkdownCodeBackground, "#f6f8fa"),
                 &Rect::new(
                     origin.0 - 4.0,
                     origin.1 + top - 3.0,
@@ -468,7 +467,7 @@ fn draw_markdown_blocks<P: PaintTarget>(
                 target.fill(
                     Fill::NonZero,
                     transform,
-                    crate::tree::color(node.string("markdownQuoteBackground", "#f6f8fa")),
+                    crate::tree::node_color(node, StyleKey::MarkdownQuoteBackground, "#f6f8fa"),
                     &Rect::new(
                         origin.0 - 4.0,
                         origin.1 + top - 2.0,
@@ -479,7 +478,7 @@ fn draw_markdown_blocks<P: PaintTarget>(
                 target.fill(
                     Fill::NonZero,
                     transform,
-                    crate::tree::color(node.string("markdownQuoteAccent", "#64748b")),
+                    crate::tree::node_color(node, StyleKey::MarkdownQuoteAccent, "#64748b"),
                     &Rect::new(
                         origin.0 - 4.0,
                         origin.1 + top - 2.0,
@@ -495,8 +494,10 @@ fn draw_markdown_blocks<P: PaintTarget>(
                             target.fill(
                                 Fill::NonZero,
                                 transform,
-                                crate::tree::color(
-                                    node.string("markdownTableHeaderBackground", "#f6f8fa"),
+                                crate::tree::node_color(
+                                    node,
+                                    StyleKey::MarkdownTableHeaderBackground,
+                                    "#f6f8fa",
                                 ),
                                 &Rect::new(
                                     origin.0 - 4.0,
@@ -509,7 +510,7 @@ fn draw_markdown_blocks<P: PaintTarget>(
                         target.fill(
                             Fill::NonZero,
                             transform,
-                            crate::tree::color(node.string("markdownTableRule", "#d0d7de")),
+                            crate::tree::node_color(node, StyleKey::MarkdownTableRule, "#d0d7de"),
                             &Rect::new(
                                 origin.0 - 4.0,
                                 origin.1 + row_bottom + 1.0,
@@ -524,32 +525,32 @@ fn draw_markdown_blocks<P: PaintTarget>(
     }
 }
 
-pub const TEXT_KEYS: &[&str] = &[
-    "fontSize",
-    "fontWeight",
-    "fontFamily",
-    "lineHeight",
-    "textAlign",
-    "fontStyle",
-    "letterSpacing",
-    "wordSpacing",
-    "tabSize",
-    "fontVariantNumeric",
-    "fontFeatureSettings",
-    "whiteSpace",
-    "wordBreak",
-    "overflowWrap",
-    "textIndent",
-    "textOverflow",
-    "textDecorationStyle",
-    "lineClamp",
-    "overflow",
-    "textDirection",
+pub const TEXT_KEYS: &[StyleKey] = &[
+    StyleKey::FontSize,
+    StyleKey::FontWeight,
+    StyleKey::FontFamily,
+    StyleKey::LineHeight,
+    StyleKey::TextAlign,
+    StyleKey::FontStyle,
+    StyleKey::LetterSpacing,
+    StyleKey::WordSpacing,
+    StyleKey::TabSize,
+    StyleKey::FontVariantNumeric,
+    StyleKey::FontFeatureSettings,
+    StyleKey::WhiteSpace,
+    StyleKey::WordBreak,
+    StyleKey::OverflowWrap,
+    StyleKey::TextIndent,
+    StyleKey::TextOverflow,
+    StyleKey::TextDecorationStyle,
+    StyleKey::LineClamp,
+    StyleKey::Overflow,
+    StyleKey::TextDirection,
 ];
 
 /// CSS `word-break` and `overflow-wrap`; nothing is pushed for their defaults.
 fn push_wrap_style(builder: &mut parley::RangedBuilder<'_, TextBrush>, node: &Node) {
-    match node.style["wordBreak"].as_str() {
+    match node.style.at(StyleKey::WordBreak).as_str() {
         Some("break-all") => {
             builder.push_default(StyleProperty::WordBreak(parley::WordBreak::BreakAll))
         }
@@ -558,7 +559,7 @@ fn push_wrap_style(builder: &mut parley::RangedBuilder<'_, TextBrush>, node: &No
         }
         _ => {}
     }
-    match node.style["overflowWrap"].as_str() {
+    match node.style.at(StyleKey::OverflowWrap).as_str() {
         Some("anywhere") => {
             builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere))
         }
@@ -570,7 +571,7 @@ fn push_wrap_style(builder: &mut parley::RangedBuilder<'_, TextBrush>, node: &No
 }
 
 fn overflow_wrap_break_word(node: &Node) -> bool {
-    node.style["overflowWrap"] == "break-word"
+    node.style.at(StyleKey::OverflowWrap).is_str("break-word")
 }
 
 /// Where a text breaks for its min-content size, which layout asks as a wrap at 0: CSS
@@ -586,13 +587,21 @@ fn min_content_break(layout: &Layout<TextBrush>, break_word: bool) -> f32 {
 
 /// CSS `white-space: nowrap | pre` keep a text node on its source lines.
 pub(crate) fn text_nowrap(node: &Node) -> bool {
-    node.kind == "text" && matches!(node.string("whiteSpace", "normal"), "nowrap" | "pre")
+    node.kind == "text"
+        && matches!(
+            node.string(StyleKey::WhiteSpace, "normal"),
+            "nowrap" | "pre"
+        )
 }
 
 /// A `TextArea` with `white-space: nowrap | pre` (HTML `wrap="off"`) keeps its lines whole and
 /// scrolls sideways.
 pub(crate) fn field_nowrap(node: &Node) -> bool {
-    node.kind == "textarea" && matches!(node.string("whiteSpace", "pre-wrap"), "nowrap" | "pre")
+    node.kind == "textarea"
+        && matches!(
+            node.string(StyleKey::WhiteSpace, "pre-wrap"),
+            "nowrap" | "pre"
+        )
 }
 
 /// A run's `background` with `padding` or `radius`: a box of its own on each line it spans (CSS
@@ -600,42 +609,52 @@ pub(crate) fn field_nowrap(node: &Node) -> bool {
 /// runs) are one box.
 pub(crate) struct TextChip<'a> {
     pub range: Range<usize>,
-    pub background: &'a str,
+    pub background: Color,
     /// Top, right, bottom, left. Right and left in `ChipSpacing` steps, as the text keeps them
     /// clear.
     pub padding: [f32; 4],
     /// Top-left, top-right, bottom-right, bottom-left.
     pub radii: [f32; 4],
-    style: &'a Value,
+    style: &'a NodeStyle,
+}
+
+/// A run's background as a chip or a highlight paints it: a colour string, not a gradient.
+fn run_background(style: &NodeStyle) -> Option<Color> {
+    let background = style.at(StyleKey::Background);
+    if background.is_string() {
+        crate::tree::string_color(background)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn text_chips<'a>(runs: &[TextRun<'a>]) -> Vec<TextChip<'a>> {
     let mut chips: Vec<TextChip<'a>> = Vec::new();
     for run in runs {
         let style = run.style;
-        let Some(background) = style["background"].as_str() else {
+        let Some(background) = run_background(style) else {
             continue;
         };
-        if style["padding"].is_null() && style["radius"].is_null() {
+        if style.at(StyleKey::Padding).is_null() && style.at(StyleKey::Radius).is_null() {
             continue;
         }
         if let Some(last) = chips.last_mut()
             && last.range.end == run.start
-            && last.background == background
-            && last.style["padding"] == style["padding"]
-            && last.style["radius"] == style["radius"]
+            && [StyleKey::Background, StyleKey::Padding, StyleKey::Radius]
+                .iter()
+                .all(|key| last.style.get(*key) == style.get(*key))
         {
             last.range.end = run.end;
             continue;
         }
         let [top, right, bottom, left] =
-            crate::protocol::insets(&style["padding"]).map(|side| side.max(0.0));
+            crate::protocol::insets(style.at(StyleKey::Padding)).map(|side| side.max(0.0));
         let step = |side: f32| ChipSpacing::from_px(side).px();
         chips.push(TextChip {
             range: run.start..run.end,
             background,
             padding: [top, step(right), bottom, step(left)],
-            radii: crate::tree::corner_radii(&style["radius"]).unwrap_or([0.0; 4]),
+            radii: crate::tree::corner_radii(style.at(StyleKey::Radius)).unwrap_or([0.0; 4]),
             style,
         });
     }
@@ -656,7 +675,7 @@ fn draw_chip<P: PaintTarget>(
 ) {
     let [top, right, bottom, left] = chip.padding.map(f64::from);
     let [top_left, top_right, bottom_right, bottom_left] = chip.radii.map(f64::from);
-    let color = crate::tree::color(chip.background);
+    let color = chip.background;
     let offsets = shifted_line_extents(layout).map(|extents| shifted_line_offsets(&extents).0);
     let anchor = Cursor::from_byte_index(layout, chip.range.start, Affinity::Downstream);
     let focus = Cursor::from_byte_index(layout, chip.range.end, Affinity::Upstream);
@@ -723,7 +742,8 @@ fn text_line_clamp(node: &Node) -> Option<usize> {
     if node.kind != "text" {
         return None;
     }
-    node.style["lineClamp"]
+    node.style
+        .at(StyleKey::LineClamp)
         .as_f64()
         .filter(|n| *n >= 1.0)
         .map(|n| n as usize)
@@ -738,7 +758,7 @@ enum Elide {
 }
 
 fn text_overflow(node: &Node) -> Option<Elide> {
-    match node.style["textOverflow"].as_str()? {
+    match node.style.at(StyleKey::TextOverflow).as_str()? {
         "ellipsis" => Some(Elide::End),
         "ellipsis-start" => Some(Elide::Start),
         "ellipsis-middle" => Some(Elide::Middle),
@@ -752,18 +772,21 @@ fn text_ellipsis(node: &Node) -> bool {
         "text" => {
             text_line_clamp(node).is_some()
                 || (text_overflow(node).is_some()
-                    && matches!(node.string("overflow", "visible"), "hidden" | "clip"))
+                    && matches!(
+                        node.string(StyleKey::Overflow, "visible"),
+                        "hidden" | "clip"
+                    ))
         }
         "input" => text_overflow(node).is_some(),
         _ => false,
     }
 }
 
-/// A run of a text node: `{ start, end, style, id }` with byte offsets.
+/// A run of a text node within its text: byte offsets, its style and link id.
 pub(crate) struct TextRun<'a> {
     pub start: usize,
     pub end: usize,
-    pub style: &'a Value,
+    pub style: &'a NodeStyle,
     pub id: Option<&'a str>,
 }
 
@@ -778,8 +801,8 @@ fn display_text(node: &Node) -> std::borrow::Cow<'_, str> {
 
 /// Whether a run's style hides it (CSS `visibility: hidden` on a span): laid out, but neither
 /// painted nor copied.
-pub(crate) fn run_hidden(style: &Value) -> bool {
-    style["visibility"] == "hidden"
+pub(crate) fn run_hidden(style: &(impl StyleRead + ?Sized)) -> bool {
+    style.at(StyleKey::Visibility).is_str("hidden")
 }
 
 /// The colour a hidden run's glyphs and lines take.
@@ -804,21 +827,20 @@ pub(crate) fn visible_text(node: &Node, range: Range<usize>) -> Option<String> {
 }
 
 pub(crate) fn text_runs<'a>(node: &'a Node, len: usize, text: &str) -> Vec<TextRun<'a>> {
-    let Some(runs) = node.extra().runs.as_array() else {
+    let Some(runs) = &node.extra().runs else {
         return vec![];
     };
     runs.iter()
         .filter_map(|run| {
-            let start = run["start"].as_u64()? as usize;
-            let end = (run["end"].as_u64()? as usize).min(len);
-            (start < end && text.is_char_boundary(start) && text.is_char_boundary(end)).then(|| {
+            let (start, end) = (run.start, run.end.min(len));
+            (start < end && text.is_char_boundary(start) && text.is_char_boundary(end)).then_some(
                 TextRun {
                     start,
                     end,
-                    style: &run["style"],
-                    id: run["id"].as_str(),
-                }
-            })
+                    style: &run.style,
+                    id: run.id.as_deref(),
+                },
+            )
         })
         .collect()
 }
@@ -831,9 +853,9 @@ pub(crate) fn optical_size(size: f32) -> StyleProperty<'static, TextBrush> {
 
 /// CSS `font-variant-numeric` and `font-feature-settings` as OpenType features
 /// (`tabular-nums` → `"tnum" 1`), or None when neither asks for any.
-pub(crate) fn font_features(style: &Value) -> Option<String> {
+pub(crate) fn font_features(style: &(impl StyleRead + ?Sized)) -> Option<String> {
     let mut features: Vec<String> = vec![];
-    if let Some(numeric) = style["fontVariantNumeric"].as_str() {
+    if let Some(numeric) = style.at(StyleKey::FontVariantNumeric).as_str() {
         for token in numeric.split_whitespace() {
             let tag = match token {
                 "tabular-nums" => "tnum",
@@ -849,7 +871,7 @@ pub(crate) fn font_features(style: &Value) -> Option<String> {
             features.push(format!("\"{tag}\" 1"));
         }
     }
-    if let Some(settings) = style["fontFeatureSettings"].as_str()
+    if let Some(settings) = style.at(StyleKey::FontFeatureSettings).as_str()
         && settings.trim() != "normal"
     {
         features.extend(
@@ -864,24 +886,25 @@ pub(crate) fn font_features(style: &Value) -> Option<String> {
 
 /// The brush a run's `style` gives its text over the text's `base` font size and line height:
 /// `None` when it sets none of colour, baseline shift and decoration style.
-pub(crate) fn run_brush(style: &Value, base: (f32, LineHeight)) -> Option<TextBrush> {
-    let shift = style["baselineShift"].as_f64().unwrap_or(0.0) as f32;
-    let decoration = style["textDecorationStyle"]
+pub(crate) fn run_brush(
+    style: &(impl StyleRead + ?Sized),
+    base: (f32, LineHeight),
+) -> Option<TextBrush> {
+    let shift = style.at(StyleKey::BaselineShift).as_f64().unwrap_or(0.0) as f32;
+    let decoration = style
+        .at(StyleKey::TextDecorationStyle)
         .as_str()
         .map_or(DecorationStyle::Solid, DecorationStyle::parse);
     let hidden = run_hidden(style);
-    if !style["foreground"].is_string()
-        && shift == 0.0
-        && decoration == DecorationStyle::Solid
-        && !hidden
-    {
+    let foreground = style.at(StyleKey::Foreground);
+    if !foreground.is_string() && shift == 0.0 && decoration == DecorationStyle::Solid && !hidden {
         return None;
     }
-    let size = crate::environment::scaled(style["fontSize"].as_f64()).unwrap_or(base.0);
+    let size = crate::environment::scaled(style.at(StyleKey::FontSize).as_f64()).unwrap_or(base.0);
     let foreground = if hidden {
         Some(HIDDEN_RUN.to_string())
     } else {
-        style["foreground"].as_str().map(str::to_string)
+        foreground.text().map(std::borrow::Cow::into_owned)
     };
     Some(TextBrush(
         foreground,
@@ -894,28 +917,28 @@ pub(crate) fn run_brush(style: &Value, base: (f32, LineHeight)) -> Option<TextBr
 
 fn push_text_style(
     builder: &mut parley::RangedBuilder<'_, TextBrush>,
-    style: &Value,
+    style: &(impl StyleRead + ?Sized),
     range: std::ops::Range<usize>,
     base: (f32, LineHeight),
 ) {
-    if let Some(size) = crate::environment::scaled(style["fontSize"].as_f64()) {
+    if let Some(size) = crate::environment::scaled(style.at(StyleKey::FontSize).as_f64()) {
         builder.push(StyleProperty::FontSize(size), range.clone());
         builder.push(optical_size(size), range.clone());
     }
-    if let Some(weight) = style["fontWeight"].as_f64() {
+    if let Some(weight) = style.at(StyleKey::FontWeight).as_f64() {
         builder.push(
             StyleProperty::FontWeight(FontWeight::new(weight as f32)),
             range.clone(),
         );
     }
-    match style["fontStyle"].as_str() {
+    match style.at(StyleKey::FontStyle).as_str() {
         Some("italic" | "oblique") => {
             builder.push(StyleProperty::FontStyle(FontStyle::Italic), range.clone())
         }
         Some("normal") => builder.push(StyleProperty::FontStyle(FontStyle::Normal), range.clone()),
         _ => {}
     }
-    if let Some(family) = style["fontFamily"].as_str() {
+    if let Some(family) = style.at(StyleKey::FontFamily).as_str() {
         builder.push(
             StyleProperty::FontFamily(font_family_from_name(family)),
             range.clone(),
@@ -924,10 +947,10 @@ fn push_text_style(
     if let Some(brush) = run_brush(style, base) {
         builder.push(StyleProperty::Brush(brush), range.clone());
     }
-    if let Some(spacing) = style["letterSpacing"].as_f64() {
+    if let Some(spacing) = style.at(StyleKey::LetterSpacing).as_f64() {
         builder.push(StyleProperty::LetterSpacing(spacing as f32), range.clone());
     }
-    if let Some(spacing) = style["wordSpacing"].as_f64() {
+    if let Some(spacing) = style.at(StyleKey::WordSpacing).as_f64() {
         builder.push(StyleProperty::WordSpacing(spacing as f32), range.clone());
     }
     if let Some(features) = font_features(style) {
@@ -938,7 +961,7 @@ fn push_text_style(
             range.clone(),
         );
     }
-    if let Some(value) = style["textDecoration"].as_str() {
+    if let Some(value) = style.at(StyleKey::TextDecoration).as_str() {
         builder.push(
             StyleProperty::Underline(value.contains("underline")),
             range.clone(),
@@ -951,12 +974,12 @@ fn push_text_style(
     // Read back by `draw_layout_with`: a brush colours the line, a size is its thickness and an
     // offset puts the underline's top edge that far below the baseline.
     let decoration_color = if run_hidden(style) {
-        Some(HIDDEN_RUN)
+        Some(std::borrow::Cow::Borrowed(HIDDEN_RUN))
     } else {
-        style["textDecorationColor"].as_str()
+        style.at(StyleKey::TextDecorationColor).text()
     };
     if let Some(color) = decoration_color {
-        let brush = TextBrush::color(color.to_string());
+        let brush = TextBrush::color(color.into_owned());
         builder.push(
             StyleProperty::UnderlineBrush(Some(brush.clone())),
             range.clone(),
@@ -966,7 +989,8 @@ fn push_text_style(
             range.clone(),
         );
     }
-    if let Some(thickness) = style["textDecorationThickness"]
+    if let Some(thickness) = style
+        .at(StyleKey::TextDecorationThickness)
         .as_f64()
         .filter(|thickness| thickness.is_finite() && *thickness >= 0.0)
     {
@@ -979,7 +1003,8 @@ fn push_text_style(
             range.clone(),
         );
     }
-    if let Some(offset) = style["textUnderlineOffset"]
+    if let Some(offset) = style
+        .at(StyleKey::TextUnderlineOffset)
         .as_f64()
         .filter(|offset| offset.is_finite())
     {
@@ -988,7 +1013,7 @@ fn push_text_style(
 }
 
 fn node_font_family(node: &Node, fallback: GenericFamily) -> FontFamily<'_> {
-    node.optional_string("fontFamily")
+    node.optional_string(StyleKey::FontFamily)
         .map(font_family_from_name)
         .unwrap_or_else(|| fallback.into())
 }
@@ -1032,10 +1057,10 @@ fn hash_text(text: &str) -> u64 {
 fn text_style_hash(node: &Node) -> u64 {
     let mut hasher = crate::environment::scaled_hasher();
     for key in TEXT_KEYS {
-        crate::protocol::hash_value(&node.style[*key], &mut hasher);
+        node.style.get(*key).hash(&mut hasher);
     }
-    crate::protocol::hash_value(&node.extra().syntax_theme, &mut hasher);
-    crate::protocol::hash_value(&node.extra().runs, &mut hasher);
+    node.extra().syntax_theme.hash(&mut hasher);
+    node.extra().runs.hash(&mut hasher);
     node.extra().show_line_numbers.hash(&mut hasher);
     hasher.finish()
 }
@@ -1066,11 +1091,8 @@ pub(crate) fn prewarm() {
             .name("tarve-text-prewarm".into())
             .spawn(|| {
                 crate::system_appearance::prewarm();
-                let Ok(node) = serde_json::from_value::<Node>(serde_json::json!({
-                    "id": "prewarm", "kind": "text", "text": "Ag 0123456789", "children": []
-                })) else {
-                    return;
-                };
+                let mut node = Node::blank("prewarm".into(), "text", Default::default());
+                node.text = "Ag 0123456789".into();
                 let mut engine = TextEngine::new();
                 engine.prepare(&node);
                 let _ = engine.measure(node.key, Some(120.0));
@@ -1258,7 +1280,7 @@ pub struct TextEngine {
     /// the node hold one copy; mutating one (`Arc::make_mut`) copies it only while shared.
     pub layouts: HashMap<NodeKey, Arc<Layout<TextBrush>>>,
     /// Layouts of texts set in place (`Tree::set_node_in_place`), freed after the next frame
-    /// is presented (`Tree::release_retired_text`): freeing a list's worth of them held up the
+    /// is presented (`Tree::retire_frame`): freeing a list's worth of them held up the
     /// update that replaced them.
     pub(crate) retired: Vec<Arc<Layout<TextBrush>>>,
     /// Renderings markdown lines were shaped from before, freed with `retired`: the last hold
@@ -1588,7 +1610,7 @@ fn alignment_for_node(node: &Node) -> parley::Alignment {
     // `direction: rtl` makes every paragraph right-to-left, so its start is the right edge
     // (an empty field's caret goes there too, `empty_caret_x`).
     let rtl = node.rtl();
-    match node.string("textAlign", "start") {
+    match node.string(StyleKey::TextAlign, "start") {
         "center" => parley::Alignment::Center,
         "end" if rtl => parley::Alignment::Left,
         "end" => parley::Alignment::End,
@@ -1676,8 +1698,9 @@ fn default_syntax_color(kind: HighlightKind) -> &'static str {
 }
 
 fn syntax_color(node: &Node, kind: HighlightKind) -> &str {
-    node.extra().syntax_theme[kind.key()]
-        .as_str()
+    node.extra()
+        .syntax_theme
+        .color(kind)
         .unwrap_or_else(|| default_syntax_color(kind))
 }
 
@@ -1685,39 +1708,59 @@ fn syntax_color(node: &Node, kind: HighlightKind) -> &str {
 ///
 /// The parser emits a role, never a hex literal, so one document stays correct
 /// under a light and a dark theme. A style key overrides the fallback.
-fn role_color(node: &Node, role: ToneRole) -> &str {
-    let fallback = match role {
-        ToneRole::Code => node.string("foreground", "#24292f"),
-        ToneRole::InlineCode => "#0a3069",
-        ToneRole::Link => "#0969da",
-        ToneRole::Quote => node.string("mutedForeground", "#57606a"),
-        ToneRole::Muted => node.string("mutedForeground", "#57606a"),
+fn role_color(node: &Node, role: ToneRole) -> String {
+    let text = |key: StyleKey| node.style.at(key).text();
+    let fallback = || match role {
+        ToneRole::Code => text(StyleKey::Foreground).unwrap_or_else(|| "#24292f".into()),
+        ToneRole::InlineCode => "#0a3069".into(),
+        ToneRole::Link => "#0969da".into(),
+        ToneRole::Quote | ToneRole::Muted => {
+            text(StyleKey::MutedForeground).unwrap_or_else(|| "#57606a".into())
+        }
     };
-    node.string(role.key(), fallback)
+    StyleKey::from_name(role.key())
+        .and_then(text)
+        .unwrap_or_else(fallback)
+        .into_owned()
+}
+
+/// A task list marker's colour: `taskMarkerColor`, else the text's `foreground`.
+fn task_marker_color(node: &Node) -> Color {
+    crate::tree::string_color(node.style.at(StyleKey::TaskMarkerColor))
+        .unwrap_or_else(|| crate::tree::node_color(node, StyleKey::Foreground, "#18181b"))
 }
 
 /// Background and foreground for a diff row kind, both overridable per style.
-fn diff_row_colors(node: &Node, kind: DiffRowKind) -> (Option<&str>, Option<&str>) {
+fn diff_row_colors(node: &Node, kind: DiffRowKind) -> (Option<Color>, Option<Color>) {
+    use StyleKey::*;
     let (background, foreground) = match kind {
-        DiffRowKind::Header => ("diffHeaderBackground", "diffHeaderForeground"),
-        DiffRowKind::Notice => ("diffNoticeBackground", "diffNoticeForeground"),
-        DiffRowKind::Hunk => ("diffHunkBackground", "diffHunkForeground"),
-        DiffRowKind::Added => ("diffAddedBackground", "diffAddedForeground"),
-        DiffRowKind::Removed => ("diffRemovedBackground", "diffRemovedForeground"),
-        DiffRowKind::Context | DiffRowKind::Meta | DiffRowKind::ShowMore => ("", ""),
+        DiffRowKind::Header => (DiffHeaderBackground, DiffHeaderForeground),
+        DiffRowKind::Notice => (DiffNoticeBackground, DiffNoticeForeground),
+        DiffRowKind::Hunk => (DiffHunkBackground, DiffHunkForeground),
+        DiffRowKind::Added => (DiffAddedBackground, DiffAddedForeground),
+        DiffRowKind::Removed => (DiffRemovedBackground, DiffRemovedForeground),
+        DiffRowKind::Context | DiffRowKind::Meta | DiffRowKind::ShowMore => return (None, None),
     };
     (
-        node.optional_string(background),
-        node.optional_string(foreground),
+        crate::tree::optional_color(node, background),
+        crate::tree::optional_color(node, foreground),
     )
 }
 
 /// Accent bar colour for a changed row. Context rows keep an invisible spacer so
 /// the columns always line up.
-fn diff_accent_color(node: &Node, kind: DiffRowKind) -> Option<&str> {
+fn diff_accent_color(node: &Node, kind: DiffRowKind) -> Option<Color> {
     match kind {
-        DiffRowKind::Added => Some(node.string("diffAddedAccent", "#2da44e")),
-        DiffRowKind::Removed => Some(node.string("diffRemovedAccent", "#cf222e")),
+        DiffRowKind::Added => Some(crate::tree::node_color(
+            node,
+            StyleKey::DiffAddedAccent,
+            "#2da44e",
+        )),
+        DiffRowKind::Removed => Some(crate::tree::node_color(
+            node,
+            StyleKey::DiffRemovedAccent,
+            "#cf222e",
+        )),
         _ => None,
     }
 }
@@ -1760,7 +1803,7 @@ fn push_span(
         );
     } else if let Some(role) = span.role {
         builder.push(
-            StyleProperty::Brush(TextBrush::color(role_color(node, role).to_string())),
+            StyleProperty::Brush(TextBrush::color(role_color(node, role))),
             range.clone(),
         );
     }
@@ -2562,8 +2605,8 @@ impl TextEngine {
         // box use different metrics.
         let gutter_size = node.font_size(13.0);
         let gutter_line_height = node.line_height(1.5);
-        let gutter_weight = node.number("fontWeight", 400.0);
-        let family = node.string("fontFamily", "monospace").to_string();
+        let gutter_weight = node.number(StyleKey::FontWeight, 400.0);
+        let family = node.string(StyleKey::FontFamily, "monospace").to_string();
         let line_count = content.split('\n').count().max(1);
         let mut gutters = match self.code_gutter_layouts.remove(&node.key) {
             Some(gutters) if self.code_gutter_styles.get(&node.key) == Some(&style) => gutters,
@@ -3000,7 +3043,7 @@ impl TextEngine {
                     }
                     builder.push_default(StyleProperty::FontSize(node.font_size(14.0)));
                     builder.push_default(StyleProperty::FontWeight(FontWeight::new(
-                        node.number("fontWeight", 400.0),
+                        node.number(StyleKey::FontWeight, 400.0),
                     )));
                     builder.push_default(StyleProperty::FontFamily(node_font_family(
                         node,
@@ -3738,7 +3781,7 @@ impl TextEngine {
             }
         };
         if node.kind == "code" && node.extra().show_line_numbers {
-            let gutter_color = crate::tree::color(node.string("gutterColor", "#8b949e"));
+            let gutter_color = crate::tree::node_color(node, StyleKey::GutterColor, "#8b949e");
             if let Some(gutters) = self.code_gutter_layouts.get(&node.key) {
                 // First align every number to the exact source baseline, then
                 // apply a one-physical-pixel optical correction to the painted
@@ -3798,10 +3841,12 @@ impl TextEngine {
                 origin,
                 TaskMarkerPaintStyle {
                     font_size: node.font_size(14.0),
-                    marker_color: crate::tree::color(
-                        node.string("taskMarkerColor", node.string("foreground", "#18181b")),
+                    marker_color: task_marker_color(node),
+                    check_color: crate::tree::node_color(
+                        node,
+                        StyleKey::TaskMarkerCheckColor,
+                        "#ffffff",
                     ),
-                    check_color: crate::tree::color(node.string("taskMarkerCheckColor", "#ffffff")),
                 },
                 scale,
             );
@@ -3811,15 +3856,15 @@ impl TextEngine {
         } else {
             origin
         };
-        if node.kind == "text" && node.extra().runs.is_array() {
+        if node.kind == "text" && node.extra().runs.is_some() {
             let text = display_text(node);
             let runs = shape::window_runs(node, &text, window);
             for run in &runs {
-                let Some(background) = run.style["background"].as_str() else {
+                let Some(background) = run_background(run.style) else {
                     continue;
                 };
-                if !run.style["padding"].is_null()
-                    || !run.style["radius"].is_null()
+                if !run.style.at(StyleKey::Padding).is_null()
+                    || !run.style.at(StyleKey::Radius).is_null()
                     || run_hidden(run.style)
                 {
                     continue;
@@ -3830,7 +3875,7 @@ impl TextEngine {
                     target.fill(
                         Fill::NonZero,
                         Affine::scale(scale),
-                        crate::tree::color(background),
+                        background,
                         &Rect::new(
                             origin.0 + rect.x0,
                             origin.1 + rect.y0,
@@ -3884,15 +3929,19 @@ impl TextEngine {
                 match &block.kind {
                     MarkdownBlockKind::Code { .. } | MarkdownBlockKind::Quote => {
                         let quote = matches!(block.kind, MarkdownBlockKind::Quote);
-                        let background = if quote {
-                            node.string("markdownQuoteBackground", "#f6f8fa")
-                        } else {
-                            node.string("markdownCodeBackground", "#f6f8fa")
-                        };
+                        let background = crate::tree::node_color(
+                            node,
+                            if quote {
+                                StyleKey::MarkdownQuoteBackground
+                            } else {
+                                StyleKey::MarkdownCodeBackground
+                            },
+                            "#f6f8fa",
+                        );
                         target.fill(
                             Fill::NonZero,
                             transform,
-                            crate::tree::color(background),
+                            background,
                             &Rect::new(
                                 origin.0 - 4.0,
                                 origin.1 + top - 2.0,
@@ -3904,7 +3953,11 @@ impl TextEngine {
                             target.fill(
                                 Fill::NonZero,
                                 transform,
-                                crate::tree::color(node.string("markdownQuoteAccent", "#64748b")),
+                                crate::tree::node_color(
+                                    node,
+                                    StyleKey::MarkdownQuoteAccent,
+                                    "#64748b",
+                                ),
                                 &Rect::new(
                                     origin.0 - 4.0,
                                     origin.1 + top - 2.0,
@@ -3921,8 +3974,10 @@ impl TextEngine {
                                     target.fill(
                                         Fill::NonZero,
                                         transform,
-                                        crate::tree::color(
-                                            node.string("markdownTableHeaderBackground", "#f6f8fa"),
+                                        crate::tree::node_color(
+                                            node,
+                                            StyleKey::MarkdownTableHeaderBackground,
+                                            "#f6f8fa",
                                         ),
                                         &Rect::new(
                                             origin.0 - 4.0,
@@ -3935,7 +3990,11 @@ impl TextEngine {
                                 target.fill(
                                     Fill::NonZero,
                                     transform,
-                                    crate::tree::color(node.string("markdownTableRule", "#d0d7de")),
+                                    crate::tree::node_color(
+                                        node,
+                                        StyleKey::MarkdownTableRule,
+                                        "#d0d7de",
+                                    ),
                                     &Rect::new(
                                         origin.0 - 4.0,
                                         origin.1 + row_bottom + 1.0,
@@ -3971,14 +4030,11 @@ impl TextEngine {
                         (origin.0, origin.1 + f64::from(line.y)),
                         TaskMarkerPaintStyle {
                             font_size: node.font_size(14.0),
-                            marker_color: crate::tree::color(
-                                node.string(
-                                    "taskMarkerColor",
-                                    node.string("foreground", "#18181b"),
-                                ),
-                            ),
-                            check_color: crate::tree::color(
-                                node.string("taskMarkerCheckColor", "#ffffff"),
+                            marker_color: task_marker_color(node),
+                            check_color: crate::tree::node_color(
+                                node,
+                                StyleKey::TaskMarkerCheckColor,
+                                "#ffffff",
                             ),
                         },
                         scale,
@@ -4021,7 +4077,7 @@ impl TextEngine {
         // file's code column starts at the same x and the rows stay aligned
         // even though each file sizes its own gutter.
         let gutter = diff_gutter_width(node, *max_line_number);
-        let family = node.string("fontFamily", "monospace");
+        let family = node.string(StyleKey::FontFamily, "monospace");
         let size = node.font_size(13.0);
         let column_width = match self.diff_column_widths.get(&node.key) {
             Some((cached_family, cached_size, width))
@@ -4107,7 +4163,7 @@ impl TextEngine {
                 target.fill(
                     Fill::NonZero,
                     Affine::scale(scale),
-                    crate::tree::color(background),
+                    background,
                     &Rect::new(area.rect.x0, y, area.rect.x1, y + line_height),
                 );
             }
@@ -4122,7 +4178,7 @@ impl TextEngine {
                 target.fill(
                     Fill::NonZero,
                     Affine::scale(scale),
-                    crate::tree::color(accent),
+                    accent,
                     &Rect::new(
                         area.rect.x0,
                         y,
@@ -4131,7 +4187,7 @@ impl TextEngine {
                     ),
                 );
             }
-            let gutter_color = crate::tree::color(node.string("diffGutterColor", "#8b949e"));
+            let gutter_color = crate::tree::node_color(node, StyleKey::DiffGutterColor, "#8b949e");
             if let Some(layout) = &layouts.old {
                 draw_layout(target, layout, (old_x + 4.0, y), gutter_color, scale);
             }
@@ -4143,7 +4199,7 @@ impl TextEngine {
                     target,
                     layout,
                     (marker_x + 6.0, y),
-                    text_color.map(crate::tree::color).unwrap_or(foreground),
+                    text_color.unwrap_or(foreground),
                     scale,
                 );
             }
@@ -4164,14 +4220,22 @@ impl TextEngine {
                 );
                 for (box_rect, _) in Selection::new(anchor, focus).geometry(&layouts.content) {
                     let fill = if row.kind == DiffRowKind::Added {
-                        node.string("diffAddedEmphasisBackground", "#bbf7d0")
+                        crate::tree::node_color(
+                            node,
+                            StyleKey::DiffAddedEmphasisBackground,
+                            "#bbf7d0",
+                        )
                     } else {
-                        node.string("diffRemovedEmphasisBackground", "#fecaca")
+                        crate::tree::node_color(
+                            node,
+                            StyleKey::DiffRemovedEmphasisBackground,
+                            "#fecaca",
+                        )
                     };
                     target.fill(
                         Fill::NonZero,
                         Affine::scale(scale),
-                        crate::tree::color(fill),
+                        fill,
                         &Rect::new(
                             text_x + box_rect.x0,
                             y + box_rect.y0,
@@ -4251,7 +4315,7 @@ impl TextEngine {
                 target,
                 &layouts.content,
                 (text_x, y),
-                text_color.map(crate::tree::color).unwrap_or(foreground),
+                text_color.unwrap_or(foreground),
                 scale,
             );
         }
@@ -4263,7 +4327,7 @@ impl TextEngine {
                 .ranged_builder(&mut self.fonts, row.content_text(), 1.0, true);
         builder.push_default(StyleProperty::FontSize(node.font_size(13.0)));
         builder.push_default(StyleProperty::FontFamily(font_family_from_name(
-            node.string("fontFamily", "monospace"),
+            node.string(StyleKey::FontFamily, "monospace"),
         )));
         builder.push_default(StyleProperty::LineHeight(node.line_height(1.5)));
         if matches!(row.kind, DiffRowKind::Header | DiffRowKind::Hunk) {
@@ -4319,7 +4383,7 @@ impl TextEngine {
             (node.font_size(13.0) * 0.88).max(9.0),
         ));
         builder.push_default(StyleProperty::FontFamily(font_family_from_name(
-            node.string("fontFamily", "monospace"),
+            node.string(StyleKey::FontFamily, "monospace"),
         )));
         builder.push_default(StyleProperty::LineHeight(node.line_height(1.5)));
         let mut layout = compact(builder.build(value));

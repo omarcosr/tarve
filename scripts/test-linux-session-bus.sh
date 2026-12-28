@@ -31,7 +31,7 @@ cat > "$bus/bus.conf" <<EOF
   </policy>
 </busconfig>
 EOF
-cargo test --manifest-path "$manifest" --lib "$@" --no-run
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" --no-run
 for test in \
   files::linux::tests::show_items_reaches_the_file_manager_on_the_session_bus \
   device::secret_service::tests::secrets_live_in_the_keyring_and_the_app_keeps_a_token \
@@ -42,8 +42,8 @@ for test in \
   mapfile -t started < <(dbus-daemon --config-file="$bus/bus.conf" --fork --print-address --print-pid)
   daemon="${started[1]}"
   DBUS_SESSION_BUS_ADDRESS="${started[0]}" TARVE_SESSION_BUS_TEST=1 \
-    cargo test --manifest-path "$manifest" --lib "$@" -- --ignored --exact "$test"
+    cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- --ignored --exact "$test"
   kill "$daemon"
   daemon=""
 done
-cargo test --manifest-path "$manifest" --lib "$@" -- files:: device:: mpris:: media_sessions::
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- files:: device:: mpris:: media_sessions::

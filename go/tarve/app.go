@@ -982,7 +982,7 @@ func (a *App) sendPublic(command S) {
 	}
 }
 
-func encodeMutations(muts []mutation, b []byte) []byte {
+func encodeMutations(muts []mutation, b []byte, shadow *CompiledTree) []byte {
 	allPatch := true
 	for _, m := range muts {
 		if m.kind != "patch" {
@@ -996,7 +996,7 @@ func encodeMutations(muts []mutation, b []byte) []byte {
 			if i > 0 {
 				b = append(b, ',')
 			}
-			b = appendNode(b, m.node, false)
+			b = appendNodeSeen(b, m.node, false, shadow)
 		}
 		return append(b, "]}"...)
 	}
@@ -1008,9 +1008,12 @@ func encodeMutations(muts []mutation, b []byte) []byte {
 		b = append(b, `{"type":`...)
 		b = appendString(b, m.kind)
 		switch m.kind {
-		case "create", "patch":
+		case "create":
 			b = append(b, `,"node":`...)
 			b = appendNode(b, m.node, false)
+		case "patch":
+			b = append(b, `,"node":`...)
+			b = appendNodeSeen(b, m.node, false, shadow)
 		case "children":
 			b = append(b, `,"id":`...)
 			b = appendString(b, m.id)
@@ -1037,14 +1040,78 @@ func (a *App) reconciliationCommand(previous, next *CompiledTree) []byte {
 	if !ok {
 		b := append(a.buf[:0], `{"type":"update","root":`...)
 		b = appendNode(b, next.Root, true)
+		b = previous.appendSeenByID(b, next)
 		a.buf = append(b, '}')
 		return a.buf
 	}
 	if len(muts) == 0 {
 		return nil
 	}
-	a.buf = encodeMutations(muts, a.buf[:0])
+	a.buf = encodeMutations(muts, a.buf[:0], previous)
 	return a.buf
+}
+
+// editCount is a field's count of the user's edits at a change and the gen of the shadow it reached.
+type editCount struct {
+	edits float64
+	gen   uint64
+}
+
+// answerEdit notes a field's change that came with native's count of the user's edits: the values
+// sent next answer it.
+func (t *CompiledTree) answerEdit(id string, edits float64) {
+	if t.counts == nil {
+		t.counts = map[string]editCount{}
+	}
+	t.counts[id] = editCount{edits, t.gen}
+}
+
+// appendSeenByID appends a whole tree's "seenEditsById": the counts its fields go with (seenEdits),
+// looked up field by field beside the tree as compiled; nothing when none goes with one.
+func (t *CompiledTree) appendSeenByID(b []byte, next *CompiledTree) []byte {
+	first := true
+	for id := range t.counts {
+		n := next.Nodes[id]
+		if n == nil {
+			continue
+		}
+		count, ok := t.seenEdits(n)
+		if !ok {
+			continue
+		}
+		if first {
+			b = append(b, `,"seenEditsById":{`...)
+			first = false
+		} else {
+			b = append(b, ',')
+		}
+		b = appendString(b, id)
+		b = append(b, ':')
+		b = appendNumber(b, count)
+	}
+	if !first {
+		b = append(b, '}')
+	}
+	return b
+}
+
+// seenEdits is the count of the user's edits a field's node goes to native with from the shadow t:
+// when its value answers a change, or is the one native shows sent again, so that native keeps
+// what the user typed since (native/src/tree.rs reconcile_node). A value of the app's own goes
+// without one and wins.
+func (t *CompiledTree) seenEdits(n *NNode) (float64, bool) {
+	count, ok := t.counts[n.ID]
+	if !ok {
+		return 0, false
+	}
+	value := n.F["value"]
+	if value == nil {
+		return 0, false
+	}
+	if old := t.Nodes[n.ID]; count.gen != t.gen && (old == nil || !sameValue(old.F["value"], value)) {
+		return 0, false
+	}
+	return count.edits, true
 }
 
 // nativeShadow is the tree native will hold: an input without a value keeps the one it had.
@@ -1054,6 +1121,14 @@ func (a *App) nativeShadow(tree, previous *CompiledTree) *CompiledTree {
 	a.carried = map[*NNode]*NNode{}
 	if previous == nil {
 		return shadow
+	}
+	shadow.gen = previous.gen + 1
+	// The counts go on to the shadow that replaces previous, less the fields that went.
+	shadow.counts = previous.counts
+	for id := range shadow.counts {
+		if n := tree.Nodes[id]; n == nil || (n.Kind != "input" && n.Kind != "textarea") {
+			delete(shadow.counts, id)
+		}
 	}
 	for id, n := range tree.Nodes {
 		if (n.Kind == "input" || n.Kind == "textarea") && n.F["value"] == nil {

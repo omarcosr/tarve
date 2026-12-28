@@ -60,7 +60,7 @@ pub(crate) fn pending(mut client: &std::os::unix::net::UnixStream) -> u32 {
 #[test]
 fn an_idle_wake_pipe_carries_nothing_and_the_first_event_wakes_it_once() {
     let events = Events::new(false).expect("wake pipe");
-    let client = connect(&events.wake_pipe_name());
+    let client = connect(&events.wake_pipe_name().unwrap());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(pending(&client), 0, "no periodic wake while idle");
     events.push(serde_json::json!({"type":"first"}));

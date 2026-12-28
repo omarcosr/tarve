@@ -423,7 +423,7 @@ fn render(file: &Path, size: u32) -> Result<Icon, String> {
             rgba: pixmap.take(),
         });
     }
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+    let image = (crate::image_codecs::full("file icon")?.png_image)(&bytes)
         .map_err(|error| format!("{}: {error}", file.display()))?
         .into_rgba8();
     let (width, height) = image.dimensions();

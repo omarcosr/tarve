@@ -22,7 +22,7 @@ import { CanvasRenderingContext2D, canvasFiles, canvasListSize, type CanvasContr
 import { flatNode, sameCanvas } from "./reconciler/diff";
 import { createNativeRequests } from "./app/requests";
 import { createClipboard } from "./app/clipboard";
-import { editShadowNode, nativeShadow, reconciliationCommand, reconciliationCommands, shadowNode, windowOptionCommands, type ShadowTree } from "./app/shadow";
+import { answerEdit, editShadowNode, nativeShadow, reconciliationCommand, reconciliationCommands, shadowNode, windowOptionCommands, type ShadowTree } from "./app/shadow";
 import { createTrayController, type TrayHandle, type TrayOptions } from "./app/tray";
 import { createMenuBarController, prepareMenu, toNative as toNativeMenu, withMenuBar, type MenuBarItem, type MenuBarOptions } from "./app/menu-bar";
 import { onToastsChange, withToasts } from "./toast";
@@ -1539,6 +1539,7 @@ export function createApp(view: () => VNode, options: AppOptions = {}): AppHandl
         const node = shadowNode(observed, event.id);
         if (node && (node.kind === "input" || node.kind === "textarea")) {
           editShadowNode(observed, event.id, { value: event.value });
+          if (event.edits !== undefined) answerEdit(observed, event.id, event.edits);
           optimisticEdit = true;
         }
       }

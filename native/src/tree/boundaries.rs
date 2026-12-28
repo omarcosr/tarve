@@ -60,7 +60,7 @@ impl Tree {
             || entry.structure_dirty
             || entry.node.kind != NodeKind::Text
             || entry.node.rich.is_some()
-            || !entry.node.extra().runs.is_null()
+            || entry.node.extra().runs.is_some()
             || entry.node.extra().highlight.is_some()
             || entry.node.portal
             || !entry.children.is_empty()
@@ -118,7 +118,7 @@ impl Tree {
                     && !entry.structure_dirty
                     && entry.node.kind == NodeKind::Text
                     && entry.node.rich.is_none()
-                    && entry.node.extra().runs.is_null()
+                    && entry.node.extra().runs.is_none()
                     && !entry.node.text.is_empty()
                     && entry.node.text.chars().all(|c| {
                         c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | ':' | '%' | '#')
@@ -511,24 +511,12 @@ impl Tree {
                     stack.extend(&inside.children);
                 }
             }
-            // One walk over the style for the four (a search each costs more).
-            let mut sides = [&Value::Null; 4];
-            if let Some(style) = entry.node.style.as_object() {
-                for (key, value) in style {
-                    match key.as_str() {
-                        "top" => sides[0] = value,
-                        "right" => sides[1] = value,
-                        "bottom" => sides[2] = value,
-                        "left" => sides[3] = value,
-                        _ => {}
-                    }
-                }
-            }
+            let style = &entry.node.style;
             let inset = Rect {
-                top: limit(sides[0]),
-                right: limit(sides[1]),
-                bottom: limit(sides[2]),
-                left: limit(sides[3]),
+                top: limit(style.at(StyleKey::Top)),
+                right: limit(style.at(StyleKey::Right)),
+                bottom: limit(style.at(StyleKey::Bottom)),
+                left: limit(style.at(StyleKey::Left)),
             };
             moved.push((id, layout_id, inset, parents.len() - 1));
         }
@@ -851,7 +839,7 @@ impl Tree {
                 && Some(entry.node.key) != focused
                 && matches!(entry.node.kind, NodeKind::Text | NodeKind::Button)
                 && entry.node.rich.is_none()
-                && entry.node.extra().runs.is_null()
+                && entry.node.extra().runs.is_none()
                 && entry.node.extra().highlight.is_none()
         };
         let dirty = pending
@@ -1431,7 +1419,7 @@ impl Tree {
             if !matches!(node.kind, NodeKind::Text | NodeKind::Button)
                 || !entry.children.is_empty()
                 || node.rich.is_some()
-                || !node.extra().runs.is_null()
+                || node.extra().runs.is_some()
                 || node.extra().highlight.is_some()
                 || entry.measure_dirty
                 || focused == Some(id)
@@ -1458,25 +1446,95 @@ impl Tree {
         evicted
     }
 
-    /// Frees the layouts of texts set in place since the last frame (`TextEngine::retired`).
+    /// Frees the layouts of texts set in place since the last frame and every entry removed
+    /// until now, at once.
+    #[cfg(test)]
     pub(crate) fn release_retired_text(&mut self) {
-        self.text.retired = Vec::new();
-        self.text.retired_rich = Vec::new();
+        self.retire_frame();
         self.release_retired_entries();
         self.text.prune_shared_sizes();
     }
 
-    /// Frees the entries a mutation removed, and their layout nodes.
+    /// Removed entries not freed yet: since the last frame and waiting for the slices.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.retired_entries.len() + self.releasing.len()
+    }
+
+    /// After a frame, or when none comes: frees the layouts of texts set in place since the
+    /// last one (`TextEngine::retired`), and leaves the entries removed since to the slices
+    /// (`release_retired_slice`).
+    pub(crate) fn retire_frame(&mut self) {
+        self.sliced = true;
+        self.text.retired = Vec::new();
+        self.text.retired_rich = Vec::new();
+        let retired = std::mem::take(&mut self.retired_entries);
+        if self.releasing.is_empty() {
+            self.releasing = retired;
+        } else {
+            self.releasing.extend(retired);
+        }
+    }
+
+    /// Whether removed entries a frame has gone past wait to be freed.
+    pub(crate) fn releasing_retired(&self) -> bool {
+        !self.releasing.is_empty()
+    }
+
+    /// Frees removed entries a frame has gone past (`retire_frame`), with their text engine
+    /// state and layout nodes, for about `budget`: the clock is read every few entries, so a
+    /// small removal goes in one go. Over the bound (`retired_max`), at least as many as were
+    /// made since the last slice: the tree and what waits then stay within the largest tree
+    /// plus the bound, for a share of the work that made them (freeing an entry takes a
+    /// fraction of making it). Whether any are left.
+    pub(crate) fn release_retired_slice(&mut self, budget: std::time::Duration) -> bool {
+        let made = std::mem::take(&mut self.made);
+        let owed = made.min(self.releasing.len().saturating_sub(self.retired_max));
+        let started = std::time::Instant::now();
+        let mut freed = 0_usize;
+        while let Some(entry) = self.releasing.pop() {
+            self.free_retired(&entry);
+            freed += 1;
+            if freed >= owed
+                && freed.is_multiple_of(16)
+                && !self.releasing.is_empty()
+                && started.elapsed() >= budget
+            {
+                return true;
+            }
+        }
+        // All of them: their tables go as well, and the shared sizes no layout holds.
+        self.releasing = Vec::new();
+        if self.retired_entries.is_empty() {
+            self.text_forget = HashMap::default();
+        }
+        self.text.prune_shared_sizes();
+        false
+    }
+
+    /// Frees every removed entry at once: those since the last frame, and any waiting for the
+    /// slices.
     pub(crate) fn release_retired_entries(&mut self) {
-        for (id, kind) in std::mem::take(&mut self.text_forget) {
-            self.text.forget(id, kind);
+        for entry in std::mem::take(&mut self.releasing) {
+            self.free_retired(&entry);
         }
         for entry in std::mem::take(&mut self.retired_entries) {
-            if let Some(layout_id) = entry.layout_id {
-                self.layout
-                    .remove(layout_id)
-                    .expect("retained layout node exists");
-            }
+            self.free_retired(&entry);
+        }
+        self.text_forget = HashMap::default();
+    }
+
+    /// Lets go of what the text engine and the layout keep for a removed entry.
+    fn free_retired(&mut self, entry: &Entry) {
+        if !self.text_forget.is_empty()
+            && let Some(kind) = self.text_forget.remove(&entry.node.key)
+        {
+            self.text.forget(entry.node.key, kind);
+        }
+        if let Some(layout_id) = entry.layout_id {
+            self.layout
+                .remove(layout_id)
+                .expect("retained layout node exists");
         }
     }
 

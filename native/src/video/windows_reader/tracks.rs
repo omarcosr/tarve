@@ -48,21 +48,18 @@ pub(crate) fn audio_codec(subtype: &GUID) -> String {
 }
 
 impl AudioTrack {
-    pub(crate) fn json(tracks: &[AudioTrack]) -> serde_json::Value {
-        serde_json::Value::Array(
-            tracks
-                .iter()
-                .map(|track| {
-                    {
-                    let mut json = serde_json::json!({"id": track.index, "label": track.label, "language": track.language, "enabled": track.enabled, "codec": track.codec});
-                    if let Some(playable) = track.playable {
-                        json["playable"] = playable.into();
-                    }
-                    json
-                }
-                })
-                .collect(),
-        )
+    pub(crate) fn json(tracks: &[AudioTrack]) -> Vec<crate::event::MediaTrack> {
+        tracks
+            .iter()
+            .map(|track| crate::event::MediaTrack {
+                codec: Some(track.codec.clone()),
+                enabled: track.enabled,
+                id: track.index,
+                label: track.label.clone(),
+                language: track.language.clone(),
+                playable: track.playable,
+            })
+            .collect()
     }
 }
 

@@ -184,6 +184,25 @@ pub extern "C" fn tarve_main_quit(code: i32) -> i32 {
     })
 }
 
+/// A Rust app (`crate::host::run_app`) on macOS: the calling thread, the process's first, claims
+/// the windows' loop and runs it, while `app` runs on a thread of its own whose end, however it
+/// ends, ends the loop: `app`'s code (0-255), else 1.
+pub(crate) fn run_app(app: impl FnOnce() -> i32 + Send + 'static) -> Result<i32, String> {
+    if !on_main_thread() {
+        return Err("run_app: call it on the process main thread".into());
+    }
+    let main = crate::main_thread::claim()?;
+    std::thread::Builder::new()
+        .name("tarve-app".into())
+        .spawn(move || {
+            APP_THREAD.set(Some(AppThread));
+            let code = app();
+            let _ = quit(code.clamp(0, 255));
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(main.run())
+}
+
 /// Makes the calling thread the app's (a JS app's Worker): when it ends, however it ends
 /// (`process.exit`, an uncaught error, nothing left to run), `tarve_main_loop` ends too, with 1
 /// unless `tarve_main_quit` gave a code before. 0, or -1 with tarve_last_error set.

@@ -235,7 +235,8 @@ fn megabytes(bytes: f64) -> f64 {
 
 /// The process's working set and private bytes now (MB).
 fn process_memory() -> Value {
-    crate::stats::MemoryStages::default().summary()["current"].clone()
+    serde_json::to_value(crate::stats::MemoryStages::default().summary().current)
+        .unwrap_or_default()
 }
 
 /// What the scene's device allocated, by allocation name (largest first), where its backend

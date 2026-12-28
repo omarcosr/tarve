@@ -328,7 +328,7 @@ impl Tree {
                     (None, Some(ImageSource::Encoded { .. })) => {
                         self.encoded_source(key, &node.id).map(LocalSource::Bytes)
                     }
-                    (None, _) => Some(LocalSource::Path(node.extra().src.clone())),
+                    (None, _) => Some(LocalSource::Path(node.extra().src.as_str().to_owned())),
                 };
                 source
                     .ok_or_else(String::new)

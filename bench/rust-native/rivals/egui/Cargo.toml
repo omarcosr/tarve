@@ -1,0 +1,28 @@
+[package]
+name = "bench-egui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "bench-egui"
+path = "src/main.rs"
+
+# eframe's default features: wgpu (DX12/Vulkan on Windows), AccessKit, system fonts.
+[dependencies]
+eframe = "0.37"
+
+# The system's lines per wheel notch (SPI_GETWHEELSCROLLLINES), which Tarve and browsers scroll by.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+# A workspace of its own, outside Tarve's (native/, rust/), so none of its dependencies reach Tarve's
+# lock files; apart from Dioxus's too (Dioxus pins an `image` eframe 0.37 cannot take).
+[workspace]
+
+# The release profile Tarve's apps build with (create-tarve's template), so that every Rust program
+# of the benchmark is compiled alike: fat LTO, one codegen unit, stripped, opt-level 3.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

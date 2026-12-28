@@ -5,7 +5,6 @@
 use super::text_cues::{Cue, TextTrack, cue_text_at};
 use super::windows_stream::streamable;
 use crate::media::remote::{Reader, Stream, is_remote};
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -99,7 +98,7 @@ impl Subtitles {
 
     /// Events for this frame: `texttracks` (`textTracks`) once known or changed, and
     /// `cuechange` (`cueText`) when the cue under `time` changes.
-    pub(super) fn tick(&mut self, time: f64) -> Vec<(&'static str, &'static str, Value)> {
+    pub(super) fn tick(&mut self, time: f64) -> Vec<SubtitleChange> {
         self.shared.time.store(time.to_bits(), Ordering::Relaxed);
         let state = self.shared.lock();
         let mut out = Vec::new();
@@ -108,7 +107,7 @@ impl Subtitles {
         {
             self.reported_tracks = true;
             if !tracks.is_empty() || state.selected.is_some() {
-                out.push(("texttracks", "textTracks", TextTrack::json(tracks)));
+                out.push(SubtitleChange::Tracks(TextTrack::json(tracks)));
             }
         }
         let text = state
@@ -119,9 +118,34 @@ impl Subtitles {
         drop(state);
         if text != self.shown {
             self.shown = text.clone();
-            out.push(("cuechange", "cueText", Value::String(text)));
+            out.push(SubtitleChange::Cue(text));
         }
         out
+    }
+}
+
+/// What a frame changed of a video's subtitles.
+pub(super) enum SubtitleChange {
+    /// `texttracks`: the text tracks.
+    Tracks(Vec<crate::event::MediaTrack>),
+    /// `cuechange`: the cue's text now showing (empty: none).
+    Cue(String),
+}
+
+impl SubtitleChange {
+    /// `state` (the video's) as this change's event.
+    pub(super) fn event(self, mut state: crate::event::MediaState) -> crate::event::Event {
+        match self {
+            SubtitleChange::Tracks(tracks) => {
+                state.event = "texttracks".into();
+                state.text_tracks = Some(tracks);
+            }
+            SubtitleChange::Cue(text) => {
+                state.event = "cuechange".into();
+                state.cue_text = Some(text);
+            }
+        }
+        crate::event::Event::Media(state)
     }
 }
 

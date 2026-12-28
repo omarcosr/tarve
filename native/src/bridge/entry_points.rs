@@ -553,7 +553,6 @@ pub unsafe extern "C" fn tarve_plugin_emit(
     data: *const u8,
     len: usize,
 ) -> i32 {
-    use base64::Engine;
     guard(|| {
         if channel.is_null() {
             return Err("tarve_plugin_emit: null channel".into());
@@ -567,10 +566,9 @@ pub unsafe extern "C" fn tarve_plugin_emit(
         }
         let len = u32::try_from(len).map_err(|_| "tarve_plugin_emit: more than 4 GiB")?;
         let bytes = unsafe { input(data, len)? };
-        let event = serde_json::json!({
-            "type": "pluginEvent",
-            "channel": channel,
-            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        let event = crate::event::Event::PluginEvent(crate::event::PluginEvent {
+            channel: channel.to_string(),
+            data: bytes.into(),
         });
         let state = host().lock().unwrap_or_else(|p| p.into_inner());
         match state.as_ref() {
@@ -594,12 +592,12 @@ pub unsafe extern "C" fn tarve_plugin_emit(
 }
 
 /// Plugin events sent before the app started, queued by tarve_start in order.
-static PENDING_PLUGIN_EVENTS: std::sync::Mutex<Vec<serde_json::Value>> =
+static PENDING_PLUGIN_EVENTS: std::sync::Mutex<Vec<crate::event::Event>> =
     std::sync::Mutex::new(Vec::new());
 const MAX_PENDING_PLUGIN_EVENTS: usize = 4096;
 
 /// The plugin events sent before tarve_start, for the app's queue.
-pub(super) fn take_pending_plugin_events() -> Vec<serde_json::Value> {
+pub(super) fn take_pending_plugin_events() -> Vec<crate::event::Event> {
     std::mem::take(
         &mut *PENDING_PLUGIN_EVENTS
             .lock()
@@ -889,7 +887,7 @@ mod ffi_tests;
 
 /// Queues an event for the app from outside the event loop (an Android activity's result).
 #[cfg(target_os = "android")]
-pub(crate) fn emit(event: serde_json::Value) {
+pub(crate) fn emit(event: crate::event::Event) {
     if let Some(host) = host().lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
         host.events.push(event);
     }

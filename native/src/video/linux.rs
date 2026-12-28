@@ -11,8 +11,8 @@
 //! playing video costs no polling; only \`timeupdate\` runs on a 250 ms timer.
 
 use super::{VideoFrame, VideoLoad, media_error};
+use crate::event::{Event, MediaState, MediaTrack};
 use crate::media::failure;
-use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,18 @@ mod player;
 pub(crate) use player::*;
 
 const TIME_UPDATE: Duration = Duration::from_millis(250);
+
+/// Stream `index` of playbin's (from 0) as `audioTracks` and `textTracks` list it.
+fn track(index: c_int, label: String, language: String, enabled: bool) -> MediaTrack {
+    MediaTrack {
+        codec: None,
+        enabled,
+        id: index.unsigned_abs(),
+        label,
+        language,
+        playable: None,
+    }
+}
 
 const STATE_NULL: c_int = 1;
 const STATE_PAUSED: c_int = 3;
@@ -298,7 +310,7 @@ impl Videos {
         id: &str,
         load: VideoLoad<'_>,
         _mixer: Option<Mixer>,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         if self.players.remove(id).is_some() {
             self.changed.push((id.to_string(), None));
         }
@@ -311,27 +323,27 @@ impl Videos {
         }
     }
 
-    pub(crate) fn set_text_track(&mut self, id: &str, index: Option<u32>) -> Vec<Value> {
+    pub(crate) fn set_text_track(&mut self, id: &str, index: Option<u32>) -> Vec<Event> {
         let Some(player) = self.players.get_mut(id) else {
             return vec![media_error(id, "media not loaded")];
         };
         player.select_text(index);
-        let mut event = player.event(id, "texttracks");
-        event["textTracks"] = player.text_tracks();
-        vec![event]
+        let mut state = player.state(id, "texttracks");
+        state.text_tracks = Some(player.text_tracks());
+        vec![Event::Media(state)]
     }
 
-    pub(crate) fn set_audio_track(&mut self, id: &str, index: u32) -> Vec<Value> {
+    pub(crate) fn set_audio_track(&mut self, id: &str, index: u32) -> Vec<Event> {
         let Some(player) = self.players.get_mut(id) else {
             return vec![media_error(id, "media not loaded")];
         };
         player.select_audio(index);
-        let mut event = player.event(id, "audiotracks");
-        event["audioTracks"] = player.audio_tracks();
-        vec![event]
+        let mut state = player.state(id, "audiotracks");
+        state.audio_tracks = Some(player.audio_tracks());
+        vec![Event::Media(state)]
     }
 
-    pub(crate) fn set_rate(&mut self, id: &str, rate: f64) -> Vec<Value> {
+    pub(crate) fn set_rate(&mut self, id: &str, rate: f64) -> Vec<Event> {
         match self.players.get_mut(id) {
             Some(player) => {
                 player.set_rate(rate);
@@ -349,7 +361,7 @@ impl Videos {
         volume: Option<f64>,
         muted: Option<bool>,
         looped: Option<bool>,
-    ) -> Vec<Value> {
+    ) -> Vec<Event> {
         if action == "unload" {
             if self.players.remove(id).is_some() {
                 self.changed.push((id.to_string(), None));
@@ -372,7 +384,7 @@ impl Videos {
             }
             _ => None,
         };
-        let mut events: Vec<Value> = event
+        let mut events: Vec<Event> = event
             .map(|name| player.event(id, name))
             .into_iter()
             .collect();
@@ -383,7 +395,7 @@ impl Videos {
         events
     }
 
-    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Value> {
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Event> {
         let mut out = Vec::new();
         let mut failed = Vec::new();
         for (id, player) in &mut self.players {
@@ -399,16 +411,16 @@ impl Videos {
                     out.push(player.event(id, "loadedmetadata"));
                     out.push(player.event(id, "canplay"));
                     let tracks = player.audio_tracks();
-                    if tracks.as_array().is_some_and(|tracks| !tracks.is_empty()) {
-                        let mut event = player.event(id, "audiotracks");
-                        event["audioTracks"] = tracks;
-                        out.push(event);
+                    if !tracks.is_empty() {
+                        let mut state = player.state(id, "audiotracks");
+                        state.audio_tracks = Some(tracks);
+                        out.push(Event::Media(state));
                     }
                     let texts = player.text_tracks();
-                    if texts.as_array().is_some_and(|tracks| !tracks.is_empty()) {
-                        let mut event = player.event(id, "texttracks");
-                        event["textTracks"] = texts;
-                        out.push(event);
+                    if !texts.is_empty() {
+                        let mut state = player.state(id, "texttracks");
+                        state.text_tracks = Some(texts);
+                        out.push(Event::Media(state));
                     }
                 }
             }

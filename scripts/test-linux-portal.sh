@@ -32,7 +32,7 @@ cat > "$bus/bus.conf" <<EOF
   </policy>
 </busconfig>
 EOF
-cargo test --manifest-path "$manifest" --lib "$@" --no-run
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" --no-run
 for test in \
   system_appearance::tests::portal_bus::a_portal_that_restarts_is_read_again \
   system_appearance::tests::portal_bus::an_ask_waits_for_no_portal_the_bus_is_still_starting \
@@ -52,8 +52,8 @@ for test in \
   mapfile -t started < <(dbus-daemon --config-file="$bus/bus.conf" --fork --print-address --print-pid)
   daemon="${started[1]}"
   DBUS_SESSION_BUS_ADDRESS="${started[0]}" TARVE_PORTAL_TEST_BUS=1 \
-    cargo test --manifest-path "$manifest" --lib "$@" -- --ignored --exact "$test"
+    cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- --ignored --exact "$test"
   kill "$daemon"
   daemon=""
 done
-cargo test --manifest-path "$manifest" --lib "$@" -- system_appearance:: global_hotkeys::
+cargo test --manifest-path "$manifest" -p tarve_native --lib "$@" -- system_appearance:: global_hotkeys::

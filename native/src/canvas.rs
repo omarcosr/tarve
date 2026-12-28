@@ -128,9 +128,10 @@ fn truncated() -> String {
     "Canvas list is truncated".into()
 }
 
-/// A list `CanvasList::new` checked: drawing it reads it without failing.
+/// A list `CanvasList::new` checked (or a drawing `CanvasList::typed` did): drawing it reads it
+/// without failing.
 pub(crate) struct CanvasList {
-    bytes: Arc<[u8]>,
+    ops: ListOps,
     pub(crate) width: u32,
     pub(crate) height: u32,
     /// It starts by clearing the bitmap.
@@ -148,6 +149,13 @@ pub(crate) struct CanvasList {
     pub(crate) reveal: Option<Rect>,
 }
 
+/// A list's ops: its words after the header, or a Rust app's ops as values (`typed`).
+enum ListOps {
+    Words(Arc<[u8]>),
+    #[cfg(feature = "rust-host")]
+    Typed(Vec<typed::CanvasOp>),
+}
+
 impl CanvasList {
     pub(crate) fn new(bytes: Arc<[u8]>) -> Result<Self, String> {
         let mut reader = Reader::checking(&bytes, 0);
@@ -161,39 +169,40 @@ impl CanvasList {
             ));
         }
         let (width, height, flags) = (reader.word()?, reader.word()?, reader.word()?);
-        if width > MAX_SIDE || height > MAX_SIDE {
-            return Err(format!("Invalid canvas size {width}x{height}"));
-        }
         if flags & !(CLEARS | OPAQUE) != 0 {
             return Err(format!("Unknown canvas list flags {flags:#x}"));
         }
-        let (mut replaces, mut image_count, mut reveal) = (false, 0, None);
-        while !reader.done() {
-            match reader.op()? {
-                Op::Reveal(rect) => reveal = Some(rect),
-                Op::Clear(_) | Op::Pixels { .. } => replaces = true,
-                Op::Composite(mode) if mode != BlendMode::default() => replaces = true,
-                Op::Image(image) => image_count = image_count.max(image.index.saturating_add(1)),
-                Op::Fill {
-                    paint: Paint::Pattern(pattern),
-                    ..
-                }
-                | Op::Stroke {
-                    paint: Paint::Pattern(pattern),
-                    ..
-                }
-                | Op::TextPaint(Paint::Pattern(pattern)) => {
-                    image_count = image_count.max(pattern.index.saturating_add(1));
-                }
-                _ => {}
-            }
-        }
-        Ok(Self {
-            bytes,
+        Self::scanned(
+            ListOps::Words(bytes),
             width,
             height,
-            clears: flags & CLEARS != 0,
-            opaque: flags & OPAQUE != 0,
+            flags & CLEARS != 0,
+            flags & OPAQUE != 0,
+        )
+    }
+
+    /// The list of `ops`, each checked once.
+    fn scanned(
+        ops: ListOps,
+        width: u32,
+        height: u32,
+        clears: bool,
+        opaque: bool,
+    ) -> Result<Self, String> {
+        if width > MAX_SIDE || height > MAX_SIDE {
+            return Err(format!("Invalid canvas size {width}x{height}"));
+        }
+        let (replaces, image_count, reveal) = match &ops {
+            ListOps::Words(bytes) => scan(Reader::checking(bytes, HEADER_BYTES))?,
+            #[cfg(feature = "rust-host")]
+            ListOps::Typed(values) => scan(Typed(values.iter(), false))?,
+        };
+        Ok(Self {
+            ops,
+            width,
+            height,
+            clears,
+            opaque,
             replaces,
             image_count,
             reveal,
@@ -202,17 +211,94 @@ impl CanvasList {
 
     /// Whether it holds ops (after its header).
     fn draws(&self) -> bool {
-        self.bytes.len() > HEADER_BYTES
+        match &self.ops {
+            ListOps::Words(bytes) => bytes.len() > HEADER_BYTES,
+            #[cfg(feature = "rust-host")]
+            ListOps::Typed(ops) => !ops.is_empty(),
+        }
     }
 
-    /// Its ops, checked already.
-    fn ops(&self) -> Reader<'_> {
+    /// Its words' reader, checked already.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "rust-host"), allow(irrefutable_let_patterns))]
+    fn words(&self) -> Reader<'_> {
+        let ListOps::Words(bytes) = &self.ops else {
+            panic!("a list of values has no words");
+        };
         Reader {
-            bytes: &self.bytes,
+            bytes,
             at: HEADER_BYTES,
             checked: true,
         }
     }
+}
+
+/// What a list's ops are read from: its words (`Reader`) or its values (`Typed`). Drawing and
+/// checking a list are generic over it, so that reading words chooses no source per op.
+trait OpSource<'a> {
+    fn next_op(&mut self) -> Option<Result<Op<'a>, String>>;
+}
+
+impl<'a> OpSource<'a> for Reader<'a> {
+    fn next_op(&mut self) -> Option<Result<Op<'a>, String>> {
+        (!self.done()).then(|| self.op())
+    }
+}
+
+/// A Rust app's ops as values, whose paths were checked already when the flag says so.
+#[cfg(feature = "rust-host")]
+struct Typed<'a>(std::slice::Iter<'a, typed::CanvasOp>, bool);
+
+#[cfg(feature = "rust-host")]
+impl<'a> OpSource<'a> for Typed<'a> {
+    fn next_op(&mut self) -> Option<Result<Op<'a>, String>> {
+        let checked = self.1;
+        self.0.next().map(|op| op.op(checked))
+    }
+}
+
+/// What a list's ops say before it draws: whether it replaces the pixels under it (it clears, puts
+/// pixels or composites otherwise than over), one past the highest image index it names, the box
+/// its last `REVEAL` shows; or why one is malformed.
+fn scan<'a>(mut ops: impl OpSource<'a>) -> Result<(bool, usize, Option<Rect>), String> {
+    let (mut replaces, mut image_count, mut reveal) = (false, 0, None);
+    while let Some(op) = ops.next_op() {
+        match op? {
+            Op::Reveal(rect) => reveal = Some(rect),
+            Op::Clear(_) | Op::Pixels { .. } => replaces = true,
+            Op::Composite(mode) if mode != BlendMode::default() => replaces = true,
+            Op::Image(image) => image_count = image_count.max(image.index.saturating_add(1)),
+            Op::Fill {
+                paint: Paint::Pattern(pattern),
+                ..
+            }
+            | Op::Stroke {
+                paint: Paint::Pattern(pattern),
+                ..
+            }
+            | Op::TextPaint(Paint::Pattern(pattern)) => {
+                image_count = image_count.max(pattern.index.saturating_add(1));
+            }
+            _ => {}
+        }
+    }
+    Ok((replaces, image_count, reveal))
+}
+
+/// A path an op draws: a list's words (a count, then verbs and points), or a drawing's path.
+#[derive(Clone, Copy)]
+enum PathRef<'a> {
+    Words(&'a [u8]),
+    #[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+    Built(&'a BezPath),
+}
+
+/// A gradient's stops: a list's words (offset, RGBA), or a drawing's.
+#[derive(Clone, Copy)]
+enum Stops<'a> {
+    Words(&'a [u8]),
+    #[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+    Typed(&'a [(f32, u32)]),
 }
 
 struct Reader<'a> {
@@ -228,7 +314,7 @@ enum Paint<'a> {
         kind: GradientKind,
         coords: [f64; 6],
         alpha: f32,
-        stops: &'a [u8],
+        stops: Stops<'a>,
     },
     Pattern(pattern::Pattern),
 }
@@ -267,12 +353,12 @@ enum Op<'a> {
     Fill {
         rule: Fill,
         paint: Paint<'a>,
-        path: &'a [u8],
+        path: PathRef<'a>,
     },
     Stroke {
         paint: Paint<'a>,
         style: Stroke,
-        path: &'a [u8],
+        path: PathRef<'a>,
     },
     Text(TextOp<'a>),
     Image(ImageOp),
@@ -287,7 +373,7 @@ enum Op<'a> {
     Transform(Affine),
     Clip {
         rule: Fill,
-        path: &'a [u8],
+        path: PathRef<'a>,
     },
     /// How many of the last clips to drop.
     Unclip(usize),
@@ -310,8 +396,8 @@ pub(crate) struct CanvasFont<'a> {
 }
 
 /// The text state a context sets apart from its `font` (`TEXT_STYLE`).
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) struct TextStyle {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle {
     /// `direction` is `rtl`: the text is a right-to-left paragraph.
     pub rtl: bool,
     /// `fontKerning` is not `none`.
@@ -349,22 +435,34 @@ impl TextStyle {
 
     fn new(flags: u8, caps: u8, spacing: [f64; 3]) -> Result<Self, String> {
         let [letter_spacing, word_spacing, stretch] = spacing.map(|value| value as f32);
-        if flags & !(Self::RTL | Self::NO_KERNING | Self::SPEED) != 0
-            || !letter_spacing.is_finite()
-            || !word_spacing.is_finite()
-            || !(0.5..=2.0).contains(&stretch)
-        {
+        if flags & !(Self::RTL | Self::NO_KERNING | Self::SPEED) != 0 {
             return Err("Invalid canvas text style".into());
         }
-        Ok(Self {
+        let style = Self {
             rtl: flags & Self::RTL != 0,
             kerning: flags & Self::NO_KERNING == 0,
             speed: flags & Self::SPEED != 0,
-            caps: Caps::from_code(caps).ok_or("Invalid canvas fontVariantCaps")?,
+            caps: Caps::Normal,
             letter_spacing,
             word_spacing,
             stretch,
+        }
+        .checked()?;
+        Ok(Self {
+            caps: Caps::from_code(caps).ok_or("Invalid canvas fontVariantCaps")?,
+            ..style
         })
+    }
+
+    /// Itself, when its spacing is finite and its stretch one `fontStretch` gives.
+    fn checked(self) -> Result<Self, String> {
+        if !self.letter_spacing.is_finite()
+            || !self.word_spacing.is_finite()
+            || !(0.5..=2.0).contains(&self.stretch)
+        {
+            return Err("Invalid canvas text style".into());
+        }
+        Ok(self)
     }
 
     fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
@@ -384,7 +482,7 @@ impl TextStyle {
 
 /// `fontVariantCaps`, by the code `TEXT_STYLE` gives it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Caps {
+pub enum Caps {
     Normal,
     Small,
     AllSmall,
@@ -461,21 +559,8 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(self.take(len)?).map_err(|_| "Canvas string is not UTF-8".into())
     }
 
-    /// A straight-alpha color whose premultiplied channels are whole bytes, rounded as
-    /// browsers premultiply a canvas color, so that blending rounds as theirs does.
     fn color(&mut self) -> Result<Color, String> {
-        let [r, g, b, a] = self.word()?.to_le_bytes();
-        if a == 0 || a == u8::MAX {
-            return Ok(Color::from_rgba8(r, g, b, a));
-        }
-        let alpha = f32::from(a);
-        let straight = |channel: u8| f32::from(premultiply(channel, a)) / alpha;
-        Ok(Color::new([
-            straight(r),
-            straight(g),
-            straight(b),
-            alpha / 255.0,
-        ]))
+        self.word().map(color)
     }
 
     fn paint(&mut self) -> Result<Paint<'a>, String> {
@@ -511,12 +596,12 @@ impl<'a> Reader<'a> {
             kind,
             coords,
             alpha,
-            stops,
+            stops: Stops::Words(stops),
         })
     }
 
     /// A path's words: verbs it knows, each with its points, all finite (unless `checked`).
-    fn path(&mut self) -> Result<&'a [u8], String> {
+    fn path(&mut self) -> Result<PathRef<'a>, String> {
         let count = self.word()? as usize;
         let words = self.take(count.checked_mul(4).ok_or_else(truncated)?)?;
         if !self.checked {
@@ -528,7 +613,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        Ok(words)
+        Ok(PathRef::Words(words))
     }
 
     fn op(&mut self) -> Result<Op<'a>, String> {
@@ -541,36 +626,11 @@ impl<'a> Reader<'a> {
             },
             op::STROKE => {
                 let paint = self.paint()?;
-                let width = self.number()?;
-                let miter = self.number()?;
-                let dash_offset = self.number()?;
+                let numbers = [self.number()?, self.number()?, self.number()?];
                 let count = self.word()? as usize;
-                let dashes = self.take(count.checked_mul(4).ok_or_else(truncated)?)?;
-                let mut style = Stroke::new(width)
-                    .with_caps(match a {
-                        1 => Cap::Round,
-                        2 => Cap::Square,
-                        _ => Cap::Butt,
-                    })
-                    .with_join(match b {
-                        1 => Join::Round,
-                        2 => Join::Bevel,
-                        _ => Join::Miter,
-                    })
-                    .with_miter_limit(miter);
-                if count > 0 {
-                    let mut values = Vec::with_capacity(count);
-                    let mut dashes = Reader::checking(dashes, 0);
-                    for _ in 0..count {
-                        let dash = dashes.number()?;
-                        // Kurbo's dashing loops forever on a negative length.
-                        if dash < 0.0 {
-                            return Err("Canvas line dash is negative".into());
-                        }
-                        values.push(dash);
-                    }
-                    style = style.with_dashes(dash_offset, values);
-                }
+                let mut dashes =
+                    Reader::checking(self.take(count.checked_mul(4).ok_or_else(truncated)?)?, 0);
+                let style = pen(a, b, numbers, (0..count).map(|_| dashes.number()))?;
                 Op::Stroke {
                     paint,
                     style,
@@ -583,9 +643,7 @@ impl<'a> Reader<'a> {
                 let y = self.number()?;
                 let size = self.number()? as f32;
                 let weight = self.number()? as f32;
-                if !(size > 0.0 && size <= 10_000.0) || !(1.0..=1000.0).contains(&weight) {
-                    return Err(format!("Invalid canvas font: {size}px, weight {weight}"));
-                }
+                font_size(size, weight)?;
                 let max_width = self.number()?;
                 let line_width = self.number()?;
                 let family = self.string()?;
@@ -631,9 +689,7 @@ impl<'a> Reader<'a> {
                 let x = f64::from(self.word()? as i32);
                 let y = f64::from(self.word()? as i32);
                 let (width, height) = (self.word()?, self.word()?);
-                if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
-                    return Err(format!("Invalid canvas pixels {width}x{height}"));
-                }
+                pixels_size(width, height)?;
                 let rgba = self.take(
                     (width as usize)
                         .checked_mul(height as usize)
@@ -690,9 +746,81 @@ fn verb_points(verb: u32) -> Result<usize, String> {
     }
 }
 
-/// A checked path's words as kurbo elements.
-fn build_path(words: &[u8], out: &mut BezPath) {
+/// A straight-alpha color whose premultiplied channels are whole bytes, rounded as browsers
+/// premultiply a canvas color, so that blending rounds as theirs does: `rgba`'s R in its low
+/// byte.
+fn color(rgba: u32) -> Color {
+    let [r, g, b, a] = rgba.to_le_bytes();
+    if a == 0 || a == u8::MAX {
+        return Color::from_rgba8(r, g, b, a);
+    }
+    let alpha = f32::from(a);
+    let straight = |channel: u8| f32::from(premultiply(channel, a)) / alpha;
+    Color::new([straight(r), straight(g), straight(b), alpha / 255.0])
+}
+
+/// A `STROKE` op's pen: its cap and join codes, its width, miter limit and dash offset, and its
+/// dashes.
+fn pen(
+    cap: u8,
+    join: u8,
+    [width, miter, dash_offset]: [f64; 3],
+    dashes: impl Iterator<Item = Result<f64, String>>,
+) -> Result<Stroke, String> {
+    let style = Stroke::new(width)
+        .with_caps(match cap {
+            1 => Cap::Round,
+            2 => Cap::Square,
+            _ => Cap::Butt,
+        })
+        .with_join(match join {
+            1 => Join::Round,
+            2 => Join::Bevel,
+            _ => Join::Miter,
+        })
+        .with_miter_limit(miter);
+    let mut values = Vec::new();
+    for dash in dashes {
+        let dash = dash?;
+        // Kurbo's dashing loops forever on a negative length.
+        if dash < 0.0 {
+            return Err("Canvas line dash is negative".into());
+        }
+        values.push(dash);
+    }
+    Ok(if values.is_empty() {
+        style
+    } else {
+        style.with_dashes(dash_offset, values)
+    })
+}
+
+/// Whether a `TEXT` op's font is one a context sets.
+fn font_size(size: f32, weight: f32) -> Result<(), String> {
+    if !(size > 0.0 && size <= 10_000.0) || !(1.0..=1000.0).contains(&weight) {
+        return Err(format!("Invalid canvas font: {size}px, weight {weight}"));
+    }
+    Ok(())
+}
+
+/// Whether `PIXELS` of `width`×`height` fit a bitmap.
+fn pixels_size(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return Err(format!("Invalid canvas pixels {width}x{height}"));
+    }
+    Ok(())
+}
+
+/// A checked path as kurbo elements.
+fn build_path(path: PathRef<'_>, out: &mut BezPath) {
     out.truncate(0);
+    let words = match path {
+        PathRef::Words(words) => words,
+        PathRef::Built(path) => {
+            out.extend(path.elements().iter().copied());
+            return;
+        }
+    };
     let mut reader = Reader::checking(words, 0);
     while let Ok(verb) = reader.word() {
         let mut points = [Point::ZERO; 3];
@@ -1045,6 +1173,22 @@ struct Drawing<'a, 'b> {
 
 impl Drawing<'_, '_> {
     fn ops(&mut self, list: &CanvasList) {
+        match &list.ops {
+            ListOps::Words(bytes) => self.replay(
+                list,
+                Reader {
+                    bytes,
+                    at: HEADER_BYTES,
+                    checked: true,
+                },
+            ),
+            #[cfg(feature = "rust-host")]
+            ListOps::Typed(values) => self.replay(list, Typed(values.iter(), true)),
+        }
+    }
+
+    /// Draws `list`'s ops, checked already, as `ops` reads them.
+    fn replay<'a>(&mut self, list: &CanvasList, mut ops: impl OpSource<'a>) {
         let images = self.images;
         let mut ctm = Affine::IDENTITY;
         // What the next text's glyphs paint with (`TEXT_PAINT`), instead of its colour.
@@ -1053,9 +1197,7 @@ impl Drawing<'_, '_> {
         let mut path = BezPath::new();
         // The clip region: where each of these holds (`CLIP`, `UNCLIP`), pushed on the context.
         let mut clips: Vec<(Fill, BezPath)> = Vec::new();
-        let mut reader = list.ops();
-        while !reader.done() {
-            let Ok(op) = reader.op() else { break };
+        while let Some(Ok(op)) = ops.next_op() {
             let composite = self.effects.composite;
             let composited = composite != BlendMode::default()
                 && match &op {
@@ -1561,21 +1703,27 @@ fn gradient(
     kind: GradientKind,
     coords: [f64; 6],
     alpha: f32,
-    stops: &[u8],
+    stops: Stops<'_>,
 ) -> Option<(Gradient, Affine)> {
-    let stops: Vec<ColorStop> = stops
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|stop| {
-            let offset = f32::from_le_bytes([stop[0], stop[1], stop[2], stop[3]]).clamp(0.0, 1.0);
-            let color = Color::from_rgba8(stop[4], stop[5], stop[6], stop[7]);
-            ColorStop {
-                offset,
-                color: DynamicColor::from_alpha_color(color.multiply_alpha(alpha)),
-            }
-        })
-        .collect();
+    let stop = |offset: f32, [r, g, b, a]: [u8; 4]| ColorStop {
+        offset: offset.clamp(0.0, 1.0),
+        color: DynamicColor::from_alpha_color(Color::from_rgba8(r, g, b, a).multiply_alpha(alpha)),
+    };
+    let stops: Vec<ColorStop> = match stops {
+        Stops::Words(words) => words
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| {
+                let offset = f32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                stop(offset, [word[4], word[5], word[6], word[7]])
+            })
+            .collect(),
+        Stops::Typed(stops) => stops
+            .iter()
+            .map(|(offset, rgba)| stop(*offset, rgba.to_le_bytes()))
+            .collect(),
+    };
     if stops.is_empty() {
         return None;
     }
@@ -2174,9 +2322,23 @@ mod measure {
         let family = reader.string()?;
         let text = std::str::from_utf8(&input[reader.at.min(input.len())..])
             .map_err(|_| "measureText text is not UTF-8".to_string())?;
-        if !(size > 0.0 && size <= 10_000.0) || !(1.0..=1000.0).contains(&weight) {
-            return Err(format!("Invalid canvas font: {size}px, weight {weight}"));
-        }
+        font_size(size, weight)?;
+        measure_font(
+            CanvasFont {
+                family,
+                size,
+                weight,
+                italic,
+                style,
+            },
+            text,
+            out,
+        );
+        Ok(())
+    }
+
+    /// The metrics of `text` in `font`, a font `font_size` takes.
+    pub(super) fn measure_font(font: CanvasFont<'_>, text: &str, out: &mut [f32; 7]) {
         MEASURER.with_borrow_mut(|slot| {
             let registered = crate::text::app_fonts::len();
             if slot
@@ -2195,22 +2357,50 @@ mod measure {
             let Some(measurer) = slot.as_mut() else {
                 return;
             };
-            let layout = shape(
-                &mut measurer.fonts,
-                &mut measurer.layouts,
-                CanvasFont {
-                    family,
-                    size,
-                    weight,
-                    italic,
-                    style,
-                },
-                text,
-            );
+            let layout = shape(&mut measurer.fonts, &mut measurer.layouts, font, text);
             *out = metrics(&layout, &mut measurer.outlines);
         });
-        Ok(())
     }
+}
+
+/// `CanvasRenderingContext2D.measureText` on the calling thread with the window's fonts: `input`
+/// as `measure::measure` reads it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn measure_text(input: &[u8]) -> Result<[f32; 7], String> {
+    let mut metrics = [0.0f32; 7];
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        measure::measure(input, &mut metrics)
+    }))
+    .map_err(|_| "measureText panicked".to_string())??;
+    Ok(metrics)
+}
+
+/// `measureText` of a Rust app's 2D context, as `measure_text` measures: advance, ink left and
+/// right, ink ascent and descent, font ascent and descent, in CSS px.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+pub fn measure_canvas_text(
+    family: &str,
+    size: f32,
+    weight: f32,
+    italic: bool,
+    style: TextStyle,
+    text: &str,
+) -> Result<[f32; 7], String> {
+    font_size(size, weight)?;
+    let font = CanvasFont {
+        family,
+        size,
+        weight,
+        italic,
+        style: style.checked()?,
+    };
+    let mut metrics = [0.0f32; 7];
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        measure::measure_font(font, text, &mut metrics)
+    }))
+    .map_err(|_| "measureText panicked".to_string())?;
+    Ok(metrics)
 }
 
 /// `CanvasRenderingContext2D.measureText`: measures on the calling thread with the window's
@@ -2229,12 +2419,8 @@ pub unsafe extern "C" fn tarve_canvas_measure_text(
         return -1;
     }
     let input = unsafe { std::slice::from_raw_parts(input, len as usize) };
-    let result = std::panic::catch_unwind(|| {
-        let mut metrics = [0.0f32; 7];
-        measure::measure(input, &mut metrics).map(|()| metrics)
-    });
-    match result {
-        Ok(Ok(metrics)) => {
+    match measure_text(input) {
+        Ok(metrics) => {
             for (index, value) in metrics.iter().enumerate() {
                 let bytes = value.to_le_bytes();
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(index * 4), 4) };
@@ -2252,3 +2438,5 @@ mod pattern;
 mod sampling;
 #[cfg(test)]
 mod tests;
+#[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+pub(crate) mod typed;

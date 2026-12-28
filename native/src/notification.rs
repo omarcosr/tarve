@@ -24,9 +24,9 @@
 //! send `ActionInvoked` to the connection that showed the notification only: a click after the
 //! app exited is not delivered.
 
+use crate::event::{Event, NotificationClick};
 use crate::protocol::Command;
 use crate::protocol::notifications::Notify;
-use serde_json::json;
 use winit::event_loop::EventLoopProxy;
 
 pub(crate) struct Notification<'a> {
@@ -123,14 +123,12 @@ fn clicked(proxy: &EventLoopProxy<Command>, click: Click) {
             seen.pop_front();
         }
     }
-    let mut event = json!({"type":"notificationClick"});
-    if let Some(id) = click.id {
-        event["id"] = json!(id);
-    }
-    if let Some(args) = click.args {
-        event["args"] = json!(args);
-    }
-    let _ = proxy.send_event(Command::TrayEvent { event });
+    let _ = proxy.send_event(Command::TrayEvent {
+        event: Event::NotificationClick(NotificationClick {
+            args: click.args,
+            id: click.id,
+        }),
+    });
 }
 
 /// A nonce no other notification of any run shares.
@@ -713,7 +711,6 @@ mod linux {
     use super::{Click, Replacements, clicked};
     use crate::protocol::Command;
     use futures_lite::StreamExt;
-    use serde_json::json;
     use std::collections::HashMap;
     use std::sync::mpsc::{Sender, channel};
     use std::sync::{LazyLock, Mutex, OnceLock};
@@ -755,7 +752,7 @@ mod linux {
                                 failed.close();
                             }
                             let _ = job.proxy.send_event(Command::TrayEvent {
-                                event: json!({"type":"error", "message":format!("notification: {error}")}),
+                                event: crate::protocol::error(format!("notification: {error}")),
                             });
                         }
                     }
@@ -920,6 +917,7 @@ pub(crate) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn notify(json: serde_json::Value) -> Notify {
         serde_json::from_value(json).unwrap()

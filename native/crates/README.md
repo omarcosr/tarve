@@ -1,9 +1,12 @@
 # native/crates
 
-`native/Cargo.toml` is the root of a Cargo workspace: the `tarve_native` package (the cdylib every
-host loads, at `native/`) plus the crates split out of it here. `cargo build`, `test` and `clippy`
-with `--manifest-path native/Cargo.toml` cover every member (`default-members`); the scripts keep
-building tarve_native's library from that manifest, into the same `native/target*` directories.
+`native/Cargo.toml` is the root of a Cargo workspace: the `tarve_native` package (at `native/`, the
+library Rust apps link as an rlib), `tarve-native-cdylib` (the shared library every other host
+loads, built from tarve_native under the same file name and delay-loading its system DLLs in its
+build.rs) plus the crates split out of it here. `cargo build`, `test` and `clippy` with
+`--manifest-path native/Cargo.toml` cover every member (`default-members`) except
+`native/qjs-prototype` (feature `qjs-prototype`'s QuickJS); the scripts keep building the shared
+library from that manifest, into the same `native/target*` directories.
 `vendor/` holds patched dependencies (`[patch.crates-io]`), not members.
 
 Shared dependencies are declared once in `[workspace.dependencies]`; a member names them with
@@ -45,5 +48,5 @@ Leaves first, so each step compiles and tests alone:
 6. `tarve-media`: `<audio>`/`<video>` (`media*`, `video*`, `media_sessions`), over
    `tarve-stretch` and `tarve-downmix`.
 
-`tarve_native` stays the cdylib: the C ABI bridge, the runtime loop, and the features that pick
-which crates go in.
+`tarve_native` keeps the C ABI bridge, the runtime loop, and the features that pick which crates go
+in; `tarve-native-cdylib` forwards those features under the same names.

@@ -564,10 +564,8 @@ impl Tree {
     }
 
     /// The open menu for `inspect`: each open level's box and its items' labels, states and rows.
-    pub fn popup_menu_snapshot(&mut self) -> Value {
-        let Some(levels) = self.popup_menu.as_ref().map(|menu| menu.levels.len()) else {
-            return Value::Null;
-        };
+    pub fn popup_menu_snapshot(&mut self) -> Option<crate::event::PopupMenuSnapshot> {
+        let levels = self.popup_menu.as_ref().map(|menu| menu.levels.len())?;
         let mut out = Vec::with_capacity(levels);
         for level in 0..levels {
             let Some((rect, rows)) = self.popup_level_frame(level) else {
@@ -577,27 +575,34 @@ impl Tree {
                 break;
             };
             let open = &menu.levels[level];
-            let items: Vec<Value> = level_items(&menu.items, &open.path)
+            let items = level_items(&menu.items, &open.path)
                 .iter()
                 .zip(&rows)
                 .enumerate()
-                .map(|(index, (item, row))| {
-                    json!({
-                        "id": item.id, "label": item.label.as_deref().map(without_access_key),
-                        "separator": item.separator, "enabled": selectable(item),
-                        "checked": item.checked == Some(true), "radio": item.radio,
-                        "submenu": !item.items.is_empty(),
-                        "highlighted": open.highlighted == Some(index),
-                        "x": row.x0, "y": row.y0, "width": row.width(), "height": row.height()
-                    })
+                .map(|(index, (item, row))| crate::event::PopupMenuItem {
+                    checked: item.checked == Some(true),
+                    enabled: selectable(item),
+                    height: row.height(),
+                    highlighted: open.highlighted == Some(index),
+                    id: item.id.clone(),
+                    label: item.label.as_deref().map(without_access_key),
+                    radio: item.radio.clone(),
+                    separator: item.separator,
+                    submenu: !item.items.is_empty(),
+                    width: row.width(),
+                    x: row.x0,
+                    y: row.y0,
                 })
                 .collect();
-            out.push(json!({
-                "x": rect.x0, "y": rect.y0, "width": rect.width(), "height": rect.height(),
-                "items": items
-            }));
+            out.push(crate::event::PopupMenuLevel {
+                height: rect.height(),
+                items,
+                width: rect.width(),
+                x: rect.x0,
+                y: rect.y0,
+            });
         }
-        json!({"levels": out})
+        Some(crate::event::PopupMenuSnapshot { levels: out })
     }
 
     /// Draws the open menu over everything else.

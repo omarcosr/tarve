@@ -140,12 +140,16 @@ export interface WindowCloseRequestEvent {
   preventDefault(): void;
 }
 
+/**
+ * A Window's colour without a background of its own, and under a gradient. A see-through window
+ * starts clear, in the theme's background colour: where alpha cannot reach the compositor, the
+ * renderer paints it opaque.
+ */
+export function windowColor(backdrop: WindowProps["backdrop"]): string {
+  const material = typeof backdrop === "object" ? backdrop?.material : backdrop;
+  return material && material !== "none" ? `${theme.colors.background}/0` : theme.colors.background;
+}
+
 export function Window(props: WindowProps): VNode {
-  const material = typeof props.backdrop === "object" ? props.backdrop?.material : props.backdrop;
-  return container("window", {
-    ...props,
-    // A see-through window starts clear, in the theme's background colour: where alpha cannot
-    // reach the compositor, the renderer paints it opaque.
-    style: { background: material && material !== "none" ? `${theme.colors.background}/0` : theme.colors.background, ...props.style },
-  });
+  return container("window", { ...props, style: { background: windowColor(props.backdrop), ...props.style } });
 }
