@@ -22,6 +22,10 @@ updates:
 
   - package-ecosystem: cargo
     directory: /native
+    # Only what native/Cargo.toml's versions allow. For any other update Dependabot changes
+    # Cargo.lock and not this Cargo.toml (as in dependabot-core #14196), which fails every --locked
+    # build. Those are made by hand.
+    versioning-strategy: lockfile-only
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -38,12 +42,15 @@ updates:
       # together with their vendored sources.
       - dependency-name: accesskit_windows
       - dependency-name: accesskit_android
+      # Its newer versions ask for newer accesskit_windows and accesskit_atspi_common than the copies.
+      - dependency-name: accesskit_winit
       - dependency-name: android-activity
       - dependency-name: rquickjs-sys
       - dependency-name: taffy
       - dependency-name: vello
       - dependency-name: vello_encoding
       - dependency-name: vello_shaders
+      - dependency-name: vello_cpu
       # Must match the wasm-bindgen-cli version the workflows install: upgraded by hand with them,
       # together with js-sys and web-sys, which are released in lockstep with wasm-bindgen.
       - dependency-name: wasm-bindgen
@@ -60,6 +67,20 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: x11rb
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Cargo.lock also holds a newer version of each, for other crates. Dependabot then moves ours
+      # to it past what Cargo.toml allows, lockfile-only or not.
+      - dependency-name: base64
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: jni
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: miniz_oxide
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: objc2
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: objc2-app-kit
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: windows-sys
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: bun
     directories: [/, /examples]
@@ -74,3 +95,10 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # Only the examples use these icons, and newer versions took about 3 MB more memory in the
+      # benchmark app (#37).
+      - dependency-name: "@tabler/icons-react"
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: lucide-react
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]

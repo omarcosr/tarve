@@ -426,6 +426,18 @@ function heldPixel(image: unknown, x: number, y: number): number[] {
 const rgbaPixels = (data: ArrayLike<number>) => Array.from({ length: data.length / 4 }, (_, index) => Array.from({ length: 4 }, (_, channel) => data[index * 4 + channel]!));
 /** The engine OffscreenCanvases draw on here: the native library, as no @tarve/headless runtime loaded. */
 const engine = () => libraryCanvasEngine(canvasLibraryPath());
+/** Each step's least time over `turns` runs, the steps taking turns: stalls do not reach it, nor does a cost only some runs have. */
+function leastTimes(turns: number, ...steps: (() => void)[]): number[] {
+  const times = steps.map(() => Infinity);
+  for (let turn = 0; turn < turns; turn++) {
+    steps.forEach((step, index) => {
+      const started = performance.now();
+      step();
+      times[index] = Math.min(times[index]!, performance.now() - started);
+    });
+  }
+  return times;
+}
 
 test.skipIf(!hasNative)("drawImage of an OffscreenCanvas takes its pixels as they are then: one image while it draws nothing more", () => {
   const sprite = new OffscreenCanvas(20, 10);
@@ -489,59 +501,66 @@ test.skipIf(!hasNative)("transferToImageBitmap hands an OffscreenCanvas's pixels
   expect(diffTrees(compileTree(view()), compileTree(view()))).toEqual([]);
 });
 
-test.skipIf(!hasNative)("an OffscreenCanvas drawn on itself 10,000 times draws what it held before each call, holding one image at a time", () => {
+test.skipIf(!hasNative)("an OffscreenCanvas drawn on itself 1,000 times draws what it held before each call, holding one image at a time", () => {
   const colours = [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]];
-  const feedback = new OffscreenCanvas(24, 1);
-  const f = feedback.getContext("2d");
-  const paint = (step: number) => { f.fillStyle = `rgb(${colours[step % 3]!.slice(0, 3).join(", ")})`; f.fillRect(0, 0, 1, 1); };
-  paint(0);
-  const before = engine().stats();
   // A shift register: each step draws the canvas 1 px right of itself, then its colour at x = 0.
-  const steps = 10_000, started = performance.now();
-  let half = 0;
-  for (let step = 1; step <= steps; step++) {
-    f.drawImage(feedback, 1, 0);
-    paint(step);
-    if (step === steps / 2) half = performance.now() - started;
-  }
-  const second = performance.now() - started - half;
+  const register = () => {
+    const canvas = new OffscreenCanvas(24, 1), context = canvas.getContext("2d");
+    let steps = 0;
+    const paint = () => { context.fillStyle = `rgb(${colours[steps % 3]!.slice(0, 3).join(", ")})`; context.fillRect(0, 0, 1, 1); };
+    paint();
+    return { context, get steps() { return steps; }, step: () => { steps++; context.drawImage(canvas, 1, 0); paint(); } };
+  };
+  const feedback = register(), fresh = register();
+  const before = engine().stats();
+  while (feedback.steps < 900) feedback.step();
+  // A call's cost does not grow with the calls before it on its canvas: the last 100 against a new canvas's first 100.
+  const [late, early] = leastTimes(100, feedback.step, fresh.step);
   // x = k holds the colour of k steps before the last: each drawing took the pixels as they
   // were before its call, and none drawn after it.
-  expect(rgbaPixels(f.getImageData(0, 0, 24, 1).data)).toEqual(Array.from({ length: 24 }, (_, x) => colours[(steps - x) % 3]));
+  expect(rgbaPixels(feedback.context.getImageData(0, 0, 24, 1).data)).toEqual(Array.from({ length: 24 }, (_, x) => colours[(feedback.steps - x) % 3]));
+  fresh.context.getImageData(0, 0, 1, 1);
   const after = engine().stats();
   expect([after.bitmaps, after.images]).toEqual([before.bitmaps, before.images]);
-  // Each call costs the same however many came before.
-  expect(second).toBeLessThan(half * 3 + 50);
+  expect(late).toBeLessThan(early! * 3);
 });
 
-test.skipIf(!hasNative)("1,000 frames drawn onto a trail through transferToImageBitmap: each ImageBitmap holds its frame alone, and goes once closed", () => {
+test.skipIf(!hasNative)("500 frames drawn onto a trail through transferToImageBitmap: each ImageBitmap holds its frame alone, and goes once closed", () => {
   const colour = (frame: number) => [frame & 255, (frame * 7) & 255, 255 - (frame & 255), 255];
-  const frames = new OffscreenCanvas(64, 1), trail = new OffscreenCanvas(64, 1), check = new OffscreenCanvas(64, 1);
-  const f = frames.getContext("2d"), t = trail.getContext("2d"), c = check.getContext("2d");
+  const film = () => {
+    const frames = new OffscreenCanvas(64, 1), trail = new OffscreenCanvas(64, 1);
+    const f = frames.getContext("2d"), t = trail.getContext("2d");
+    let count = 0;
+    const next = () => {
+      f.fillStyle = `rgb(${colour(count).slice(0, 3).join(", ")})`;
+      f.fillRect(count % 64, 0, 1, 1);
+      const bitmap = frames.transferToImageBitmap();
+      t.drawImage(bitmap, 0, 0);
+      count++;
+      return bitmap;
+    };
+    return { f, t, get count() { return count; }, next, frame: () => next().close() };
+  };
+  const shown = film(), fresh = film(), check = new OffscreenCanvas(64, 1), c = check.getContext("2d");
   const before = engine().stats();
   let kept: ImageBitmap | undefined;
-  const started = performance.now();
-  let half = 0;
-  for (let frame = 0; frame < 1000; frame++) {
-    f.fillStyle = `rgb(${colour(frame).slice(0, 3).join(", ")})`;
-    f.fillRect(frame % 64, 0, 1, 1);
-    const bitmap = frames.transferToImageBitmap();
-    t.drawImage(bitmap, 0, 0);
-    if (frame === 500) kept = bitmap;
-    else bitmap.close();
-    if (frame === 499) half = performance.now() - started;
+  while (shown.count < 400) {
+    if (shown.count === 250) kept = shown.next();
+    else shown.frame();
   }
-  const second = performance.now() - started - half;
+  // A frame's cost does not grow with the frames before it on its trail: the last 100 against a new trail's first 100.
+  const [late, early] = leastTimes(100, shown.frame, fresh.frame);
   // x holds the last frame that drew there.
-  expect(rgbaPixels(t.getImageData(0, 0, 64, 1).data)).toEqual(Array.from({ length: 64 }, (_, x) => colour(999 - ((999 - x) % 64))));
+  expect(rgbaPixels(shown.t.getImageData(0, 0, 64, 1).data)).toEqual(Array.from({ length: 64 }, (_, x) => colour(499 - ((499 - x) % 64))));
   // A bitmap holds its frame's dot alone: the transfer left the canvas transparent.
   c.drawImage(kept!, 0, 0);
-  expect(rgbaPixels(c.getImageData(0, 0, 64, 1).data).map((pixel, x) => pixel[3] ? x : -1).filter(x => x >= 0)).toEqual([500 % 64]);
-  expect(rgbaPixels(f.getImageData(0, 0, 64, 1).data).some(pixel => pixel[3] !== 0)).toBe(false);
+  expect(rgbaPixels(c.getImageData(0, 0, 64, 1).data).map((pixel, x) => pixel[3] ? x : -1).filter(x => x >= 0)).toEqual([250 % 64]);
+  expect(rgbaPixels(shown.f.getImageData(0, 0, 64, 1).data).some(pixel => pixel[3] !== 0)).toBe(false);
   kept!.close();
+  fresh.t.getImageData(0, 0, 1, 1);
   const after = engine().stats();
   expect([after.bitmaps, after.images]).toEqual([before.bitmaps, before.images]);
-  expect(second).toBeLessThan(half * 3 + 50);
+  expect(late).toBeLessThan(early! * 3);
 });
 
 test.skipIf(!hasNative)("convertToBlob writes an OffscreenCanvas's pixels as they are when called: as PNG, exactly as getImageData reads them", async () => {

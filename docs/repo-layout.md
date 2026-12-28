@@ -12,7 +12,7 @@ O repositório `omarcosr/tarve` guarda o pacote principal (`@tarve/core`). Proje
 | `scripts/` | Build, pacote, release, smokes e testes de integração (`scripts/assets/`: arquivos dos smokes) |
 | `examples/` | Apps de exemplo usados pelos smokes (`setup:examples`) |
 | `tests/` | Testes do repositório |
-| `.github/workflows/ci.yml`, `macos.yml`, `android.yml`, `release.yml` | CI e release do core |
+| `.github/workflows/ci.yml`, `macos.yml`, `android.yml`, `release.yml` | CI e release do core (`wasm.yml`: o build WebAssembly que `ci.yml` e `macos.yml` chamam) |
 
 ### Cenas 3D e canvas
 

@@ -48,7 +48,7 @@ export function unfinished(jobs: readonly Job[]): Job[] {
   return jobs.filter(job => job.conclusion !== "success" && job.conclusion !== "skipped");
 }
 
-/** rust-cache ends its keys with a hash of the lockfiles, ci.yml's Bun cache with one of bun.lock. */
+/** rust-cache ends its keys with a hash of the lockfiles, the workflows' Bun cache with one of bun.lock. */
 function family(key: string): string | undefined {
   return /^(v\d+-rust-.+)-[0-9a-f]{8}$/.exec(key)?.[1] ?? /^(bun-(?:Linux|Windows|macOS))-[0-9a-f]{64}$/.exec(key)?.[1];
 }
