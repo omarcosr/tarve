@@ -90,7 +90,7 @@ pub(crate) struct Common {
 impl Common {
     fn read(props: &Scene3d) -> Self {
         let transition = props.transition.as_ref().and_then(|transition| {
-            (transition.duration > 0.0).then(|| Transition {
+            (transition.duration > 0.0).then_some(Transition {
                 seconds: transition.duration / 1000.0,
                 easing: match transition.easing.as_deref() {
                     Some("linear") => Easing::Linear,

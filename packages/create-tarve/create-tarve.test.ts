@@ -231,6 +231,8 @@ describe("template rust", () => {
     // No package.json: the tarve command has to come from a global @tarve/core (or npx/bunx naming it).
     expect(result.stdout).toContain("npm install -g @tarve/core");
     const dir = join(root, "Rusty App");
+    // A checkout on Windows may hold CRLF.
+    const text = (file: string) => readFileSync(join(dir, file), "utf8").replaceAll("\r\n", "\n");
     expect(files(dir)).toEqual([".cargo/config.toml", ".gitignore", "Cargo.lock", "Cargo.toml", "README.md", "src/main.rs"]);
     expect(readFileSync(join(dir, "README.md"), "utf8")).toContain("`bun add -g @tarve/core`");
     // Tarve's tested versions: the checkout's lock.
@@ -240,11 +242,11 @@ describe("template rust", () => {
     expect(manifest.package.metadata.tarve.name).toBe("Rusty App");
     // The installer table tarve package --format setup asks for is there to uncomment.
     expect(manifest.package.metadata.tarve.installer).toBeUndefined();
-    expect(readFileSync(join(dir, "Cargo.toml"), "utf8")).toContain("\n# [package.metadata.tarve.installer]\n");
+    expect(text("Cargo.toml")).toContain("\n# [package.metadata.tarve.installer]\n");
     // Loading Windows' DLLs from System32 alone is opt-in for cargo run: an app importing a DLL beside it would not start.
     const cargoConfig = Bun.TOML.parse(readFileSync(join(dir, ".cargo", "config.toml"), "utf8")) as Record<string, any>;
     expect(cargoConfig.target["x86_64-pc-windows-msvc"].rustflags).toEqual(["-C", "target-feature=+crt-static"]);
-    expect(readFileSync(join(dir, ".cargo", "config.toml"), "utf8")).toContain('\n# rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]\n');
+    expect(text(".cargo/config.toml")).toContain('\n# rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]\n');
     const at = (path: string) => ({ path: join(repo, path).replaceAll("\\", "/") });
     expect(manifest.dependencies.tarve).toEqual(at("rust/tarve"));
     expect(Object.keys(manifest.patch["crates-io"]).sort()).toEqual([...nativePatches].sort());
