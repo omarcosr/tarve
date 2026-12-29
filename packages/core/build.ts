@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nativePath } from "#tarve/runtime";
 import { buildMetadata, writeLinuxDesktopEntry } from "./package-metadata";
@@ -63,14 +63,17 @@ export interface BuildOptions {
    * app whose code may call `Bun.build()` or names BUN_BE_BUN; `true` trims it anyway. `false` keeps
    * the whole runtime, as BUN_INSPECT in a project directory and later app packs that call
    * `Bun.build()` need. With `aot` it stays off unless set (see `aot`). An explicit `true` on a Bun
-   * without it warns. Node.js and txiki.js have no such setting and ignore it.
+   * without it warns, once compiled; where Bun's `build --help` does not run to tell, it fails the
+   * build, and the default builds the full runtime with a warning. Node.js and txiki.js have no such
+   * setting and ignore it.
    */
   trim?: boolean;
   /**
    * Experimental, Bun's `--aot`: the app compiled to machine code at build time. With `trim: true`
    * Bun then also drops the JIT and every API it can prove unused (examples/counter: about 66 MB
    * instead of 100 MB), including APIs only code it cannot see uses (app packs, `eval`).
-   * Needs a Bun with `--aot`; Node.js and txiki.js ignore it.
+   * Needs a Bun with `--aot` (without it the build warns, once compiled; where Bun's `build --help`
+   * does not run to tell, it fails); Node.js and txiki.js ignore it.
    */
   aot?: boolean;
   /**
@@ -91,13 +94,29 @@ export function smolExecArgv(runtime: "bun" | "node"): string[] {
   return runtime === "bun" ? ["--smol"] : ["--optimize-for-size", "--max-semi-space-size=1"];
 }
 
-let bunBuildHelp: string | undefined;
-/** Whether this Bun's `build --compile` takes `flag` (Bun.build's `compile.trim`, `compile.aot`). */
+/**
+ * process.execPath, or the `bun` beside it where that is `bunx`: under `bunx --bun` on Windows the
+ * CLI runs in bunx.exe, a copy of bun.exe that acts as bunx (no `build`, `--preload`, scripts)
+ * unless started as bun.
+ */
+export const runtimeExecutable = /^bunx(\.exe)?$/i.test(basename(process.execPath))
+  ? join(dirname(process.execPath), `bun${extname(process.execPath)}`)
+  : process.execPath;
+
+let bunBuildHelp: string | Error | undefined;
+/**
+ * Whether this Bun's `build --compile` takes `flag` (Bun.build's `compile.trim`, `compile.aot`),
+ * from its help; throws, with the help's output, when that does not run.
+ */
 export function bunBuildSupports(flag: "--trim" | "--aot"): boolean {
   if (bunBuildHelp === undefined) {
-    const help = spawnSync(process.execPath, ["build", "--help"], { encoding: "utf8" });
-    bunBuildHelp = `${help.stdout ?? ""}${help.stderr ?? ""}`;
+    const help = spawnSync(runtimeExecutable, ["build", "--help"], { encoding: "utf8" });
+    const output = `${help.stdout ?? ""}${help.stderr ?? ""}`.trim();
+    bunBuildHelp = help.error || help.status !== 0
+      ? new Error(`Tarve could not tell whether Bun ${Bun.version} has --trim and --aot: \`${runtimeExecutable} build --help\` ${help.error ? `failed (${help.error.message})` : `exited with ${help.status ?? help.signal}`}${output ? `:\n${output}` : ""}`)
+      : output;
   }
+  if (bunBuildHelp instanceof Error) throw bunBuildHelp;
   return new RegExp(`^\\s*${flag}\\s`, "m").test(bunBuildHelp);
 }
 
@@ -280,6 +299,8 @@ export async function build(options: BuildOptions): Promise<string> {
   const iconDirectory = images && config.platform === "win32" ? mkdtempSync(join(tmpdir(), "tarve-icon-")) : undefined;
   const icoPath = iconDirectory ? join(iconDirectory, "app.ico") : undefined;
   if (icoPath) writeFileSync(icoPath, images!.ico);
+  // Printed once compiled, below Bun's output.
+  const warnings: string[] = [];
   try {
     // esbuild bundles the app with keepNames (bun-prebundle.ts); Bun minifies and embeds the bundle.
     const bundle = await prebundleForBun({
@@ -290,7 +311,16 @@ export async function build(options: BuildOptions): Promise<string> {
     const aot = options.aot === true && bunBuildSupports("--aot");
     // Without --aot, --trim only leaves out Bun's command line; with it, also the APIs the compiler
     // sees no use of, which code it cannot see (app packs, eval) may still call.
-    let trim = (options.trim ?? !aot) && bunBuildSupports("--trim");
+    let trim = options.trim ?? !aot;
+    if (trim) {
+      try {
+        trim = bunBuildSupports("--trim");
+      } catch (error) {
+        if (options.trim) throw error;
+        warnings.push(`${(error as Error).message}\nBuilding with the full runtime.`);
+        trim = false;
+      }
+    }
     if (trim && options.trim === undefined) {
       const blocker = await trimBlocker(readFileSync(bundle, "utf8"));
       if (blocker) {
@@ -298,8 +328,8 @@ export async function build(options: BuildOptions): Promise<string> {
         trim = false;
       }
     }
-    if (options.aot && !aot) console.warn(`Bun ${Bun.version} has no --aot; building without it.`);
-    if (options.trim && !trim) console.warn(`Bun ${Bun.version} has no --trim; building with the full runtime.`);
+    if (options.aot && !aot) warnings.push(`Bun ${Bun.version} has no --aot; built without it.`);
+    if (options.trim && !trim) warnings.push(`Bun ${Bun.version} has no --trim; built with the full runtime.`);
     // Bytecode: Bun skips parsing the bundle at launch, about 8 ms of a small app's first
     // frame (18 → 10 ms to the app's first line). TARVE_BYTECODE=0 builds plain source.
     // --aot compiles the app to machine code instead, and Bun.build throws on both together.
@@ -358,6 +388,7 @@ export async function build(options: BuildOptions): Promise<string> {
     if (iconDirectory) await rm(iconDirectory, { recursive: true, force: true });
   }
   if (config.platform === "linux" && (metadata.icon || metadata.appId)) writeLinuxDesktopEntry(outfile, metadata, images?.png);
+  for (const warning of warnings) console.warn(warning);
   return outfile;
 }
 

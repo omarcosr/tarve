@@ -6,7 +6,7 @@ import { runtimeAppMetadata } from "./app-metadata";
 import { MACHO_MAGICS, ZIP_MAGIC, isZip, machOKind } from "./macho";
 import { compareVersions, isValidVersion } from "./version";
 import { PACK_EXTENSION, inspectPack, isPack, packCompatible, PackHeader, importPackPublicKey } from "./pack";
-import { openPackFile, packFile, packHost, packMarker, packMismatch } from "./pack-host";
+import { openPackFile, packFile, packHost, packMarker, packMismatch, removeBootMarkers } from "./pack-host";
 import { syncInstallRecord } from "./install-record";
 import { applyUpdateDelta, sha256File, sha256FileSync } from "./update-delta";
 import { writeFileDurably } from "./embedded-assets";
@@ -1046,7 +1046,7 @@ function installPack(file: string, options: InstallUpdateOptions): void {
   if (compareVersions(header.version, current) <= 0) throw new Error(`App pack ${header.version} is not newer than ${current}`);
   mkdirSync(host.directory, { recursive: true });
   rmSync(packMarker(host.directory, header.version, "bad"), { force: true });
-  rmSync(packMarker(host.directory, header.version, "boot"), { force: true });
+  removeBootMarkers(host.directory, header.version);
   move(file, packFile(host.directory, header.version));
   if (options.restart === false) return;
   spawn(process.execPath, options.args ?? process.argv.slice(2), { detached: true, stdio: "ignore" }).unref();

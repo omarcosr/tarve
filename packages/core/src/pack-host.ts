@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { assetCacheRoot, writeFileDurably } from "./embedded-assets";
@@ -38,8 +38,13 @@ export interface PackHost extends Omit<PackHostConfig, "contentKey"> {
   active?: string;
 }
 
-/** A pack that started, then crashed or exited with a non-zero code within this time, is rolled back on the next launch. */
+/**
+ * A start is confirmed this long after it began, or once the pack's code finished running. A process
+ * that exits with a non-zero code before that gets the pack rejected on the next launch.
+ */
 const CONFIRM_MS = 3000;
+/** Start attempts that may die unexplained (killed, power loss, native crash) before the pack is rejected. */
+const UNEXPLAINED_ATTEMPTS = 2;
 const HOST = Symbol.for("tarve.packHost");
 const AsyncFunction = (async () => {}).constructor as new (...args: string[]) => (host: unknown) => Promise<void>;
 
@@ -64,19 +69,39 @@ export function packFile(directory: string, version: string): string {
   return join(directory, `${version}${PACK_EXTENSION}`);
 }
 
-/** `<version>.bad`: a pack that failed to start; `<version>.boot`: a pack starting for the first time. */
-export function packMarker(directory: string, version: string, kind: "bad" | "boot"): string {
-  return join(directory, `${version}.${kind}`);
+/**
+ * `<version>.bad`: a pack that failed to start. `<version>.boot.<pid>`: process `pid` starting the
+ * pack, until its start is confirmed (a BootRecord); `<version>.boot`: the same, from an older executable.
+ */
+export function packMarker(directory: string, version: string, kind: "bad" | "boot", pid?: number): string {
+  return join(directory, `${version}.${kind}${pid === undefined ? "" : `.${pid}`}`);
 }
 
-/** Installed pack versions, newest first. */
-export function installedPacks(directory: string): string[] {
-  let names: string[];
+/** A boot marker's content. `exit`: the process exited with this code before its start was confirmed. */
+interface BootRecord {
+  /** 1 + the highest attempt among the markers of gone processes when it started. */
+  attempt: number;
+  /** Date.now() when it started; unknown in a marker read empty or cut short. */
+  time?: number;
+  exit?: number;
+}
+
+interface BootMarker {
+  path: string;
+  pid?: number;
+}
+
+const BOOT_MARKER = /^(.+)\.boot(?:\.([1-9]\d*))?$/;
+
+function list(directory: string): string[] | undefined {
   try {
-    names = readdirSync(directory);
+    return readdirSync(directory);
   } catch {
-    return [];
+    return undefined;
   }
+}
+
+function packVersions(names: readonly string[]): string[] {
   return names
     .filter(name => name.endsWith(PACK_EXTENSION))
     .map(name => name.slice(0, -PACK_EXTENSION.length))
@@ -84,15 +109,102 @@ export function installedPacks(directory: string): string[] {
     .sort((a, b) => compareVersions(b, a));
 }
 
+/** Installed pack versions, newest first. */
+export function installedPacks(directory: string): string[] {
+  return packVersions(list(directory) ?? []);
+}
+
+/** The boot markers among the file `names` of `directory`, by version. */
+function bootMarkers(directory: string, names: readonly string[]): Map<string, BootMarker[]> {
+  const markers = new Map<string, BootMarker[]>();
+  for (const name of names) {
+    const match = BOOT_MARKER.exec(name);
+    if (!match) continue;
+    let found = markers.get(match[1]!);
+    if (!found) markers.set(match[1]!, found = []);
+    found.push({ path: join(directory, name), pid: match[2] === undefined ? undefined : Number(match[2]) });
+  }
+  return markers;
+}
+
+/** Removes every boot marker of `version`, the bare one of older executables included. */
+export function removeBootMarkers(directory: string, version: string): void {
+  for (const marker of bootMarkers(directory, list(directory) ?? []).get(version) ?? []) remove(marker.path);
+}
+
 function remove(path: string): void {
   try { rmSync(path, { force: true }); } catch {}
+}
+
+function discard(directory: string, version: string, markers: readonly BootMarker[]): void {
+  for (const marker of markers) remove(marker.path);
+  remove(packFile(directory, version));
 }
 
 function reject(directory: string, version: string, reason: string): void {
   console.error(`Tarve: app pack ${version} rejected: ${reason}`);
   try { writeFileSync(packMarker(directory, version, "bad"), reason); } catch {}
-  remove(packMarker(directory, version, "boot"));
+  removeBootMarkers(directory, version);
   remove(packFile(directory, version));
+}
+
+/**
+ * Whether process `pid` runs (EPERM: it does, as another user's). A marker with this process's own
+ * pid is from a process that is gone.
+ */
+function running(pid: number | undefined): boolean {
+  if (pid === undefined || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM";
+  }
+}
+
+/** Undefined once the marker is gone. */
+function readRecord(path: string): BootRecord | undefined {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+  try {
+    const { attempt, time, exit } = JSON.parse(text) as Partial<BootRecord>;
+    return { attempt: Number.isInteger(attempt) && attempt! > 0 ? attempt! : 1, ...typeof time === "number" ? { time } : {}, ...typeof exit === "number" ? { exit } : {} };
+  } catch {
+    // An older executable's bare marker is empty, as is one whose process was killed while writing it.
+    return { attempt: 1 };
+  }
+}
+
+/**
+ * Why a pack must be rejected, judged by the markers of processes that started it and are gone, and
+ * how many of its start attempts died unexplained since its last confirmed start. Processes killed
+ * together share an attempt; markers of running processes count for nothing. `stale`: the markers
+ * this start's confirmation removes, those judged here; a process that is gone only later stays
+ * for the next launch to count.
+ */
+function startFailure(markers: readonly BootMarker[]): { reason?: string; failed: number; stale: string[] } {
+  let failed = 0;
+  const stale: string[] = [];
+  const now = Date.now();
+  for (const marker of markers) {
+    const live = running(marker.pid);
+    const record = readRecord(marker.path);
+    if (!record) continue;
+    if (live) {
+      // A process that started CONFIRM_MS ago would have confirmed by now: its pid went to another
+      // program, and its marker must not outlive this start's confirmation to count later.
+      if (record.time !== undefined && record.time + CONFIRM_MS < now) stale.push(marker.path);
+      continue;
+    }
+    if (record.exit !== undefined) return { reason: `it exited with code ${record.exit} while starting`, failed, stale };
+    failed = Math.max(failed, record.attempt);
+    stale.push(marker.path);
+  }
+  return { failed, stale };
 }
 
 /** The message and stack of `error` (QuickJS stacks leave the message out). */
@@ -186,25 +298,36 @@ function restart(): never {
  * Runs the newest installed pack this executable can run and resolves true, or resolves false
  * so the executable runs the app it embeds. A pack is verified on every launch: its signature,
  * the hash of each file it reads, its version (newer than the embedded app) and its fit with
- * this executable. One that throws, crashes or exits with a non-zero code before it settles is
- * marked bad, and the app restarts on the pack before it or the embedded app. A clean exit
- * (code 0) settles it.
+ * this executable. One that throws while starting is marked bad at once and the app restarts on the
+ * pack before it or the embedded app; one whose process exits with a non-zero code before its start
+ * is confirmed is marked bad on the next launch, as is one whose start attempts died unexplained
+ * (killed, power loss, native crash) twice in a row. Every process has its own boot marker, so
+ * processes starting together (a double click, an installer's `--quit`, one per monitor) never
+ * count as each other's failure, and a clean exit (code 0) settles only its own process.
  */
 export async function bootPack(config: PackHostConfig, bindings: PackHostBindings): Promise<boolean> {
   const { contentKey: _, ...published } = config;
   const directory = packDirectory(config);
   const host: PackHost = { ...published, directory };
   (globalThis as Record<symbol, PackHost>)[HOST] = host;
-  if (process.env.TARVE_PACKS === "0" || !existsSync(directory)) return false;
-  for (const version of installedPacks(directory)) {
+  const names = process.env.TARVE_PACKS === "0" ? undefined : list(directory);
+  if (!names) return false;
+  const versions = packVersions(names);
+  const markers = bootMarkers(directory, names);
+  for (const [version, orphans] of markers) {
+    // Written by a process whose pack was rejected or removed while it ran.
+    if (!versions.includes(version)) for (const orphan of orphans) remove(orphan.path);
+  }
+  for (const version of versions) {
     const path = packFile(directory, version);
-    if (compareVersions(version, config.version) <= 0 || existsSync(packMarker(directory, version, "bad"))) {
-      remove(path);
+    const starts = markers.get(version) ?? [];
+    if (compareVersions(version, config.version) <= 0 || names.includes(`${version}.bad`)) {
+      discard(directory, version, starts);
       continue;
     }
-    const boot = packMarker(directory, version, "boot");
-    if (existsSync(boot)) {
-      reject(directory, version, "it stopped while starting");
+    const { reason, failed, stale } = startFailure(starts);
+    if (reason || failed >= UNEXPLAINED_ATTEMPTS) {
+      reject(directory, version, reason ?? "it stopped while starting");
       continue;
     }
     let prepared: PreparedPack;
@@ -212,10 +335,13 @@ export async function bootPack(config: PackHostConfig, bindings: PackHostBinding
       prepared = await prepare(path, version, config);
     } catch (error) {
       console.error(`Tarve: app pack ${version} skipped: ${error instanceof Error ? error.message : String(error)}`);
-      remove(path);
+      discard(directory, version, starts);
       continue;
     }
-    writeFileSync(boot, "");
+    const attempt = failed + 1;
+    const started = Date.now();
+    const boot = packMarker(directory, version, "boot", process.pid);
+    writeFileSync(boot, JSON.stringify({ attempt, time: started } satisfies BootRecord));
     host.active = version;
     let settled = false;
     const confirm = () => {
@@ -223,13 +349,21 @@ export async function bootPack(config: PackHostConfig, bindings: PackHostBinding
       settled = true;
       process.off("exit", exited);
       remove(boot);
-      for (const older of installedPacks(directory)) {
-        if (compareVersions(older, version) < 0) remove(packFile(directory, older));
+      for (const path of stale) remove(path);
+      const now = list(directory) ?? [];
+      // Another process rejected it meanwhile: the packs before it are what the app falls back to.
+      if (!now.includes(`${version}${PACK_EXTENSION}`) || now.includes(`${version}.bad`)) return;
+      const current = bootMarkers(directory, now);
+      for (const older of packVersions(now)) {
+        if (compareVersions(older, version) < 0) discard(directory, older, current.get(older) ?? []);
       }
     };
-    // A pack that exits cleanly before CONFIRM_MS (a second instance, a quick close) started fine.
     const exited = (code?: number) => {
-      if ((code ?? process.exitCode ?? 0) === 0) confirm();
+      if (settled) return;
+      settled = true;
+      const status = Number(code ?? process.exitCode ?? 0);
+      if (status === 0) remove(boot);
+      else try { writeFileSync(boot, JSON.stringify({ attempt, time: started, exit: status } satisfies BootRecord)); } catch {}
     };
     process.once("exit", exited);
     const timer = setTimeout(confirm, CONFIRM_MS) as { unref?(): void };

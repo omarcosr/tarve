@@ -1,11 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { build, bunBuildSupports, hostBuildTarget, nativeDirectoryForBuildTarget, nativeRelativePath, targetConfig, trimBlocker } from "./build";
 import { prebundleForBun, updateBootModules } from "./bun-prebundle";
 import { bundleExecutableName } from "./macos-bundle";
 import { PACKAGED_TARGETS } from "./targets";
+import { nativePath } from "./src/bridge/runtime";
 
 test("public build targets map to packaged native runtime directories", () => {
   expect(nativeDirectoryForBuildTarget("windows-x64")).toBe("win32-x64");
@@ -95,6 +98,49 @@ test.skipIf(!trimmed)("the default keeps Bun's whole runtime for an app that may
     log.mockRestore();
   }
   expect(await compiled({ source, trim: true })).toEqual({ bytecode: [true], trim: [true], output: "built 2,4" });
+}, 120_000);
+
+const bunx = Bun.which("bunx");
+const moduleUrl = (file: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, file)).href);
+
+/** Runs `bunx --bun probe …args` in a project that installs, from disk, a package whose `probe` bin is `bin`; its stdout. */
+function underBunx(bin: string, args: readonly string[] = [], files: Record<string, string> = {}, env: Record<string, string> = {}): string {
+  const directory = mkdtempSync(join(tmpdir(), "tarve-bunx-"));
+  try {
+    mkdirSync(join(directory, "probe"));
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "bunx-project", private: true, dependencies: { probe: "file:./probe" } }));
+    writeFileSync(join(directory, "probe", "package.json"), JSON.stringify({ name: "probe", version: "1.0.0", bin: { probe: "probe.ts" } }));
+    writeFileSync(join(directory, "probe", "probe.ts"), `#!/usr/bin/env node\n${bin}`);
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(directory, name), text);
+    const install = spawnSync(process.execPath, ["install"], { cwd: directory, encoding: "utf8" });
+    expect(install.status, install.stderr).toBe(0);
+    const run = spawnSync(bunx!, ["--bun", "probe", ...args], { cwd: directory, encoding: "utf8", timeout: 60_000, env: { ...process.env, ...env } });
+    expect(run.status, `${run.stdout}${run.stderr}`).toBe(0);
+    return run.stdout;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+// On Windows `bunx --bun` runs its package's CLI in bunx.exe, which acts as bunx: no `build --help`,
+// `--preload` or scripts.
+test.skipIf(!bunx)("under bunx --bun, Bun's own help tells whether it has --trim", () => {
+  expect(underBunx(`import { bunBuildSupports } from ${moduleUrl("build.ts")};\nconsole.log(bunBuildSupports("--trim"));\n`).trim()).toBe(String(bunBuildSupports("--trim")));
+}, 120_000);
+
+const hasNative = (() => { try { return existsSync(nativePath()); } catch { return false; } })();
+
+// On macOS tarve run gives the window the main thread from the native library first; elsewhere
+// the app loads none, and any path stands for it.
+test.skipIf(!bunx || (process.platform === "darwin" && !hasNative))("under bunx --bun, tarve run starts the app, and gives it a restart command, with bun", () => {
+  const app = `console.log("RUN " + JSON.stringify([process.execPath, JSON.parse(process.env.TARVE_RUN_COMMAND!).command[0]]));\nprocess.exit(0);\n`;
+  const output = underBunx(`await import(${moduleUrl("cli.ts")});\n`, ["run", "app.ts"], { "app.ts": app }, { TARVE_NATIVE: process.platform === "darwin" ? nativePath() : "none" });
+  const line = output.split(/\r?\n/).find(text => text.startsWith("RUN "));
+  const executables = JSON.parse(line!.slice("RUN ".length)) as string[];
+  for (const executable of executables) {
+    expect(basename(executable)).toMatch(/^bun(\.exe)?$/i);
+    expect(existsSync(executable)).toBe(true);
+  }
 }, 120_000);
 
 test("trimBlocker finds every way the app may reach Bun.build() or run as bun", async () => {

@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { resolveAppMetadata, runtimeMetadata } from "./package-metadata";
-import { build, smolExecArgv } from "./build";
+import { build, runtimeExecutable, smolExecArgv } from "./build";
 import { bunDevRebuilds, devNode, nodeExecutable, runNode } from "./node-dev";
 import { restartOnChange, runRelaunched, superviseStop } from "./supervise";
 import { selectRuntime } from "./runtime-select";
@@ -301,7 +301,7 @@ async function main(): Promise<number> {
     Object.assign(process.env, snapshot.env);
     const code = runtime === "node"
       ? await runNode(entrypoint, values.smol ? smolExecArgv("node") : [], [], node)
-      : await forward(process.execPath, [...(values.smol ? smolExecArgv("bun") : []), ...mainThreadPreloads(), ...frameworkPreloads(resolve(entrypoint)), resolve(entrypoint)], bunRunEnv());
+      : await forward(runtimeExecutable, [...(values.smol ? smolExecArgv("bun") : []), ...mainThreadPreloads(), ...frameworkPreloads(resolve(entrypoint)), resolve(entrypoint)], bunRunEnv());
     if (code === 0 && existsSync(snapshot.outfile)) console.log(`snapshot: ${snapshot.outfile}`);
     return code;
   }
@@ -318,14 +318,14 @@ async function main(): Promise<number> {
     // it imports restarts it.
     const rebuilds = await bunDevRebuilds(app);
     try {
-      return await runRelaunched(env => restartOnChange(dev => spawn(process.execPath, [...smol, ...preloads, app, ...appArgs], { stdio: "inherit", env: { ...env, ...dev } }), rebuilds.changes), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" });
+      return await runRelaunched(env => restartOnChange(dev => spawn(runtimeExecutable, [...smol, ...preloads, app, ...appArgs], { stdio: "inherit", env: { ...env, ...dev } }), rebuilds.changes), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" });
     } finally {
       await rebuilds.dispose();
     }
   }
   return command === "dev"
-    ? runRelaunched(env => forward(process.execPath, [...smol, ...preloads, "--hot", app, ...appArgs], env), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })
-    : runRelaunched(env => forward(process.execPath, [...smol, ...preloads, app, ...appArgs], env), env);
+    ? runRelaunched(env => forward(runtimeExecutable, [...smol, ...preloads, "--hot", app, ...appArgs], env), { ...env, TARVE_DEV: process.env.TARVE_DEV ?? "1" })
+    : runRelaunched(env => forward(runtimeExecutable, [...smol, ...preloads, app, ...appArgs], env), env);
 }
 
 /**
@@ -344,7 +344,7 @@ function runCommand(entrypoint: string, tokens: readonly { kind: string; index: 
   const flags = process.argv.slice(2, end === undefined ? undefined : 2 + end).filter((_, index) => !left.has(index));
   const entry = resolve(entrypoint);
   const nodeFlag = node !== undefined && isAbsolute(node) ? [`--node=${node}`] : [];
-  return JSON.stringify({ command: [process.execPath, resolve(process.argv[1]!), "run", entry, ...flags, ...nodeFlag, "--"], cwd: process.cwd(), entry });
+  return JSON.stringify({ command: [runtimeExecutable, resolve(process.argv[1]!), "run", entry, ...flags, ...nodeFlag, "--"], cwd: process.cwd(), entry });
 }
 
 /**

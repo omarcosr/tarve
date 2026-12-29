@@ -84,6 +84,12 @@ const process = {
     }
     return tjs.exit(this.exitCode ?? 0);
   },
+  kill(pid: number, signal: string | number = "SIGTERM"): true {
+    if (pid !== (pid | 0)) throw new TypeError(`The "pid" argument must be an integer. Received ${pid}`);
+    if (signal === 0) processExists(pid);
+    else tjs.kill(pid, signal);
+    return true;
+  },
   cwd: () => tjs.cwd,
   chdir: (directory: string) => tjs.chdir(directory),
   memoryUsage: () => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }),
@@ -96,6 +102,39 @@ const process = {
   listenerCount: (event: string) => processEvents.listenerCount(event),
 };
 globals.process = process;
+
+// The library objects are kept, not only their symbols: tjs:ffi unloads a collected library.
+let kernelProbe: ReturnType<typeof openKernelProbe> | undefined;
+const openKernelProbe = () => ffi.dlopen("kernel32.dll", {
+  OpenProcess: { args: ["u32", "i32", "u32"], returns: "u64" },
+  WaitForSingleObject: { args: ["u64", "u32"], returns: "u32" },
+  CloseHandle: { args: ["u64"], returns: "i32" },
+  GetLastError: { args: [], returns: "u32" },
+});
+let libcProbe: ReturnType<typeof openLibcProbe> | undefined;
+const openLibcProbe = () => ffi.dlopen(TARVE_TXIKI_PLATFORM === "darwin" ? "libSystem.B.dylib" : "libc.so.6", { kill: { args: ["i32", "i32"], returns: "i32" } });
+
+/**
+ * process.kill(pid, 0), which tjs.kill refuses: throws ESRCH when no such process runs and EPERM
+ * when it runs but this user may not signal it, as libuv's uv_kill does for Node.js and Bun.
+ */
+function processExists(pid: number): void {
+  let code: "ESRCH" | "EPERM" | undefined;
+  if (TARVE_TXIKI_PLATFORM === "win32") {
+    const k = (kernelProbe ??= openKernelProbe()).symbols;
+    // libuv's access: PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION | SYNCHRONIZE.
+    const handle = Number(k.OpenProcess(0x1 | 0x400 | 0x100000, 0, pid));
+    if (!handle) code = k.GetLastError() === 5 ? "EPERM" : "ESRCH";
+    else {
+      // Signalled: it exited and only an open handle keeps it; WAIT_TIMEOUT: it runs.
+      if (k.WaitForSingleObject(handle, 0) !== 0x102) code = "ESRCH";
+      k.CloseHandle(handle);
+    }
+  } else if ((libcProbe ??= openLibcProbe()).symbols.kill(pid, 0) !== 0) {
+    code = ffi.errno() === 1 ? "EPERM" : "ESRCH";
+  }
+  if (code) throw Object.assign(new Error(`kill ${code}`), { code, syscall: "kill" });
+}
 // txiki.js reports uncaught errors and unhandled rejections as window events; Node's process
 // events (createApp's onError listens to them) take them when they have a listener.
 const processEvents = new EventEmitter();

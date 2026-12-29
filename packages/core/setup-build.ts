@@ -168,6 +168,12 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
     }
     const entry = writeSetupEntry(staging, manifest, icon);
     const { build, bunBuildSupports } = await import("./build");
+    let trim = options.trim;
+    if (trim === undefined) {
+      try {
+        trim = (installerRuntime ?? "bun") === "bun" && runtimeHost().kind === "bun" && bunBuildSupports("--trim");
+      } catch { /* Left unset, build() makes the same check, warns that it failed and keeps the full runtime. */ }
+    }
     const buildOptions: BuildOptions = {
       entrypoint: entry,
       outfile: join(staging, basename(outfile)),
@@ -183,7 +189,7 @@ export async function packageSetup(options: SetupPackageOptions): Promise<Packag
       targetExecutable: options.targetExecutable,
       nativeFeatures: options.nativeFeatures ?? "core",
       smol: options.smol,
-      trim: options.trim ?? ((installerRuntime ?? "bun") === "bun" && runtimeHost().kind === "bun" && bunBuildSupports("--trim")),
+      trim,
     };
     const built = await (options.buildApp ?? build)(buildOptions);
     // The app rides as an overlay after the wizard's own runtime image; the installed

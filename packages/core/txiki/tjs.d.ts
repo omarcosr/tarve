@@ -28,6 +28,8 @@ interface TjsGlobal {
   readonly pid: number;
   chdir(directory: string): void;
   exit(code?: number): never;
+  /** Throws RangeError for signal 0. */
+  kill(pid: number, signal?: string | number): void;
   /** Throws for a name that is not a signal on this platform. */
   addSignalListener(signal: string, listener: () => void): void;
   removeSignalListener(signal: string, listener: () => void): void;
