@@ -1,0 +1,17 @@
+[package]
+name = "rust-counter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+workspace = "../../rust"
+
+# What `tarve dev`, `tarve build` and `tarve package` read.
+[package.metadata.tarve]
+name = "Rust Counter"
+
+[dependencies]
+tarve = { workspace = true, default-features = true }
+
+# Cargo reads profiles from the workspace root (rust/Cargo.toml) alone: the smaller executable
+# without unwinding (the template's `panic = "abort"`) is, for one build,
+# CARGO_PROFILE_RELEASE_PANIC=abort tarve build examples/rust-counter

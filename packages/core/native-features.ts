@@ -1,5 +1,5 @@
 import { existsSync, rmSync } from "node:fs";
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile, mkdir, readFile } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { builtinModules } from "node:module";
 import { basename, join, resolve } from "node:path";
@@ -10,7 +10,7 @@ import { linkCommand, linkEnvironment, linkScript, readLinkReports, type LinkRep
 import { hostBuildTarget, targetConfig, type BuildTarget } from "./targets";
 
 /** Optional subsystems of the native library (native/Cargo.toml `[features]`). */
-export const NATIVE_FEATURES = ["vello-gpu", "syntax", "markdown", "net", "media", "scene3d"] as const;
+export const NATIVE_FEATURES = ["vello-gpu", "syntax", "markdown", "net", "media", "scene3d", "images", "svg"] as const;
 export type NativeFeature = typeof NATIVE_FEATURES[number];
 
 export interface NativeFeatureReport {
@@ -19,26 +19,41 @@ export interface NativeFeatureReport {
   reasons: Partial<Record<NativeFeature, string>>;
 }
 
-const ASSET = /\.(?:png|jpe?g|webp|gif|svg|ico|ttf|otf|woff2?|css)$/i;
+const ASSET = /\.(?:png|jpe?g|webp|gif|svg|ico|ttf|otf|woff2?)$/i;
+const CSS = /\.css$/i;
 const CORE = /^(?:@tarve\/core(?:-internal)?|tarve)(?:\/.*)?$/;
 /** XML namespaces in SVG icon sets are identifiers, not requests. */
 const NAMESPACE = /^https?:\/\/www\.w3\.org\//;
 
-/** The app's code with @tarve/core left external, so only what the app itself uses is scanned. */
+/**
+ * The app's code with @tarve/core left external, so only what the app itself uses is scanned. Files
+ * it imports as text, and its CSS, are in it as text: a style sheet can draw an image (`url(…)`).
+ */
 export async function appSource(entrypoint: string): Promise<string> {
   const { build } = await import("esbuild");
   const external: Plugin = {
     name: "tarve-native-features",
     setup(builder) {
       builder.onResolve({ filter: CORE }, args => ({ path: args.path, external: true }));
-      builder.onResolve({ filter: /.*/ }, args => {
+      builder.onResolve({ filter: /.*/ }, async args => {
+        // The path of a file read as text, resolved as esbuild does.
+        if (args.pluginData?.text) return undefined;
         const name = args.path.replace(/^node:/, "");
         if (args.path.startsWith("node:") || args.path.startsWith("bun:") || args.path.startsWith("tjs:") || builtinModules.includes(name)) {
           return { path: args.path, external: true };
         }
-        if (args.with?.type === "file" || args.with?.type === "text" || ASSET.test(args.path)) return { path: args.path, external: true };
+        if (args.with?.type === "text" || CSS.test(args.path)) {
+          const found = await builder.resolve(args.path, { kind: args.kind, importer: args.importer, resolveDir: args.resolveDir, pluginData: { text: true }, with: args.with });
+          return found.errors.length || found.external ? { path: args.path, external: true } : { path: found.path, namespace: "tarve-native-features-text" };
+        }
+        if (args.with?.type === "file" || ASSET.test(args.path)) return { path: args.path, external: true };
         return undefined;
       });
+      // The text stored where the bundle keeps it, though nothing reads it (a style sheet imported for its rules).
+      builder.onLoad({ filter: /.*/, namespace: "tarve-native-features-text" }, async args => ({
+        contents: `const text = ${JSON.stringify(await readFile(args.path, "utf8"))};\nglobalThis.__tarveScanned = text;\nexport default text;`,
+        loader: "js",
+      }));
     },
   };
   const result = await build({
@@ -57,23 +72,103 @@ export async function appSource(entrypoint: string): Promise<string> {
   return result.outputFiles.map(file => file.text).join("\n");
 }
 
-/** Names the app imports from @tarve/core. */
-function coreImports(source: string): Set<string> {
-  const names = new Set<string>();
-  for (const match of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*["'](?:@tarve\/core|tarve)(?:\/[^"']*)?["']/g)) {
+/** The names the app imports from @tarve/core, by local name; `namespaces`, its `import * as` and default import names. */
+function coreImports(source: string): { names: Map<string, string>; namespaces: string[]; unseen?: string } {
+  const names = new Map<string, string>();
+  const namespaces: string[] = [];
+  const from = String.raw`from\s*["'](?:@tarve\/core(?:-internal)?|tarve)(?:\/[^"']*)?["']`;
+  for (const match of source.matchAll(new RegExp(String.raw`import\s*(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*${from}`, "g"))) {
     for (const part of match[1]!.split(",")) {
-      const name = part.trim().split(/\s+as\s+/)[0]!.trim();
-      if (name) names.add(name);
+      const [name, local] = part.trim().split(/\s+as\s+/).map(word => word.trim());
+      if (name) names.set(local || name, name);
     }
   }
-  return names;
+  for (const match of source.matchAll(new RegExp(String.raw`import\s*(?:[\w$]+\s*,\s*)?\*\s*as\s+([\w$]+)\s*${from}`, "g"))) namespaces.push(match[1]!);
+  for (const match of source.matchAll(new RegExp(String.raw`import\s+([\w$]+)\s*(?:,\s*(?:\{[^}]*\}|\*\s*as\s+[\w$]+)\s*)?${from}`, "g"))) namespaces.push(match[1]!);
+  let unseen: string | undefined;
+  const code = source.replace(/\bimport\s(?:[^;]*?\bfrom\s*)?["'][^"']*["']/g, "");
+  for (const namespace of namespaces) {
+    for (const member of code.matchAll(new RegExp(String.raw`(?<![\w$.])${escapeName(namespace)}\.([\w$]+)`, "g"))) names.set(`${namespace}.${member[1]}`, member[1]!);
+    // Used other than by a member's name (`ns[key]`, passed on): any export may be drawn.
+    if (new RegExp(String.raw`(?<![\w$.])${escapeName(namespace)}(?![\w$])(?!\s*\.\s*[\w$])`).test(code)) unseen ??= `@tarve/core as ${namespace}`;
+  }
+  // Named other than in an import: `import()`, a CommonJS library's `__require("@tarve/core")`, a `createRequire` function.
+  if (/["'`]@tarve\/core(?:-internal)?(?:\/[^"'`]*)?["'`]|\(\s*["'`]tarve(?:\/[^"'`]*)?["'`]\s*\)/.test(code)) unseen ??= "@tarve/core loaded at run time";
+  return { names, namespaces, ...unseen ? { unseen } : {} };
+}
+
+function escapeName(name: string): string {
+  return name.replace(/\$/g, "\\$");
+}
+
+/**
+ * Core exports that draw an image (an `image` node) and those that draw an SVG (an `svg` node:
+ * `Svg`, every `Icon`), themselves or through another, or that take image files: the app's bundle
+ * leaves @tarve/core out, so it shows only their names. native-features.test.ts keeps them in step
+ * with packages/core/src.
+ */
+export const CORE_IMAGE_EXPORTS: readonly string[] = [
+  "Image", "Avatar", "Message", "loadImageSource", "clearImageSourceCache", "createImageBitmap", "ImageBitmap", "OffscreenCanvas",
+];
+export const CORE_SVG_EXPORTS: readonly string[] = [
+  "Svg", "Path", "Circle", "Ellipse", "Line", "Polyline", "Polygon", "SvgRect", "Icon", "TitleBar", "Modal", "Dialog",
+  "Checkbox", "Accordion", "Select", "DropdownMenu", "ContextMenu", "Combobox", "Command", "CommandPalette", "Spinner",
+  "AlertDialog", "Sheet", "Toast", "Toaster", "Menubar", "NativeSelect", "Drawer", "NavigationMenu", "Sidebar",
+  "Questionnaire", "TreeView", "AppMenuBar",
+  // A toast shows in the app's Toaster, and `app.menuBar` in a drawn menu bar where the system has none.
+  "toast",
+];
+/** Elements that draw an image; elements that draw an SVG, themselves or as core expands them (a
+ * `<select>`'s chevron, a `<details>` marker, a checkbox's tick, media controls). */
+export const IMAGE_ELEMENTS: readonly string[] = ["img", "image"];
+export const SVG_ELEMENTS: readonly string[] = ["svg", "select", "details", "input", "audio", "video"];
+/** What else hands images over: canvas images and files, the clipboard's, pastes, drags and drops between apps. */
+const IMAGE_API = /\b(?:drawImage|createPattern|createImageBitmap|ImageBitmap|OffscreenCanvas|toDataURL|toBlob|convertToBlob|loadImageSource|readImage|writeImage|onPaste|onDataDrop|startDrag|dragImage)\b/;
+/** Files only an image decoder reads (PNG and ICO icons decode without one), image data URLs. */
+const IMAGE_FILE = /\.(?:jpe?g|jfif|webp|gif|bmp|avif|tiff?)\b|data:image\//i;
+/** A capture's file format is its path's extension: only a literal .png is sure to need no other encoder. */
+const CAPTURE = /\.capture\(\s*(?!(["'`])[^"'`]*\.png\1\s*\))/i;
+/** An image in CSS: `background: url(…)`, Tailwind's `bg-[url(…)]`, a style sheet's. */
+const CSS_URL = /\burl\(/;
+const SVG_FILE = /\.svgz?\b|data:image\/svg/i;
+/** Code the bundle does not hold, which may draw anything: modules and plugins loaded at run time, eval'd code, workers. */
+const UNSEEN_CODE = /\b(?:import|require)\(\s*[^"'`\s)]|\bloadPlugins\(|\bnew\s+Worker\(|\beval\(|\bnew\s+Function\(/;
+
+/**
+ * The first JSX element type the source does not show to be a tag name or a component (a function,
+ * a class, an import): a type from data may be any tag, `img` and `svg` among them.
+ */
+function unknownElementType(source: string, imports: Map<string, string>, namespaces: readonly string[]): string | undefined {
+  const known = new Map<string, boolean>();
+  const component = (name: string) => {
+    if (imports.has(name)) return true;
+    let found = known.get(name);
+    if (found === undefined) {
+      const id = escapeName(name);
+      found = new RegExp(String.raw`\bfunction\*?\s+${id}\s*\(|\bclass\s+${id}\b|(?<![\w$.])${id}\s*=\s*(?:async\s+)?(?:function\b|\([^()]*\)\s*=>|[\w$]+\s*=>|(?:component|memo|markPure)\d*\()`).test(source);
+      known.set(name, found);
+    }
+    return found;
+  };
+  for (const match of source.matchAll(/(?<![\w$.])(?:jsxs?|jsxDEV|createElement)\d*\(\s*([^,)\s]+)/g)) {
+    const type = match[1]!;
+    if (/^["']/.test(type)) continue;
+    const parts = type.split(".");
+    if (parts.every(part => /^[A-Za-z_$][\w$]*$/.test(part))
+      && (parts.length === 1 ? component(type) : parts.length === 2 && namespaces.includes(parts[0]!) && imports.has(type))) continue;
+    return type;
+  }
+  return undefined;
 }
 
 /** Native features an app's source needs, for `platform` (process.platform naming). */
 export function nativeFeaturesFor(source: string, platform: string): NativeFeatureReport {
   const reasons: NativeFeatureReport["reasons"] = {};
-  const imports = coreImports(source);
+  const { names: imported, namespaces, unseen } = coreImports(source);
+  const imports = new Set(imported.values());
   const element = (name: string) => new RegExp(`\\bjsxs?\\(\\s*["']${name}["']|["']${name}["']`).test(source);
+  // Markup in strings: templates (Svelte's), HTML a DOM parses.
+  const markup = (name: string) => element(name) || new RegExp(`<${name}[\\s/>]`, "i").test(source);
   if (imports.has("Markdown") || element("markdown")) reasons.markdown = "Markdown";
   const syntax = ["Markdown", "Code", "Diff"].find(name => imports.has(name)) ?? ["markdown", "code", "diff"].find(element);
   if (syntax) reasons.syntax = syntax;
@@ -87,6 +182,29 @@ export function nativeFeaturesFor(source: string, platform: string): NativeFeatu
     ?? ["image", "img", "video", "audio", "markdown"].find(element);
   const url = loader && [...source.matchAll(/["'`](https?:\/\/[^"'`\s]*)/g)].map(match => match[1]!).find(url => !NAMESPACE.test(url));
   if (url) reasons.net = url.length > 60 ? `${url.slice(0, 57)}...` : url;
+  // Images and SVG: in doubt, both stay in. Markdown shows an image as its alt text
+  // (native/src/rich.rs), and a scene's textures decode in the 3D renderer.
+  const doubt = unseen ?? source.match(UNSEEN_CODE)?.[0] ?? (() => {
+    const type = unknownElementType(source, imported, namespaces);
+    return type && `<${type}>`;
+  })();
+  const tag = (name: string | undefined) => name && `<${name}>`;
+  const images = doubt
+    ?? CORE_IMAGE_EXPORTS.find(name => imports.has(name))
+    ?? tag(IMAGE_ELEMENTS.find(markup))
+    ?? source.match(IMAGE_API)?.[0]
+    ?? source.match(IMAGE_FILE)?.[0]
+    ?? (CAPTURE.test(source) ? "capture(…)" : undefined)
+    ?? (CSS_URL.test(source) ? "url(…)" : undefined);
+  if (images) reasons.images = images;
+  const svg = doubt
+    ?? CORE_SVG_EXPORTS.find(name => imports.has(name))
+    ?? tag(SVG_ELEMENTS.find(markup))
+    ?? (/\.menuBar\(/.test(source) ? "app.menuBar" : undefined)
+    ?? source.match(SVG_FILE)?.[0]
+    // An image may be an SVG file.
+    ?? images;
+  if (svg) reasons.svg = svg;
   // Windows draws on D3D11 (CPU fallback); Vello over wgpu is the GPU renderer elsewhere.
   if (platform !== "win32" && !/\brenderer\s*:\s*["']cpu["']/.test(source)) reasons["vello-gpu"] = "GPU renderer";
   return { features: NATIVE_FEATURES.filter(feature => reasons[feature]), reasons };
@@ -96,26 +214,30 @@ export async function detectNativeFeatures(entrypoint: string, platform: string)
   return nativeFeaturesFor(await appSource(entrypoint), platform);
 }
 
-/** `all`, `auto`, `core` (none of the optional features), or a comma list of features;
- * `TARVE_NATIVE_FEATURES` and package.json `tarve.nativeFeatures` set the default. */
+/** What only `auto` leaves out: an explicit list, `core` among them, always keeps them, as builds before them did. */
+export const KEPT_UNLESS_AUTO: readonly NativeFeature[] = ["images", "svg"];
+
+/** `all`, `auto`, `core` (none of the optional features but images and svg), or a comma list of features
+ * (images and svg always among them); `TARVE_NATIVE_FEATURES` and package.json `tarve.nativeFeatures` set the default. */
 export function parseNativeFeatures(value: string | readonly string[] | undefined): NativeFeature[] | "all" | "auto" {
   if (value === undefined) return "auto";
   const list = typeof value === "string" ? value.split(",") : [...value];
   const names = list.map(name => name.trim()).filter(Boolean);
   if (names.length === 1 && (names[0] === "all" || names[0] === "auto")) return names[0];
-  if (names.length === 1 && (names[0] === "core" || names[0] === "none")) return [];
+  if (names.length === 1 && (names[0] === "core" || names[0] === "none")) return [...KEPT_UNLESS_AUTO];
   for (const name of names) {
     if (!(NATIVE_FEATURES as readonly string[]).includes(name)) {
       throw new Error(`Unknown native feature: ${name}. Expected all, auto, core or a list of ${NATIVE_FEATURES.join(", ")}.`);
     }
   }
-  return NATIVE_FEATURES.filter(feature => names.includes(feature));
+  return NATIVE_FEATURES.filter(feature => names.includes(feature) || KEPT_UNLESS_AUTO.includes(feature));
 }
 
 /**
  * Prebuilt trimmed libraries shipped next to the full one (native/<platform>/variants/<name>/),
  * smallest first, so an app built from npm without Rust still gets a smaller executable.
- * Linux variants also carry vello-gpu: it is the GPU renderer there.
+ * Linux variants also carry vello-gpu: it is the GPU renderer there. Every variant carries images
+ * and svg: the package has no room for variants without them.
  */
 export const NATIVE_VARIANTS: readonly { name: string; features: readonly NativeFeature[] }[] = [
   { name: "core", features: [] },
@@ -126,7 +248,7 @@ export const NATIVE_VARIANTS: readonly { name: string; features: readonly Native
 
 /** The features a variant is compiled with on `platform`. */
 export function variantFeatures(variant: typeof NATIVE_VARIANTS[number], platform: string): NativeFeature[] {
-  const features = new Set<NativeFeature>(variant.features);
+  const features = new Set<NativeFeature>([...variant.features, "images", "svg"]);
   if (platform !== "win32") features.add("vello-gpu");
   return NATIVE_FEATURES.filter(feature => features.has(feature));
 }

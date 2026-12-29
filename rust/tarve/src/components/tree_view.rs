@@ -398,7 +398,7 @@ fn node_at<'a, D>(nodes: &'a [TreeNode<D>], path: &[usize]) -> Option<&'a TreeNo
 }
 
 fn focus(id: String) {
-    crate::app::send(Command::Focus { id, prevent_scroll: false });
+    crate::app::send_own(Command::Focus { id, prevent_scroll: false });
 }
 
 fn row_padding(rtl: bool, depth: usize, indent: f64) -> StyleValue {

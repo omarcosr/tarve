@@ -1,4 +1,4 @@
-//! The counter example (examples/counter.rs, as written) in a real window, driven from its command
+//! The counter example (examples/rust-counter, as written) in a real window, driven from its command
 //! line the way packages/core's smokes drive theirs (`--tarve-script`, through native's scripted
 //! input): a click on its button makes the text 1, then the app closes and exits with 0. Once it
 //! has drawn and nothing happens, it presents no frame and takes no CPU.

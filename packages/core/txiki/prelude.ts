@@ -166,9 +166,41 @@ async function embeddedFiles(): Promise<{ files: EmbeddedFile[]; read(file: Embe
   return { files: JSON.parse(decoder.decode(index)) as EmbeddedFile[], ...blob };
 }
 
-async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
-  const stream = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+/** Compressed bytes given to DecompressionStream at a time: 256 KiB extracts faster than 16, 64 or 1024. */
+const INFLATE_CHUNK = 256 * 1024;
+
+/** `file`'s bytes, in the pieces DecompressionStream gives them, once they match the size and sha256 the build recorded. */
+async function contents(file: EmbeddedFile, stored: Uint8Array): Promise<Uint8Array[]> {
+  const pieces: Uint8Array[] = [];
+  const hash = createHash("sha256");
+  let size = 0;
+  const add = (bytes: Uint8Array) => {
+    pieces.push(bytes);
+    hash.update(bytes);
+    size += bytes.length;
+  };
+  if (!file.gzip) add(stored);
+  else {
+    const stream = new DecompressionStream("gzip");
+    const writer = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    const input = (async () => {
+      for (let at = 0; at < stored.length; at += INFLATE_CHUNK) await writer.write(stored.subarray(at, at + INFLATE_CHUNK) as Uint8Array<ArrayBuffer>);
+      await writer.close();
+    })();
+    const output = (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        add(value);
+      }
+    })();
+    await Promise.all([input, output]);
+  }
+  if (size !== file.size || hash.digest("hex") !== file.sha256) {
+    throw new Error(`Embedded file ${file.name} does not match its build-time digest; rebuild the executable.`);
+  }
+  return pieces;
 }
 
 async function sizeOf(file: string): Promise<number | undefined> {
@@ -219,21 +251,15 @@ async function materialize(file: EmbeddedFile, read: (file: EmbeddedFile) => Pro
     const found = await cached(preferred) ?? (TARVE_TXIKI_PLATFORM === "win32" ? undefined : await cached(await privateTemporaryRootIfPresent()));
     if (found) return found;
   }
-  const stored = await read(file);
-  const bytes = file.gzip ? await gunzip(stored) : stored;
-  const hash = createHash("sha256");
-  hash.update(bytes);
-  if (bytes.length !== file.size || hash.digest("hex") !== file.sha256) {
-    throw new Error(`Embedded file ${file.name} does not match its build-time digest; rebuild the executable.`);
-  }
+  const pieces = await contents(file, await read(file));
   let root = preferred;
   let target: string;
   try {
-    target = await publish(path.join(root, file.sha256), file, bytes);
+    target = await publish(path.join(root, file.sha256), file, pieces);
   } catch (error) {
     if (TARVE_TXIKI_PLATFORM === "win32") throw error;
     root = await privateTemporaryRoot();
-    target = await publish(path.join(root, file.sha256), file, bytes);
+    target = await publish(path.join(root, file.sha256), file, pieces);
   }
   usedRoot = root;
   return target;
@@ -245,14 +271,14 @@ async function privateTemporaryRootIfPresent(): Promise<string | undefined> {
   return privateTemporaryRoot();
 }
 
-async function publish(directory: string, file: EmbeddedFile, bytes: Uint8Array): Promise<string> {
+async function publish(directory: string, file: EmbeddedFile, pieces: readonly Uint8Array[]): Promise<string> {
   const target = path.join(directory, file.name);
   await tjs.makeDir(directory, { recursive: true, mode: 0o700 });
   const temporary = `${target}.${crypto.randomUUID()}.tmp`;
   // Flushed before the rename: a crash leaves no truncated copy of the right name.
   const handle = await tjs.open(temporary, "wx");
   try {
-    for (let done = 0; done < bytes.length;) done += await handle.write(bytes.subarray(done));
+    for (const bytes of pieces) for (let done = 0; done < bytes.length;) done += await handle.write(bytes.subarray(done));
     await handle.sync();
   } finally {
     await handle.close();

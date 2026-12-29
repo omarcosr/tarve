@@ -200,6 +200,7 @@ export function rustFeatures(pkg: CargoPackage, flag: string | undefined): RustF
   else {
     for (const name of names) {
       if (name === "vello-gpu") throw new Error("--native-features vello-gpu: the tarve crate turns it on for Linux by itself and Windows draws without it.");
+      if (name === "images" || name === "svg") throw new Error(`--native-features ${name}: a Rust app links the image decoders and the SVG renderer as it uses them (an image or SVG in its markup, tarve::host::install_image_codecs()), with no feature to turn on.`);
       if (!(RUST_NATIVE_FEATURES as readonly string[]).includes(name)) throw new Error(`Unknown native feature for a Rust app: ${name}. Expected all, auto, core or a list of ${RUST_NATIVE_FEATURES.join(", ")}.`);
     }
     requested = RUST_NATIVE_FEATURES.filter(feature => names.includes(feature));

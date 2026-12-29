@@ -3,7 +3,7 @@
 # (native/crates/tarve-native-cdylib) stays as it was.
 [workspace]
 resolver = "3"
-members = ["tarve", "tarve-macros", "parity"]
+members = ["tarve", "tarve-macros", "parity", "../examples/rust-counter"]
 
 [workspace.package]
 version = "0.17.3"

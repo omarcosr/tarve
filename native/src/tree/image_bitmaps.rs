@@ -457,7 +457,7 @@ mod ffi {
         mime_len: u32,
         quality: f64,
     ) -> i32 {
-        crate::image_codecs::install_full();
+        crate::image_codecs::install_host();
         guard(|| {
             let (rgba, mime) = unsafe { (input_bytes(rgba, len)?, input_bytes(mime, mime_len)?) };
             let mime = std::str::from_utf8(mime).map_err(|_| "the type is not UTF-8")?;
@@ -501,7 +501,7 @@ mod ffi {
         bytes_len: u32,
         size: *mut u8,
     ) -> i32 {
-        crate::image_codecs::install_full();
+        crate::image_codecs::install_host();
         guard(|| {
             let request = unsafe { input_bytes(request, request_len)? };
             let bytes = if bytes_len == 0 {

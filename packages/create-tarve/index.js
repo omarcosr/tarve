@@ -242,6 +242,9 @@ executable, read from the folder by a debug build. List items are a type that de
 \`//\` (a URL) goes in braces in \`view!\`, \`{"https://…"}\`: Rust reads \`//\` as a comment.
 \`Cargo.lock\` starts at the crate versions Tarve was tested with; after a \`cargo update\`,
 \`tarve doctor .\` names the crates that then build twice (a larger executable).
+\`panic = "abort"\`, commented out in \`Cargo.toml\`, makes the release executable about 4 MB smaller,
+but then any panic ends the app: no \`<ErrorBoundary>\`, \`on_error\` or guard of the runtime catches it
+(the Tarve README's Rust runtime section lists what changes).
 `;
 }
 

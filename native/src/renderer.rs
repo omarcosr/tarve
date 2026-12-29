@@ -1118,6 +1118,12 @@ enum GraphicsImpl {
     Cpu(Box<CpuGraphics>),
 }
 
+/// Whether a frame the renderer did not paint itself is painted into a Vello scene. Only Vello over
+/// wgpu (`GraphicsImpl::Gpu`) presents one: Windows without it draws on D3D11 or the CPU, which
+/// paint the tree themselves, so its builds link no scene painting.
+pub(crate) const PAINTS_VELLO_SCENE: bool =
+    cfg!(any(feature = "vello-gpu", not(target_os = "windows")));
+
 pub struct Graphics {
     backend: GraphicsImpl,
     frames: u64,

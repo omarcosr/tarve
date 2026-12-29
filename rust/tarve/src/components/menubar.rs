@@ -215,7 +215,7 @@ impl Bar {
                 let from = items.iter().position(|item| bar.item_id(&value, &item.value) == event.target);
                 let index = crate::typeahead::type_ahead_match(&event.query, items.len(), |index| (!items[index].disabled).then(|| items[index].label.clone()), from);
                 if let Some(index) = index {
-                    crate::app::send(Command::Focus { id: bar.item_id(&value, &items[index].value), prevent_scroll: false });
+                    crate::app::send_own(Command::Focus { id: bar.item_id(&value, &items[index].value), prevent_scroll: false });
                 }
             })
         };

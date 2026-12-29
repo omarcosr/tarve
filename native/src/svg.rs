@@ -3,13 +3,14 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicPtr, AtomicU64, Ordering},
     },
 };
 
 use crate::paint::PaintTarget;
 use memchr::memmem;
 use resvg::usvg;
+use serde::{Deserialize, Serialize};
 use vello::{
     kurbo::{Affine, BezPath, Cap, Circle, Join, ParamCurve, PathEl, Rect, Shape, Stroke},
     peniko::{Blob, Color, Fill, ImageAlphaType, ImageData, ImageFormat},
@@ -28,6 +29,87 @@ const CURRENT_COLOR_ROOT: &str = "color=\"#000000\"";
 /// `color_key` of opaque black, the colour `currentColor` takes in an SVG's own source.
 const BLACK: u32 = 0x0000_00ff;
 static NEXT_FALLBACK_IMAGE_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// usvg's parser, resvg and tiny-skia, behind a slot as the image codecs are
+/// (`crate::image_codecs`): an app that never puts an SVG into the protocol links none of them.
+/// What puts one in fills it: an `SvgSource` as it is made, every image value
+/// (`image_codecs::install_full`: an image may be an SVG) and a JSON host built with the `svg`
+/// feature as it starts (`image_codecs::install_host`). A parsed scene draws as vectors without them.
+struct SvgCodecs {
+    compile: fn(&str, Resources) -> Result<SvgScene, String>,
+    /// A variant's tree, parsed again, and whether it draws as vectors.
+    variant: fn(&CompiledSvg, Variant) -> Option<(usvg::Tree, bool)>,
+    /// A tree's premultiplied RGBA pixels, `None` for a target too large.
+    render: fn(&usvg::Tree, u32, u32, usvg::Transform) -> Option<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    parse_data: fn(&[u8], &Resources) -> Result<usvg::Tree, String>,
+}
+
+static SVG: AtomicPtr<SvgCodecs> = AtomicPtr::new(std::ptr::null_mut());
+
+static SVG_CODECS: SvgCodecs = SvgCodecs {
+    compile: compile_now,
+    variant: parse_variant,
+    render: render_now,
+    #[cfg(target_os = "linux")]
+    parse_data: |bytes, resources| {
+        usvg::Tree::from_data(bytes, &options(resources)).map_err(|error| error.to_string())
+    },
+};
+
+/// Fills the SVG slot. Each store writes the one value it can hold, so stores from any thread,
+/// in any order, end the same.
+pub fn install() {
+    SVG.store(
+        std::ptr::from_ref(&SVG_CODECS).cast_mut(),
+        Ordering::Release,
+    );
+}
+
+/// Whether the SVG slot is filled.
+#[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+pub fn installed() -> bool {
+    !SVG.load(Ordering::Acquire).is_null()
+}
+
+/// The codecs behind the SVG slot, for `entry`.
+fn codecs(entry: &str) -> Result<&'static SvgCodecs, String> {
+    #[cfg(any(test, target_arch = "wasm32"))]
+    crate::image_codecs::fill_unasked(install);
+    let codecs = crate::image_codecs::unseen(&SVG).load(Ordering::Acquire);
+    // SAFETY: the slot holds null or a pointer to a static.
+    unsafe { codecs.as_ref() }.ok_or_else(|| {
+        crate::image_codecs::empty("SVG", entry, Some(crate::image_codecs::Feature::Svg))
+    })
+}
+
+/// The SVG document a node draws (`NodeExtra::svg`). Making one fills the SVG slot, so an app
+/// links the parser only once it puts an SVG into the protocol; the crate's own `Deserialize`
+/// fills none (a host that speaks JSON fills the slots its library was built with as it starts).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SvgSource(String);
+
+#[cfg_attr(not(feature = "rust-host"), allow(dead_code))]
+impl SvgSource {
+    /// No SVG.
+    pub const EMPTY: Self = Self(String::new());
+
+    pub fn new(source: impl Into<String>) -> Self {
+        let source = source.into();
+        if !source.is_empty() {
+            install();
+        }
+        Self(source)
+    }
+}
+
+impl std::ops::Deref for SvgSource {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
 
 pub(crate) type SvgScene = Arc<CompiledSvg>;
 
@@ -184,7 +266,7 @@ impl CompiledSvg {
 
 /// usvg's options for an SVG, each set here: built without text, it reads none of its font
 /// settings.
-pub(crate) fn options(resources: &Resources) -> usvg::Options<'static> {
+fn options(resources: &Resources) -> usvg::Options<'static> {
     usvg::Options {
         resources_dir: match resources {
             Resources::Dir(dir) => Some(dir.clone()),
@@ -219,6 +301,40 @@ pub(crate) fn compile(source: &str) -> Result<SvgScene, String> {
 }
 
 pub(crate) fn compile_with(source: &str, resources: Resources) -> Result<SvgScene, String> {
+    (codecs("SVG")?.compile)(source, resources)
+}
+
+/// A tree's premultiplied RGBA pixels at `width` by `height`, drawn through `transform`; `None`
+/// for a target too large.
+pub(crate) fn render(
+    tree: &usvg::Tree,
+    width: u32,
+    height: u32,
+    transform: usvg::Transform,
+) -> Result<Option<Vec<u8>>, String> {
+    Ok((codecs("SVG raster")?.render)(
+        tree, width, height, transform,
+    ))
+}
+
+/// The tree of an SVG file's bytes (gzipped too), as an untrusted one: data URLs only.
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_data(bytes: &[u8]) -> Result<usvg::Tree, String> {
+    (codecs("SVG")?.parse_data)(bytes, &Resources::Untrusted)
+}
+
+fn render_now(
+    tree: &usvg::Tree,
+    width: u32,
+    height: u32,
+    transform: usvg::Transform,
+) -> Option<Vec<u8>> {
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(tree, transform, &mut pixmap.as_mut());
+    Some(pixmap.take())
+}
+
+fn compile_now(source: &str, resources: Resources) -> Result<SvgScene, String> {
     let found = scan(source);
     let source: Cow<'_, str> = if found.respelled.is_empty() {
         Cow::Borrowed(source)
@@ -478,18 +594,30 @@ fn vector_compatible(group: &usvg::Group) -> bool {
 /// The tree of `variant`, and whether it draws as vectors: parsed once per variant, kept
 /// while drawn (`Variants`).
 fn tree_for(scene: &CompiledSvg, variant: Variant, frame: u64) -> (Arc<usvg::Tree>, bool) {
-    let Some(source) = scene
-        .source
-        .as_deref()
-        .filter(|_| variant != scene.default_variant())
-    else {
+    if scene.source.is_none() || variant == scene.default_variant() {
         return (scene.tree.clone(), scene.vector);
-    };
+    }
     if let Some(kept) = scene.variant_trees.get(variant, frame) {
         return kept;
     }
+    // A scene is made through the slot, so it is filled.
+    let Some((tree, vector)) = codecs("SVG variant")
+        .ok()
+        .and_then(|codecs| (codecs.variant)(scene, variant))
+    else {
+        return (scene.tree.clone(), scene.vector);
+    };
+    scene.variant_trees.insert(
+        variant,
+        (Arc::new(tree), vector),
+        frame,
+        MAX_VARIANT_TREE_CACHE_ENTRIES,
+    )
+}
 
-    let mut resolved = Cow::Borrowed(source);
+/// `variant`'s tree of a scene whose look varies (`tree_for`), parsed from its source again.
+fn parse_variant(scene: &CompiledSvg, variant: Variant) -> Option<(usvg::Tree, bool)> {
+    let mut resolved = Cow::Borrowed(scene.source.as_deref()?);
     if scene.scheme {
         resolved = Cow::Owned(scheme::resolve(&resolved, variant.dark));
     }
@@ -514,16 +642,9 @@ fn tree_for(scene: &CompiledSvg, variant: Variant, frame: u64) -> (Arc<usvg::Tre
             },
         };
     }
-    let Ok(tree) = parse(&resolved, &scene.resources) else {
-        return (scene.tree.clone(), scene.vector);
-    };
+    let tree = parse(&resolved, &scene.resources).ok()?;
     let vector = vector_compatible(tree.root());
-    scene.variant_trees.insert(
-        variant,
-        (Arc::new(tree), vector),
-        frame,
-        MAX_VARIANT_TREE_CACHE_ENTRIES,
-    )
+    Some((tree, vector))
 }
 
 /// An SVG's root start tag, as `currentColor` reads it.
@@ -678,19 +799,19 @@ fn raster_dimensions(tree: &usvg::Tree, rect: Rect, device_scale: f64) -> Option
 fn rasterize(tree: &usvg::Tree, width: u32, height: u32) -> Result<ImageData, String> {
     let intrinsic = tree.size();
     let scale = (width as f32 / intrinsic.width()).min(height as f32 / intrinsic.height());
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
-        .ok_or_else(|| format!("SVG fallback raster target is too large: {width}x{height}"))?;
-    resvg::render(
+    let pixels = render(
         tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
+        width,
+        height,
+        usvg::Transform::from_scale(scale, scale),
+    )?
+    .ok_or_else(|| format!("SVG fallback raster target is too large: {width}x{height}"))?;
     Ok(ImageData {
         width,
         height,
         format: ImageFormat::Rgba8,
         alpha_type: ImageAlphaType::AlphaPremultiplied,
-        data: Blob::new(Arc::new(pixmap.take())),
+        data: Blob::new(Arc::new(pixels)),
     })
 }
 
@@ -918,6 +1039,57 @@ mod tests {
             })
         }
         find(tree.root()).unwrap()
+    }
+
+    const SQUARE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="red"/></svg>"#;
+
+    /// Run in processes `svg_is_parsed_once_something_puts_it_in` starts with every slot kept
+    /// empty, as an app that has put no SVG and no image into the protocol finds them.
+    #[test]
+    fn the_svg_slot_by_a_source() {
+        if std::env::var_os(crate::image_codecs::EMPTY_IN_TESTS).is_none() {
+            return;
+        }
+        assert_eq!(SvgSource::new(""), SvgSource::EMPTY);
+        assert!(!installed(), "an empty source fills nothing");
+        let source = SvgSource::new(SQUARE);
+        assert!(installed());
+        assert_eq!(crate::image_codecs::installed(), (false, false));
+        let scene = compile(&source).unwrap();
+        assert!(rasterize(scene.tree(), 4, 4).is_ok());
+    }
+
+    #[test]
+    fn the_svg_slot_by_an_image() {
+        if std::env::var_os(crate::image_codecs::EMPTY_IN_TESTS).is_none() {
+            return;
+        }
+        crate::image_codecs::install_icon();
+        assert!(!installed());
+        crate::image_codecs::install_full();
+        assert!(installed());
+        assert!(compile(SQUARE).is_ok());
+    }
+
+    #[test]
+    fn svg_is_parsed_once_something_puts_it_in() {
+        for name in [
+            "svg::tests::the_svg_slot_by_a_source",
+            "svg::tests::the_svg_slot_by_an_image",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads", "1"])
+                .env(crate::image_codecs::EMPTY_IN_TESTS, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{name}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "{name} did not run: {stdout}");
+        }
     }
 
     #[test]

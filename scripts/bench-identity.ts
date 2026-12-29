@@ -23,8 +23,9 @@
  */
 import { createHash } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { gunzipSync } from "node:zlib";
 import { TARGET_CONFIGS } from "../packages/core/targets";
+import { embeddedGzip } from "../packages/core/txiki-gzip";
 
 const nativeName = TARGET_CONFIGS["windows-x64"].nativeName;
 const encoder = new TextEncoder();
@@ -206,8 +207,8 @@ function txiki(exe: Uint8Array): Fingerprint | undefined {
       continue;
     }
     const library = file.gzip ? new Uint8Array(gunzipSync(stored)) : stored;
-    // fuse() in packages/core/txiki-build.ts gzips the library at level 9.
-    if (file.gzip && !buffer(gzipSync(library, { level: 9 })).equals(buffer(stored))) throw new Error(`${nativeName} is not gzipped the way txiki-build.ts gzips it (level 9)`);
+    // fuse() in packages/core/txiki-build.ts gzips the library with embeddedGzip.
+    if (file.gzip && !buffer(embeddedGzip(library)).equals(buffer(stored))) throw new Error(`${nativeName} is not gzipped the way txiki-build.ts gzips it`);
     const masked = maskLinkIdentity(library);
     files.push({ ...file, offset: undefined, length: undefined, sha256: sha256(masked) });
   }
@@ -227,7 +228,7 @@ const BUN_TRAILER = "\n---- Bun! ----\n";
 const BUN_RECORD = 52;
 const BUN_POINTERS = 6;
 const BUN_ROOT = "B:/~BUN/root/";
-/** The zstd levels packages/core/build.ts compresses the library at: NATIVE_ZSTD_LEVEL, NATIVE_ZSTD_LEVEL_TRIM. */
+/** The zstd levels Bun executables carry the library at: packages/core/build.ts NATIVE_ZSTD_LEVEL, and 19 in --trim builds of Tarve before trim became the default. */
 const BUN_LIBRARY_LEVELS = [12, 19];
 
 /**

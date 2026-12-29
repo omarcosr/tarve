@@ -10,7 +10,7 @@ use crate::props::{IntoProp, Prop};
 use crate::style::{Style, StyleKey, StyleValue};
 use crate::surface::props;
 use crate::view::View;
-use tarve_native::host::Node as NativeNode;
+use tarve_native::host::{Node as NativeNode, SvgSource};
 use tarve_style::theme::ThemeColor;
 
 /// Each icon's shapes as SVG elements (icon.ts `icons`).
@@ -78,10 +78,10 @@ fn finish(dom: &Dom, el: &El, node: &mut NativeNode, _: &mut Style) {
         }
     }
     let stroke = el.attr("strokeWidth").and_then(|value| value.as_number()).unwrap_or(1.75);
-    node.extra_mut().svg = format!(
+    node.extra_mut().svg = SvgSource::new(format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" color="#000000" data-tarve-current-color="1" fill="none" stroke="currentColor" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round">{shapes}</svg>"##,
         crate::props::number(stroke)
-    );
+    ));
 }
 
 tag!(
@@ -149,7 +149,7 @@ mod tests {
     const HEAD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" color="#000000" data-tarve-current-color="1" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">"##;
 
     fn svg(app: &mut Headless, id: &str) -> String {
-        app.node(id).expect("the icon's node").extra().svg.clone()
+        app.node(id).expect("the icon's node").extra().svg.to_string()
     }
 
     #[test]

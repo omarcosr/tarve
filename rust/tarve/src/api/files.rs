@@ -120,18 +120,21 @@ fn file_answer(what: &'static str) -> impl FnOnce(Event) -> Result<FileResult, E
 methods! { METHODS;
     /// Opens the file manager at `path`'s folder with it selected.
     pub fn show_in_folder(&self, path: &str) -> Result<Request<FileResult>, Error> {
+        host::install_files();
         let path = absolute(path, "show_in_folder")?;
         Ok(self.request(move |request_id| Command::ShowInFolder(host::FilePath { request_id, path }), file_answer("show_in_folder")))
     }
 
     /// Moves `path` to the trash (the recycle bin).
     pub fn move_to_trash(&self, path: &str) -> Result<Request<FileResult>, Error> {
+        host::install_files();
         let path = absolute(path, "move_to_trash")?;
         Ok(self.request(move |request_id| Command::MoveToTrash(host::FilePath { request_id, path }), file_answer("move_to_trash")))
     }
 
     /// A file's or a file type's icon as pixels.
     pub fn file_icon(&self, options: FileIconOptions) -> Result<Request<FileIconResult>, Error> {
+        host::install_files();
         if options.path.is_some() == options.extension.is_some() {
             return super::invalid("file_icon needs either a path or an extension");
         }
@@ -165,6 +168,7 @@ methods! { METHODS;
 
     /// The user's standard directories and this app's own folders (nothing is created).
     pub fn standard_directories(&self) -> Request<StandardDirectoriesResult> {
+        host::install_files();
         self.request(
             |request_id| Command::StandardDirectories { request_id },
             |event| match event {

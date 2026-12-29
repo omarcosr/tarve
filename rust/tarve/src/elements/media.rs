@@ -161,7 +161,7 @@ pub fn clamp_rate(rate: f64) -> f64 {
 fn media(id: &str, action: &str, set: impl FnOnce(&mut MediaCommand)) {
     let mut command = MediaCommand::default();
     set(&mut command);
-    crate::app::send(Command::Media {
+    crate::app::send_own(Command::Media {
         id: id.to_string(),
         action: action.into(),
         src: command.src,

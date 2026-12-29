@@ -553,6 +553,7 @@ methods! { METHODS;
 
     /// Windows: docks the window to a screen edge as an AppBar; `None` releases it.
     pub fn app_bar(&self, edge: Option<AppBarEdge>, options: AppBarOptions) -> Result<(), Error> {
+        tarve_native::host::install_app_bar();
         if options.size.is_some_and(|size| !(size > 0.0 && size.is_finite())) {
             return super::invalid("app_bar size must be a positive number");
         }
@@ -566,6 +567,7 @@ methods! { METHODS;
     /// Windows: what the shell tells AppBars; the window registers as one while listened to.
     pub fn on_app_bar_change(&self, listener: impl FnMut(&AppBarChange) + 'static) -> Subscription {
         self.app_thread("on_app_bar_change");
+        tarve_native::host::install_app_bar();
         let listener: Shared<dyn FnMut(&AppBarChange)> = Rc::new(RefCell::new(listener));
         subscribe(&self.window, listener, |window| &mut window.app_bar_listeners, Some(sync_app_bar_events))
     }

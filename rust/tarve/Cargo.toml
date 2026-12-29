@@ -80,6 +80,11 @@ windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The app of examples/rust-counter, which the window and link tests run.
+[[example]]
+name = "counter"
+path = "../../examples/rust-counter/src/main.rs"
+
 # What lists of rows cost in a release build: `cargo run --release -p tarve --features testing --example rows_cost`.
 [[example]]
 name = "rows_cost"

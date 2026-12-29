@@ -402,26 +402,17 @@ fn find(bases: &[PathBuf], chain: &[Theme], names: &[String], size: u32) -> Opti
 fn render(file: &Path, size: u32) -> Result<Icon, String> {
     let bytes = std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
     if file.extension().is_some_and(|extension| extension == "svg") {
-        use resvg::{tiny_skia, usvg};
-        let options = crate::svg::options(&crate::svg::Resources::Untrusted);
-        let tree = usvg::Tree::from_data(&bytes, &options)
+        let tree = crate::svg::parse_data(&bytes)
             .map_err(|error| format!("{}: {error}", file.display()))?;
         let intrinsic = tree.size();
         let scale = size as f32 / intrinsic.width().max(intrinsic.height());
-        let mut pixmap = tiny_skia::Pixmap::new(size, size).ok_or("no icon of size 0")?;
         let (left, top) = (
             (size as f32 - intrinsic.width() * scale) / 2.0,
             (size as f32 - intrinsic.height() * scale) / 2.0,
         );
-        resvg::render(
-            &tree,
-            tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, left, top),
-            &mut pixmap.as_mut(),
-        );
-        return Ok(Icon {
-            size,
-            rgba: pixmap.take(),
-        });
+        let transform = resvg::usvg::Transform::from_row(scale, 0.0, 0.0, scale, left, top);
+        let rgba = crate::svg::render(&tree, size, size, transform)?.ok_or("no icon of size 0")?;
+        return Ok(Icon { size, rgba });
     }
     let image = (crate::image_codecs::full("file icon")?.png_image)(&bytes)
         .map_err(|error| format!("{}: {error}", file.display()))?

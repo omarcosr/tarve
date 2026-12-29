@@ -229,12 +229,15 @@ function writeKeys(file: string, header: string[], traces: string[][]) {
   console.log(`${file}: ${keys.length} keys, ${(readFileSync(file).length / 1024).toFixed(0)} KiB`);
 }
 
-/** tarve_native.dll as the core variant (what a counter ships with) linked by rust-lld with a map; then the TS apps' traces. */
+/**
+ * tarve_native.dll as the core variant linked by rust-lld with a map, with the image decoders and SVG
+ * the screen's image runs; then the TS apps' traces.
+ */
 function libraryKeys() {
   const target = join(work, "native-target"), map = join(work, "tarve_native.map");
   rmSync(map, { force: true });
   run(["cargo", "rustc", "--profile", "release", "--locked", "--manifest-path", join(root, "native/Cargo.toml"), "-p", "tarve-native-cdylib", "--lib",
-    "--target-dir", target, "--no-default-features", "--features", "mimalloc,fxhash", "--", "-C", "linker=rust-lld", "-C", `link-arg=/MAP:${map}`],
+    "--target-dir", target, "--no-default-features", "--features", "mimalloc,fxhash,images,svg", "--", "-C", "linker=rust-lld", "-C", `link-arg=/MAP:${map}`],
   { RUSTFLAGS: "-Ctarget-feature=+crt-static" });
   const library = join(target, "release/tarve_native.dll");
   const traces = [join(root, "examples/counter/counter.tsx"), join(root, "scripts/link-order-screen.tsx")]

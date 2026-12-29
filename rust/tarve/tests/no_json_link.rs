@@ -1,4 +1,4 @@
-//! A Rust app runs no JSON and no wire protocol: a counter (examples/counter.rs, as cargo builds
+//! A Rust app runs no JSON and no wire protocol: a counter (examples/rust-counter, as cargo builds
 //! it, and on Windows as `tarve package --format setup` builds it too: feature `installer` with a
 //! setup manifest baked in) links neither serde_json's parser nor its `Value` (markup gives native
 //! typed values, the installer reads its manifest and record itself), nor native's event JSON,

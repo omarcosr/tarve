@@ -109,6 +109,9 @@ impl Build for ErrorBoundaryBuilder {
 
 #[allow(non_snake_case)]
 pub fn ErrorBoundary(props: ErrorBoundaryProps) -> Node {
+    if cfg!(panic = "abort") {
+        catches_nothing();
+    }
     let ErrorBoundaryProps {
         fallback,
         on_error,
@@ -155,4 +158,15 @@ pub fn ErrorBoundary(props: ErrorBoundaryProps) -> Node {
     });
     Owner { id: region.id() }.on_error(move |error| catching(error));
     node
+}
+
+/// Built with `panic = "abort"`, a panic ends the process before any boundary hears of it.
+#[cold]
+fn catches_nothing() {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        eprintln!(
+            "tarve: <ErrorBoundary> catches nothing in this build (panic = \"abort\" in the Cargo profile): a panic in its children ends the app"
+        );
+    });
 }

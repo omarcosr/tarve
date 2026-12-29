@@ -423,6 +423,35 @@ fn text_field_hints_read_as_their_json_does() {
     );
 }
 
+/// Every field of `Aria` and of its virtual accessible nodes (`decode::every_aria_field`) reads back
+/// as sent, from an object and from an array in field order, in JSON and in a frame.
+#[test]
+fn every_aria_field_is_read() {
+    use crate::protocol::decode::{every_accessible_node_field, every_aria_field, ordered_entries};
+    const READ: &str = "decode.rs reads each field of Aria and AccessibleNode by its name in FIELDS, \
+                        its index in aria_index or own_index, and its slot";
+    let sent = ordered_entries(&every_aria_field(vec![every_accessible_node_field()]));
+    let object = Value::Object(sent.iter().cloned().collect());
+    let array = Value::Array(sent.iter().map(|(_, value)| value.clone()).collect());
+    for (form, aria) in [("an object", object), ("an array", array)] {
+        let command =
+            json!({ "type": "patch", "nodes": [{ "id": "a", "kind": "view", "aria": aria }] });
+        let from_json =
+            Command::from_json(command.to_string().as_bytes()).map_err(|error| error.to_string());
+        let from_frame = decode_command(&encode_command(&command));
+        for (input, read) in [("JSON", from_json), ("a frame", from_frame)] {
+            let aria = match read {
+                Ok(Command::Patch { nodes }) => nodes[0].extra().aria.clone().unwrap_or_default(),
+                Ok(_) => panic!("a patch"),
+                Err(error) => panic!("aria as {form} in {input}: {error}: {READ}"),
+            };
+            for ((name, read), (_, sent)) in ordered_entries(&aria).iter().zip(&sent) {
+                assert_eq!(read, sent, "`{name}` of aria as {form} in {input}: {READ}");
+            }
+        }
+    }
+}
+
 /// `seenEdits` goes by name, outside the key table, as a reader older than it skips it.
 #[test]
 fn seen_edits_read_by_name_as_their_json_does() {
@@ -919,8 +948,30 @@ fn wire_decode_speed() {
     let per_read = |read: &dyn Fn()| time(&|| (0..10_000).for_each(|_| read())) * 100.0;
     let patch_json_ns = per_read(&|| drop(Command::from_json(patch_json.as_bytes()).unwrap()));
     let patch_wire_ns = per_read(&|| drop(decode_command(&patch_frame).unwrap()));
+    // A patch of nodes with ARIA states and a chart's virtual accessible nodes: ns per read.
+    let mut aria_nodes: Vec<Value> = (0..16)
+        .map(|index| {
+            json!({ "id": format!("a{index}"), "kind": "view", "children": [],
+            "aria": { "role": "treeitem", "label": format!("Item {index}"), "checked": "mixed",
+                "expanded": false, "level": 2, "posInSet": index + 1, "setSize": 16,
+                "labelledBy": ["caption"], "busy": false, "live": "polite" } })
+        })
+        .collect();
+    let bars: Vec<Value> = (0..16)
+        .map(|index| {
+            json!({ "id": format!("bar{index}"), "role": "button", "label": format!("Bar {index}"),
+            "x": index * 10, "y": 0, "width": 10, "height": 40.5, "describedBy": ["legend"] })
+        })
+        .collect();
+    aria_nodes.push(json!({ "id": "chart", "kind": "canvas", "children": [],
+        "aria": { "role": "img", "label": "Sales", "nodes": bars } }));
+    let aria = json!({ "type": "patch", "nodes": aria_nodes });
+    let (aria_json, aria_frame) = (aria.to_string(), encode_command(&aria));
+    let per_aria_read = |read: &dyn Fn()| time(&|| (0..1_000).for_each(|_| read())) * 1000.0;
+    let aria_json_ns = per_aria_read(&|| drop(Command::from_json(aria_json.as_bytes()).unwrap()));
+    let aria_wire_ns = per_aria_read(&|| drop(decode_command(&aria_frame).unwrap()));
     println!(
-        "{{\"patchJsonParseNs\":{patch_json_ns:.0},\"patchWireDecodeNs\":{patch_wire_ns:.0}}}"
+        "{{\"patchJsonParseNs\":{patch_json_ns:.0},\"patchWireDecodeNs\":{patch_wire_ns:.0},\"ariaJsonParseNs\":{aria_json_ns:.0},\"ariaWireDecodeNs\":{aria_wire_ns:.0}}}"
     );
     println!(
         "{{\"nodes\":6002,\"jsonBytes\":{},\"wireBytes\":{},\"jsonParseMs\":{json_ms:.2},\"jsonInlineParseMs\":{inline_ms:.2},\"wireDecodeMs\":{wire_ms:.2}}}",

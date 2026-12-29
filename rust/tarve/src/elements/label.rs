@@ -175,7 +175,7 @@ fn activate(window: &Window, target: &str, details: PointerDetails) {
         return;
     }
     match activation {
-        Activation::Focus => crate::app::send(Command::Focus { id, prevent_scroll: false }),
+        Activation::Focus => crate::app::send_own(Command::Focus { id, prevent_scroll: false }),
         Activation::Click => {
             if let Some(click) = click {
                 ON_CLICK.call(&click, details);

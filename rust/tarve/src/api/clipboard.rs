@@ -115,6 +115,7 @@ impl AppClipboard {
         fill: impl FnOnce(&mut host::Clipboard) + Send + 'static,
         pick: impl FnOnce(ClipboardAnswer) -> T + Send + 'static,
     ) -> Request<T> {
+        host::install_clipboard();
         self.app().request(
             move |request_id| {
                 let mut command = host::Clipboard {
@@ -230,6 +231,7 @@ impl AppClipboard {
     /// Hears each change of the system clipboard, through this handle's window (as long as it is
     /// open). App thread only.
     pub fn on_change(&self, listener: impl FnMut(&ClipboardChange) + 'static) -> Subscription {
+        host::install_clipboard();
         let app = self.app();
         app.app_thread("clipboard on_change");
         let listener: Shared<dyn FnMut(&ClipboardChange)> = Rc::new(RefCell::new(listener));

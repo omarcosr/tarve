@@ -1042,7 +1042,9 @@ use pin::pin_library;
 pub unsafe extern "C" fn tarve_start(ptr: *const u8, len: u32) -> i32 {
     pin_library();
     // JSON may carry an image anywhere: its values are made without their constructors.
-    crate::image_codecs::install_full();
+    crate::image_codecs::install_host();
+    // And any command: the app may ask for every service.
+    crate::runtime::services::install_all();
     starting();
     guard(|| {
         let bytes = unsafe { input_bytes(ptr, len)? };

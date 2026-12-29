@@ -17,7 +17,7 @@ use crate::view::View;
 use std::borrow::Cow;
 use std::hash::Hash;
 use std::marker::PhantomData;
-use tarve_native::host::Node as NativeNode;
+use tarve_native::host::{Node as NativeNode, SvgSource};
 use tarve_style::theme::ThemeColor;
 
 /// The elements an svg document holds.
@@ -458,7 +458,7 @@ fn finish(dom: &Dom, el: &El, node: &mut NativeNode, _: &mut Style) {
         }
     }
     out.push_str("</svg>");
-    node.extra_mut().svg = out;
+    node.extra_mut().svg = SvgSource::new(out);
 }
 
 /// An svg's kind (`Svg`, `<svg>`).
@@ -765,7 +765,7 @@ mod tests {
     use crate::testing::Headless;
 
     fn svg(app: &mut Headless, id: &str) -> String {
-        app.node(id).expect("the svg node").extra().svg.clone()
+        app.node(id).expect("the svg node").extra().svg.to_string()
     }
 
     const HEAD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" color="#000000" data-tarve-current-color="1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"##;

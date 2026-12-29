@@ -1239,11 +1239,11 @@ fn reveal_fixed_item(count: usize, index: usize, item_height: f64, height: f64, 
 
 /// Screen readers speak `text`.
 fn say(text: String, assertive: bool) {
-    crate::app::send(Command::Announce { text, politeness: assertive.then(|| "assertive".to_string()) });
+    crate::app::send_own(Command::Announce { text, politeness: assertive.then(|| "assertive".to_string()) });
 }
 
 fn focus(id: String) {
-    crate::app::send(Command::Focus { id, prevent_scroll: false });
+    crate::app::send_own(Command::Focus { id, prevent_scroll: false });
 }
 
 /// `key` as a left-to-right grid takes it: right to left, Left and Right swap.

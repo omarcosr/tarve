@@ -6,7 +6,6 @@ import { builtinModules } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
 import type { Plugin } from "esbuild";
 import { nativePath } from "#tarve/runtime";
 import { metadataOverrides, type BuildOptions } from "./build";
@@ -17,6 +16,7 @@ import { hostBuildTarget, targetConfig } from "./targets";
 import { pluginNativeModule, pluginNativesForBuild } from "./plugins-build";
 import type { PackHostConfig } from "./src/pack-host";
 import { runtimeHost } from "./src/host";
+import { cachedEmbeddedGzip, embeddedGzip } from "./txiki-gzip";
 
 export interface TxikiBuildOptions extends BuildOptions {
   /** txiki.js (tjs) used to compile the bundle. Defaults to TARVE_TXIKI, then `tjs` on PATH. */
@@ -37,7 +37,8 @@ const ASSET = /\.(?:png|jpe?g|webp|gif|svg|ico|ttf|otf|woff2?)$/i;
 /** Prefix of the string each unavailable() call site carries; one in the bundle fails the build. */
 const UNAVAILABLE = "tarve-txiki-unavailable:";
 
-export interface EmbeddedFile { name: string; data: Uint8Array; gzip: boolean }
+/** `cache`: the file stays the same from build to build (the native library), so its gzip is kept between builds. */
+export interface EmbeddedFile { name: string; data: Uint8Array; gzip: boolean; cache?: boolean }
 
 function findTxiki(explicit?: string): string {
   const candidate = explicit ?? process.env.TARVE_TXIKI ?? runtimeHost().which("tjs") ?? "tjs";
@@ -125,7 +126,7 @@ export async function buildTxiki(options: TxikiBuildOptions, packHost?: PackHost
     // macOS: the app runs in a Worker (src/main-thread.ts), which loads a file, not the bytecode
     // the executable starts: the bundle goes in as one, which the prelude extracts.
     const files: EmbeddedFile[] = [
-      { name: config.nativeName, data: readFileSync(library), gzip: true },
+      { name: config.nativeName, data: readFileSync(library), gzip: true, cache: true },
       ...mac ? [{ name: TXIKI_WORKER_BUNDLE, data: readFileSync(bundle), gzip: true }] : [],
       ...assets,
     ];
@@ -374,7 +375,7 @@ export function fuse(executable: Uint8Array, files: readonly EmbeddedFile[], pay
   const index: object[] = [];
   let offset = executable.length;
   for (const file of files) {
-    const stored = file.gzip ? gzipSync(file.data, { level: 9 }) : file.data;
+    const stored = !file.gzip ? file.data : file.cache ? cachedEmbeddedGzip(file.data, file.name) : embeddedGzip(file.data, file.name);
     index.push({ name: file.name, offset, length: stored.length, size: file.data.length, sha256: createHash("sha256").update(file.data).digest("hex"), gzip: file.gzip });
     parts.push(stored);
     offset += stored.length;

@@ -377,6 +377,7 @@ fn sync_watch(system: &mut System) {
 }
 
 fn subscribe(topic: Topic, listener: Shared<Listener>) -> Subscription {
+    host::install_system_state();
     let Some((id, last)) = with_state(|state| {
         let system = &mut state.system;
         let id = system
@@ -510,6 +511,7 @@ fn read<T: Send + 'static>(
     topic: &'static str,
     pick: impl FnOnce(Event) -> Result<T, Error> + Send + 'static,
 ) -> Request<T> {
+    host::install_system_state();
     app.request(
         move |request_id| {
             Command::SystemState(host::SystemState {
@@ -564,6 +566,7 @@ fn login(
     enabled: Option<bool>,
     options: StartAtLoginOptions,
 ) -> Result<Request<StartAtLoginResult>, Error> {
+    host::install_start_at_login();
     let id = options.id.unwrap_or_else(default_login_id);
     if id.is_empty() || id.chars().count() > 128 || id.contains(['\\', '/', '\0']) {
         return super::invalid("start_at_login id must be 1-128 characters without slashes");
@@ -765,6 +768,7 @@ methods! { METHODS;
     /// Keeps the system (and with `display` the screen) awake until the hold is released or this
     /// handle's window closes.
     pub fn keep_awake(&self, options: KeepAwakeOptions) -> KeepAwakeHold {
+        host::install_system_state();
         let (request, resolver) = Request::new();
         let (sender, receive) = std::sync::mpsc::channel();
         self.on_app(move |app| {

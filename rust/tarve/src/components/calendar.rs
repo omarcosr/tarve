@@ -533,7 +533,7 @@ impl Cells {
             weeks.push(create(View, move |p| p.control(ControlProps::new("row")).style(WEEK.clone()).children(move || week)));
         }
         if let Some(date) = focus {
-            crate::app::send(Command::Focus { id: format!("{}-day-{date}", self.base.base()), prevent_scroll: false });
+            crate::app::send_own(Command::Focus { id: format!("{}-day-{date}", self.base.base()), prevent_scroll: false });
         }
         (names, create(Column, move |p| p.gap(4).children(move || weeks)))
     }
@@ -602,7 +602,7 @@ impl Cells {
                 if target[..7] != month {
                     change_month(target[..7].to_string());
                 }
-                crate::app::send(Command::Focus { id: format!("{}-day-{target}", base.base()), prevent_scroll: false });
+                crate::app::send_own(Command::Focus { id: format!("{}-day-{target}", base.base()), prevent_scroll: false });
             }
         };
         let id = {

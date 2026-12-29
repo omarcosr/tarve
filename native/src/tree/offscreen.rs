@@ -539,7 +539,7 @@ mod ffi {
         warnings: *mut u8,
         capacity: u32,
     ) -> i32 {
-        crate::image_codecs::install_full();
+        crate::image_codecs::install_host();
         guard(|| {
             let (list, sources) = unsafe {
                 (

@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# The C runtime linked in: the app starts on a PC without the Visual C++ redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]

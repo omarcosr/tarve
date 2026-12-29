@@ -856,6 +856,7 @@ fn global_request(
     state: &mut super::State,
     request: host::GlobalHotkey,
 ) -> Request<host::GlobalHotkeyAnswer> {
+    host::install_global_hotkeys();
     state.request(
         &None,
         move |request_id| {
@@ -969,6 +970,7 @@ methods! { METHODS;
     /// of the icon with that id, updated in place.
     pub fn tray(&self, options: TrayOptions) -> Result<TrayHandle, Error> {
         self.app_thread("tray");
+        host::install_tray();
         let id = options.id.clone().filter(|id| !id.is_empty()).unwrap_or_else(|| DEFAULT_TRAY.into());
         let (owner, known) = with_state(|state| {
             let app_icon = state.options.icon.clone();
@@ -1011,6 +1013,7 @@ methods! { METHODS;
     /// (Android); a click runs `on_click`.
     pub fn notify(&self, options: NotifyOptions) -> Result<NotifyResult, Error> {
         self.app_thread("notify");
+        host::install_notifications();
         if options.title.is_empty() {
             return super::invalid("notify requires a title");
         }
@@ -1127,6 +1130,7 @@ methods! { METHODS;
             }
             state.shell.clicks.retain(|(at, _)| *at != id);
             if cfg!(target_os = "android") {
+                host::install_notifications();
                 crate::app::queue(super::wrap(&window, Command::ScheduleNotification(schedule("cancel", &id))));
             }
         });
@@ -1146,6 +1150,7 @@ methods! { METHODS;
 
     /// The taskbar button's progress, 0–1 (`None` clears it).
     pub fn set_taskbar_progress(&self, progress: Option<f64>, state: TaskbarProgressState) -> Result<TaskbarResult, Error> {
+        host::install_taskbar();
         if progress.is_some_and(|progress| !progress.is_finite()) {
             return super::invalid("set_taskbar_progress takes a number from 0 to 1 or None");
         }
@@ -1158,6 +1163,7 @@ methods! { METHODS;
 
     /// A count on the taskbar button (`None` or 0 clears it).
     pub fn set_badge(&self, count: Option<u32>, description: Option<String>) -> Result<TaskbarResult, Error> {
+        host::install_taskbar();
         if count.is_some_and(|count| count > 0x7fff_ffff) {
             return super::invalid("set_badge takes a whole number of 0 or more, or None");
         }
@@ -1167,6 +1173,7 @@ methods! { METHODS;
 
     /// Flashes the taskbar button (`None` stops it).
     pub fn request_attention(&self, kind: Option<AttentionKind>) -> TaskbarResult {
+        host::install_taskbar();
         self.send(Command::RequestAttention { kind });
         TaskbarResult { supported: taskbar_supported() }
     }
@@ -1178,6 +1185,7 @@ methods! { METHODS;
 
     /// Sets whether the taskbar hides itself and stays on top (`None` keeps each), then reads it.
     pub fn set_taskbar_state(&self, auto_hide: Option<bool>, always_on_top: Option<bool>) -> Request<TaskbarState> {
+        host::install_app_bar();
         self.request(
             move |request_id| Command::TaskbarState { request_id, auto_hide, always_on_top },
             |event| match event {
@@ -1191,6 +1199,7 @@ methods! { METHODS;
 
     /// The taskbar's jump list (Windows); `None` removes it.
     pub fn set_jump_list(&self, list: Option<JumpList>) -> Result<Request<JumpListResult>, Error> {
+        host::install_jump_list();
         let list = list.unwrap_or_default();
         let task = |item: &JumpListTask, at: &str| -> Result<host::JumpListItem, Error> {
             if item.title.is_empty() {
@@ -1241,6 +1250,7 @@ methods! { METHODS;
     /// The window's thumbnail toolbar (Windows; at most 7 buttons with unique ids).
     pub fn set_thumbnail_buttons(&self, buttons: Vec<ThumbnailButton>) -> Result<TaskbarResult, Error> {
         self.app_thread("set_thumbnail_buttons");
+        host::install_taskbar();
         if buttons.len() > 7 {
             return super::invalid("set_thumbnail_buttons takes at most 7 buttons");
         }
@@ -1397,6 +1407,7 @@ methods! { METHODS;
     /// The app's media session in the system's media controls (`None` removes it).
     pub fn system_media(&self, session: Option<SystemMediaSession>) {
         self.app_thread("system_media");
+        host::install_system_media();
         let (session, on_action) = match session {
             Some(session) => (Some(session.session), session.on_action),
             None => (None, None),

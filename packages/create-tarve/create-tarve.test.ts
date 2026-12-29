@@ -253,6 +253,8 @@ describe("template rust", () => {
     for (const name of nativePatches) expect(manifest.patch["crates-io"][name]).toEqual(at(`native/vendor/${name}`));
     expect(manifest.workspace).toEqual({});
     expect(manifest.profile.release).toEqual({ lto: "fat", "codegen-units": 1, strip: true });
+    // Aborting on a panic (a smaller executable, nothing catches a panic) is opt-in.
+    expect(text("Cargo.toml")).toContain('\n# panic = "abort"\n');
     // The workspace's per-package settings are for its own members (tarve-parity), not an app.
     const { package: _members, ...workspaceDev } = (Bun.TOML.parse(readFileSync(join(repo, "rust", "Cargo.toml"), "utf8")) as { profile: { dev: Record<string, unknown> } }).profile.dev;
     expect(manifest.profile.dev).toEqual(workspaceDev);

@@ -8,7 +8,7 @@ import { resolveAppAssociations } from "./associations-config";
 import { resolveDesktopActions } from "./desktop-actions";
 import { resolveAppMetadata } from "./package-metadata";
 import { cargoMetadata, extraVersions, inputKey, parseDepInfo, rustFeatures, rustInputs, rustManifestPath, type CargoPackage } from "./rust-app";
-import { bakedMetadata, crossBuildHint, declaresInstaller, rustOutfile, rustSetupBuild, rustTriple, type RustBuildOptions } from "./rust-build";
+import { bakedMetadata, buildRust, crossBuildHint, declaresInstaller, rustOutfile, rustSetupBuild, rustTriple, type RustBuildOptions } from "./rust-build";
 import type { BuildOptions } from "./build";
 import { packageSetup } from "./setup-build";
 import type { SetupManifest } from "./setup/manifest";
@@ -81,6 +81,8 @@ describe("native features of a Rust app", () => {
   test("reject unknown names, vello-gpu and an app without the tarve crate", () => {
     expect(() => rustFeatures(pkg([]), "markdwn")).toThrow("Unknown native feature for a Rust app: markdwn");
     expect(() => rustFeatures(pkg([]), "vello-gpu")).toThrow("turns it on for Linux by itself");
+    expect(() => rustFeatures(pkg([]), "net,images")).toThrow("--native-features images: a Rust app links the image decoders and the SVG renderer as it uses them");
+    expect(() => rustFeatures(pkg([]), "svg")).toThrow("--native-features svg: a Rust app links");
     expect(() => rustFeatures({ ...pkg([]), dependencies: [] }, undefined)).toThrow("does not depend on the tarve crate");
   });
 });
@@ -250,6 +252,15 @@ describe.skipIf(!hasCargo)("Cargo.toml as the app's metadata", () => {
     expect(declaresInstaller({ ...pkg([]), metadata: { tarve: { name: "Setup Baked" } } })).toBe(false);
     expect(declaresInstaller({ ...pkg([]), metadata: { tarve: { installer: {} } } })).toBe(true);
   }, 60_000);
+
+  test("tarve build compiles with the crate's own release profile: its panic = \"abort\" takes effect, unwinding stays the default", async () => {
+    for (const [name, profile, code] of [["unwinding", "", 4], ["aborting", '[profile.release]\npanic = "abort"\n', 3]] as const) {
+      const dir = crate(name, `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\ntarve = { path = "../tarve" }\n${profile}`);
+      write(join(dir, "src", "main.rs"), 'fn main() { std::process::exit(if cfg!(panic = "abort") { 3 } else { 4 }) }\n');
+      const built = await buildRust({ entrypoint: dir, outfile: join(dir, "dist", `${name}${process.platform === "win32" ? ".exe" : ""}`) });
+      expect(spawnSync(built).status).toBe(code);
+    }
+  }, 180_000);
 });
 
 test("the crates an app's lock builds in more versions than Tarve's tested lock, each version more being more code", () => {

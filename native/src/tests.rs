@@ -6326,7 +6326,7 @@ fn declarative_svg_is_parsed_by_usvg_once_and_reconciled_by_source() {
     let source_b = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" color="#000000" data-tarve-current-color="1" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="8"/></svg>"##;
 
     let mut vector = node("vector", "svg", json!({"width":24,"height":24}), vec![]);
-    vector.extra_mut().svg = source_a.to_string();
+    vector.extra_mut().svg = crate::svg::SvgSource::new(source_a);
     let mut tree = Tree::new(root(vec![vector.clone()]));
     assert_eq!(tree.svg_cache_len(), 1);
     assert!(tree.warnings.is_empty());
@@ -6339,7 +6339,7 @@ fn declarative_svg_is_parsed_by_usvg_once_and_reconciled_by_source() {
         "unchanged SVG source must reuse its parsed usvg tree"
     );
 
-    vector.extra_mut().svg = source_b.to_string();
+    vector.extra_mut().svg = crate::svg::SvgSource::new(source_b);
     tree.update(root(vec![vector]));
     let changed = tree.svg_cache_scene("vector").unwrap();
     assert!(

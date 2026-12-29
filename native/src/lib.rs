@@ -8,7 +8,9 @@
         feature = "syntax",
         feature = "markdown",
         feature = "net",
-        feature = "media"
+        feature = "media",
+        feature = "images",
+        feature = "svg"
     )),
     allow(dead_code, unused_imports, unused_variables)
 )]

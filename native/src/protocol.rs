@@ -118,9 +118,10 @@ pub enum AriaToken {
 }
 
 /// A node's WAI-ARIA role, states, relations and live region (`aria`), and the virtual accessible
-/// nodes of a custom-drawn one: what assistive technology reads, nothing it does.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+/// nodes of a custom-drawn one: what assistive technology reads, nothing it does. Read by `decode`
+/// field by field, each type of value by one reader.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Aria {
     pub role: Option<String>,
     pub label: Option<String>,
@@ -496,7 +497,7 @@ pub struct NodeExtra {
     /// `<surface>`: pictures the UI composes (`TarveFrames`) whatever the renderer, instead of
     /// a swap chain under the UI or GL images.
     pub frames: bool,
-    pub svg: String,
+    pub svg: crate::svg::SvgSource,
     pub canvas: Option<Box<CanvasPayload>>,
     pub value: Option<String>,
     pub placeholder: String,
@@ -591,7 +592,7 @@ static NO_EXTRA: NodeExtra = NodeExtra {
     paused: false,
     report_load: false,
     frames: false,
-    svg: String::new(),
+    svg: crate::svg::SvgSource::EMPTY,
     canvas: None,
     value: None,
     placeholder: String::new(),
@@ -982,172 +983,93 @@ impl Node {
     }
 }
 
-/// A node as JSON has it: what `Node` reads from.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// A node as JSON has it: what `Node` reads from. Read by `decode` as serde's derive would read it,
+/// with `id` and `kind` required and every other field as `decode::absent_node` has it when absent.
 struct NodeJson {
     pub id: String,
     pub kind: String,
-    #[serde(default, deserialize_with = "style_table::node_style")]
+    /// Read by `style_table::node_style`.
     pub style: NodeStyle,
-    #[serde(default)]
     pub children: Vec<Node>,
-    #[serde(default)]
     pub text: String,
-    #[serde(default)]
     pub source: String,
-    #[serde(default)]
     pub language: String,
-    #[serde(default)]
     pub path: String,
-    #[serde(default)]
     pub show_line_numbers: bool,
-    #[serde(default)]
     pub syntax_theme: Value,
-    #[serde(default = "default_true")]
     pub word_diff: bool,
-    #[serde(default)]
     pub collapsed_paths: Vec<String>,
     pub max_lines: Option<usize>,
-    #[serde(default)]
     pub old_text: Option<String>,
-    #[serde(default)]
     pub new_text: Option<String>,
     pub highlight: Option<Box<TextHighlight>>,
-    #[serde(default)]
     pub runs: Option<TextRuns>,
-    #[serde(default)]
     pub src: Src,
     pub image: Option<Box<ImageSource>>,
-    #[serde(default)]
     pub fit: String,
-    #[serde(default)]
     pub paused: bool,
-    #[serde(default)]
     pub report_load: bool,
-    #[serde(default)]
     pub frames: bool,
-    #[serde(default)]
     pub native: bool,
-    #[serde(default)]
-    pub svg: String,
-    #[serde(default)]
+    pub svg: crate::svg::SvgSource,
     pub canvas: Option<Box<CanvasPayload>>,
-    #[serde(default)]
     pub disabled: bool,
     pub value: Option<String>,
-    #[serde(default)]
     pub placeholder: String,
-    #[serde(default = "default_input_type")]
     pub input_type: String,
-    #[serde(default)]
     pub submit_on_enter: bool,
-    #[serde(default)]
     pub read_only: bool,
-    #[serde(default)]
     pub max_length: Option<usize>,
-    #[serde(default)]
     pub seen_edits: Option<u32>,
-    #[serde(default)]
     pub input_mode: Option<text_hints::InputMode>,
-    #[serde(default)]
     pub enter_key_hint: Option<text_hints::EnterKeyHint>,
-    #[serde(default)]
     pub auto_capitalize: Option<text_hints::AutoCapitalize>,
-    #[serde(default)]
     pub auto_correct: Option<bool>,
-    #[serde(default)]
     pub spell_check: Option<bool>,
-    #[serde(default)]
     pub report_selection: bool,
-    #[serde(default)]
     pub report_paste: bool,
-    #[serde(default = "default_scroll_speed")]
     pub scroll_speed: f64,
-    #[serde(default = "default_scroll_orientation")]
     pub scroll_orientation: String,
-    #[serde(default)]
     pub follow_tail: bool,
     pub virtual_list: Option<Box<VirtualListLayout>>,
     pub control: Option<Box<Control>>,
-    #[serde(default)]
     pub modal: bool,
-    #[serde(default)]
     pub portal: bool,
-    #[serde(default)]
     pub dismiss_on_outside: bool,
-    #[serde(default)]
     pub labelled_by: Vec<String>,
-    #[serde(default)]
     pub close_intercept: bool,
-    #[serde(default = "default_true")]
     pub focusable: bool,
-    #[serde(default)]
     pub roving_group: String,
-    #[serde(default)]
     pub drag_region: bool,
-    #[serde(default)]
     pub draggable: bool,
-    #[serde(default)]
     pub drop_target: bool,
-    #[serde(default)]
     pub file_drop_target: bool,
-    #[serde(default)]
     pub report_size: bool,
-    #[serde(default)]
     pub long_press: bool,
-    #[serde(default)]
     pub pinch: bool,
-    #[serde(default)]
     pub report_pointer: bool,
-    #[serde(default)]
     pub pointer_handlers: u8,
-    #[serde(default)]
     pub window_action: String,
-    #[serde(default)]
     pub motion_from: Value,
-    #[serde(default)]
     pub motion_wait: Option<Box<MotionWait>>,
-    #[serde(default)]
     pub data_drop_target: bool,
-    #[serde(default)]
     pub drop_effect: Option<DropEffect>,
-    #[serde(default)]
     pub layout: bool,
-    #[serde(default)]
-    #[cfg_attr(feature = "scene3d-props", serde(deserialize_with = "scene3d::props"))]
+    /// Read by `scene3d::props` with the `scene3d-props` feature.
     pub scene3d: Scene3dJson,
-    #[serde(default)]
     pub keep_focus: bool,
-    #[serde(default)]
     pub focus_target: bool,
-    #[serde(default)]
     pub report_keys: bool,
-    #[serde(default)]
     pub inert: bool,
-    #[serde(default)]
     pub disable_auto_dimming: bool,
-    #[serde(default)]
     pub report_focus_within: bool,
-    #[serde(default)]
     pub report_type_ahead: bool,
-    #[serde(default)]
     pub aria: Option<Box<Aria>>,
-    #[serde(default)]
     pub text_client: Option<Box<text_client::TextClient>>,
 }
 
 fn default_true() -> bool {
     true
-}
-fn default_input_type() -> String {
-    "text".into()
-}
-fn default_scroll_speed() -> f64 {
-    1.0
-}
-fn default_scroll_orientation() -> String {
-    "vertical".into()
 }
 
 /// What a JSON node sent for the fields the node keeps typed, as the reader took it (`Value`).

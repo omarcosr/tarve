@@ -422,6 +422,70 @@ fn dropping_a_file() {
     );
 }
 
+#[test]
+fn a_service_command_whose_slot_is_empty_fails_naming_its_installer() {
+    alone_with(
+        "service_slot_empty",
+        &[(crate::image_codecs::EMPTY_IN_TESTS, "1")],
+    );
+}
+
+#[test]
+#[ignore = "run by a_service_command_whose_slot_is_empty_fails_naming_its_installer: one event loop per process"]
+fn service_slot_empty() {
+    own_desktop();
+    let mut app = Opened::new(json!({}));
+    let ask = |app: &Opened| {
+        let check =
+            br#"{"type":"permissions","action":"check","permissions":["CAMERA"],"requestId":"p"}"#;
+        let command = Command::from_json(check).expect("permissions");
+        app.event_loop
+            .create_proxy()
+            .send_event(command)
+            .expect("event loop");
+    };
+    let refusals = |opened: &Opened| -> Vec<Value> {
+        opened
+            .seen
+            .iter()
+            .filter(|event| {
+                event["type"] == "error"
+                    && event["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("not installed"))
+            })
+            .cloned()
+            .collect()
+    };
+    ask(&app);
+    app.until("the error", |opened| !refusals(opened).is_empty());
+    let errors = refusals(&app);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        errors[0]["message"],
+        "the phone's services: not installed in this app; call tarve::host::install_device(), which tarve's API for them calls"
+    );
+    assert!(
+        !app.seen.iter().any(|event| event["type"] == "permissions"),
+        "nothing answered it"
+    );
+    // What tarve's `check_permissions` calls first.
+    super::services::install_device();
+    ask(&app);
+    app.until("the answer", |opened| {
+        opened
+            .seen
+            .iter()
+            .any(|event| event["type"] == "permissions")
+    });
+    let answer = app.seen.iter().find(|event| event["type"] == "permissions");
+    assert_eq!(
+        answer.unwrap()["results"]["CAMERA"],
+        "granted",
+        "{answer:?}"
+    );
+}
+
 /// The main window's (or, with `window`, another window's) tree: two boxes, the second `color`.
 fn boxes(window: Option<&str>, color: &str) -> Command {
     let root = format!(

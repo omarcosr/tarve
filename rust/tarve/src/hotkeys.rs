@@ -1,7 +1,7 @@
 //! Hotkeys while a component is mounted (hotkeys.ts): `use_hotkey("Ctrl+K", …)` registers the
 //! shortcut with the window, runs the handler on each press, and unregisters when the component's
 //! owner is disposed. While a modal is open a hotkey waits, unless it is `while_modal`.
-use crate::app::{on_event, send};
+use crate::app::{on_event, send_own};
 use crate::event::Event;
 use crate::reactive::on_cleanup;
 use tarve_native::host::Command;
@@ -112,7 +112,7 @@ pub fn normalize_hotkey(shortcut: &str) -> Result<String, String> {
 /// `while_modal`: also while a modal is open. Panics on a shortcut `normalize_hotkey` refuses.
 pub fn use_hotkey(shortcut: &str, while_modal: bool, mut handler: impl FnMut() + 'static) {
     let shortcut = normalize_hotkey(shortcut).unwrap_or_else(|error| panic!("tarve: {error}"));
-    send(Command::Hotkey {
+    send_own(Command::Hotkey {
         shortcut: shortcut.clone(),
         registered: true,
         while_modal,
@@ -128,7 +128,7 @@ pub fn use_hotkey(shortcut: &str, while_modal: bool, mut handler: impl FnMut() +
         }
     });
     on_cleanup(move || {
-        send(Command::Hotkey {
+        send_own(Command::Hotkey {
             shortcut,
             registered: false,
             while_modal,

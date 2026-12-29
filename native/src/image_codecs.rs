@@ -1,12 +1,14 @@
 //! The image codecs (decoders, encoders, animated frames) sit behind two slots, filled by the
 //! values of `crate::image_data` as they are made (and by a host that speaks JSON as it starts),
 //! so an app that never puts image data into the protocol links none of them: the icon slot
-//! decodes PNG and ICO, the full one every format and fills the icon slot too. A decode reads its
-//! slot once; an empty one is a value made past its constructor, which fails the image (and, in
-//! a debug build, panics). Code every app reaches only reads the slots: an installer it called
-//! would link what it installs into every app.
+//! decodes PNG and ICO, the full one every format and fills the icon slot and SVG's
+//! (`crate::svg`) too. A decode reads its slot once; an empty one is a value made past its
+//! constructor, which fails the image (and, in a debug build, panics), or a slot the host's library
+//! was built without (`install_host`), which fails it naming the `--native-features` that keeps it.
+//! Code every app reaches only reads the slots: an installer it called would link what it installs
+//! into every app.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 /// Decodes PNG and ICO icons.
 pub(crate) struct IconCodecs {
@@ -86,13 +88,87 @@ pub fn install_icon() -> IconSlot {
     IconSlot(())
 }
 
-/// Fills both slots.
+/// Fills both slots, and the SVG one (`crate::svg`): an image a value carries may be an SVG.
 pub fn install_full() {
     install_icon();
+    crate::svg::install();
+    fill_full();
+}
+
+fn fill_full() {
     FULL.store(
         std::ptr::from_ref(&FULL_CODECS).cast_mut(),
         Ordering::Release,
     );
+}
+
+/// A slot `tarve build` leaves out of the library of an app that cannot show what it decodes: the
+/// Cargo feature that keeps it, as `--native-features` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Feature {
+    /// The full slot.
+    Images = 1,
+    /// The SVG slot.
+    Svg = 2,
+}
+
+impl Feature {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Images => "images",
+            Self::Svg => "svg",
+        }
+    }
+}
+
+/// The `Feature`s whose slots the host's library left empty (`install_host`), as bits.
+static LEFT_OUT: AtomicU8 = AtomicU8::new(0);
+
+/// What a host that speaks JSON fills before it reads any (`tarve_start`, the canvas entry
+/// points): every slot its library was built with. The icon slot always (window, tray and taskbar
+/// icons), the full and SVG ones with the `images` and `svg` features; a slot left out says so as
+/// it is read. Only `cfg` keeps an installer out: one called at all is linked.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn install_host() {
+    install_icon();
+    #[cfg(feature = "svg")]
+    crate::svg::install();
+    #[cfg(feature = "images")]
+    fill_full();
+    record_left_out(!cfg!(feature = "images"), !cfg!(feature = "svg"));
+}
+
+/// Records which slots the host's library left out (`install_host`).
+fn record_left_out(images: bool, svg: bool) {
+    let bit = |feature: Feature, out: bool| if out { feature as u8 } else { 0 };
+    LEFT_OUT.store(
+        bit(Feature::Images, images) | bit(Feature::Svg, svg),
+        Ordering::Release,
+    );
+}
+
+/// Whether the host's library was built without `feature` (`install_host`).
+pub(crate) fn left_out(feature: Feature) -> bool {
+    LEFT_OUT.load(Ordering::Acquire) & feature as u8 != 0
+}
+
+/// What fails, for `entry`, in a library built without `feature`.
+#[cold]
+fn without(feature: Feature, entry: &str) -> String {
+    format!(
+        "{entry}: this app's native library was built without the \"{}\" feature; {}",
+        feature.name(),
+        built_in(feature)
+    )
+}
+
+/// What builds `feature` into an app's library: only `--native-features auto` leaves it out, on
+/// finding no use of it in the app's source.
+fn built_in(feature: Feature) -> String {
+    format!(
+        "build the app with --native-features all or any explicit list (--native-features auto found no use of {})",
+        feature.name()
+    )
 }
 
 /// Whether the icon slot and the full one are filled.
@@ -104,13 +180,14 @@ pub fn installed() -> (bool, bool) {
     )
 }
 
-/// What a test process sets to keep both slots empty, as a value made past its constructor
-/// finds them; tests fill them otherwise, as most build protocol values from JSON.
+/// What a test process sets to keep every slot (these two, SVG's and the services',
+/// runtime/services.rs) empty, as a value made past its constructor finds them; tests fill them
+/// otherwise, as most build protocol values from JSON.
 #[cfg(test)]
 pub(crate) const EMPTY_IN_TESTS: &str = "TARVE_TEST_EMPTY_IMAGE_CODECS";
 
 #[cfg(any(test, target_arch = "wasm32"))]
-fn fill_unasked(install: fn()) {
+pub(crate) fn fill_unasked(install: fn()) {
     #[cfg(test)]
     if std::env::var_os(EMPTY_IN_TESTS).is_some() {
         return;
@@ -126,12 +203,12 @@ pub(crate) fn icon(entry: &str) -> Result<&'static IconCodecs, String> {
     });
     let codecs = unseen(&ICON).load(Ordering::Acquire);
     // SAFETY: the slot holds null or a pointer to a static.
-    unsafe { codecs.as_ref() }.ok_or_else(|| empty(entry))
+    unsafe { codecs.as_ref() }.ok_or_else(|| empty("image decoders", entry, None))
 }
 
 /// The codecs behind the full slot, for `entry`.
 pub(crate) fn full(entry: &str) -> Result<&'static FullCodecs, String> {
-    filled_full().ok_or_else(|| empty(entry))
+    filled_full().ok_or_else(|| empty("image decoders", entry, Some(Feature::Images)))
 }
 
 /// The full slot's codecs if it is filled: for what the system hands over (a pasted or dropped
@@ -147,13 +224,18 @@ pub(crate) fn filled_full() -> Option<&'static FullCodecs> {
 /// A slot as its readers reach it: through an address the optimizer cannot follow. Seeing that a
 /// slot only ever holds its one table, it would call that table's codecs directly where the slot
 /// is read, linking them into an app that never fills it.
-fn unseen<T>(slot: &'static AtomicPtr<T>) -> &'static AtomicPtr<T> {
+pub(crate) fn unseen<T>(slot: &'static AtomicPtr<T>) -> &'static AtomicPtr<T> {
     std::hint::black_box(slot)
 }
 
+/// A slot read before its constructor filled it: `what` it holds, for `entry`; or one the host's
+/// library was built without (`feature`, `install_host`), which is no mistake of the code.
 #[cold]
-fn empty(entry: &str) -> String {
-    let message = format!("image decoders not registered: {entry}");
+pub(crate) fn empty(what: &str, entry: &str, feature: Option<Feature>) -> String {
+    if let Some(feature) = feature.filter(|&feature| left_out(feature)) {
+        return without(feature, entry);
+    }
+    let message = format!("{what} not registered: {entry}");
     if cfg!(debug_assertions) {
         panic!("{message}");
     }
@@ -163,15 +245,25 @@ fn empty(entry: &str) -> String {
 /// What an app that links only the PNG and ICO decoders does to decode every image format.
 const CURE: &str = "call tarve::host::install_image_codecs(), which links every image decoder";
 
+/// `CURE`, or for a host whose library was built without the decoders, what builds them in.
+fn cure() -> std::borrow::Cow<'static, str> {
+    if left_out(Feature::Images) {
+        built_in(Feature::Images).into()
+    } else {
+        CURE.into()
+    }
+}
+
 /// Decodes an icon: PNG or ICO through the icon slot, which an icon fills; another format only
-/// where the full slot is filled too (an app that shows images, or that installed it: `CURE`).
+/// where the full slot is filled too (an app that shows images, or that installed it: `cure`).
 pub(crate) fn decode_icon(bytes: &[u8], entry: &str) -> Result<image::RgbaImage, String> {
     if is_png_or_ico(bytes) {
         return (icon(entry)?.decode)(bytes);
     }
     let codecs = filled_full().ok_or_else(|| {
         format!(
-            "only PNG and ICO icons decode in an app that shows no image; for JPEG and WebP, {CURE}"
+            "only PNG and ICO icons decode in an app that shows no image; for JPEG and WebP, {}",
+            cure()
         )
     })?;
     (codecs.any_image)(bytes)
@@ -195,7 +287,8 @@ pub(crate) fn save_capture(path: &str, rgba: &[u8], width: u32, height: u32) -> 
         .is_some_and(|extension| extension.eq_ignore_ascii_case("png"));
     if !png {
         return Err(format!(
-            "{path}: an app that shows no image saves captures as .png files; for .webp and .gif, {CURE}"
+            "{path}: an app that shows no image saves captures as .png files; for .webp and .gif, {}",
+            cure()
         ));
     }
     let file = png_file(width, height, rgba).ok_or("the capture could not be encoded as PNG")?;
@@ -309,9 +402,64 @@ mod tests {
         assert!(saved.starts_with(b"RIFF"), "a WebP file");
     }
 
+    /// Runs in the process `a_library_without_images_and_svg_names_the_flag_that_builds_them_in`
+    /// starts with the slots kept empty: what the host of a library built without the `images` and
+    /// `svg` features (`install_host`) does with an icon, an image and an SVG; then what
+    /// `install_host` fills in one built with them, as tests are.
     #[test]
-    fn an_icon_and_a_capture_need_only_the_icon_slot() {
-        let name = "image_codecs::tests::with_the_icon_slot_alone";
+    fn with_images_and_svg_left_out() {
+        if std::env::var_os(EMPTY_IN_TESTS).is_none() {
+            return;
+        }
+        install_icon();
+        record_left_out(true, true);
+        let cure = |name: &str| {
+            format!(
+                "build the app with --native-features all or any explicit list (--native-features auto found no use of {name})"
+            )
+        };
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            decode_icon(&png, "icon").unwrap().into_raw(),
+            [1, 2, 3, 255]
+        );
+        // Read, the empty slots fail as errors that name the flag, not as a debug build's panic.
+        let without = |name: &str| {
+            format!(
+                "this app's native library was built without the \"{name}\" feature; {}",
+                cure(name)
+            )
+        };
+        let error = crate::tree::decode_remote_image(&png).err().unwrap();
+        assert!(error.ends_with(&without("images")), "{error}");
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        let error = crate::tree::decode_remote_image(svg.as_bytes())
+            .err()
+            .unwrap();
+        assert!(error.ends_with(&without("svg")), "{error}");
+        let error = crate::svg::compile(svg).err().unwrap();
+        assert_eq!(error, format!("SVG: {}", without("svg")));
+        let error = decode_icon(b"\xff\xd8\xff\xe0 a JPEG", "icon").unwrap_err();
+        assert!(error.ends_with(&cure("images")), "{error}");
+        let other =
+            std::env::temp_dir().join(format!("tarve-left-out-{}.webp", std::process::id()));
+        let error = save_capture(other.to_str().unwrap(), &[9, 8, 7, 255], 1, 1).unwrap_err();
+        assert!(error.ends_with(&cure("images")), "{error}");
+        assert_eq!(installed(), (true, false));
+        assert!(!crate::svg::installed());
+        // A library built with both features (as tests are) fills every slot.
+        install_host();
+        assert_eq!(installed(), (true, true));
+        assert!(crate::svg::installed());
+        assert!(!left_out(Feature::Images) && !left_out(Feature::Svg));
+        assert!(crate::tree::decode_remote_image(&png).is_ok());
+        assert!(crate::svg::compile(svg).is_ok());
+    }
+
+    fn run_alone(name: &str) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--test-threads", "1"])
             .env(EMPTY_IN_TESTS, "1")
@@ -327,5 +475,15 @@ mod tests {
             stdout.contains("1 passed"),
             "the case did not run: {stdout}"
         );
+    }
+
+    #[test]
+    fn an_icon_and_a_capture_need_only_the_icon_slot() {
+        run_alone("image_codecs::tests::with_the_icon_slot_alone");
+    }
+
+    #[test]
+    fn a_library_without_images_and_svg_names_the_flag_that_builds_them_in() {
+        run_alone("image_codecs::tests::with_images_and_svg_left_out");
     }
 }

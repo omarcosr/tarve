@@ -305,7 +305,15 @@ struct Listeners {
 /// window the running code is in: a component's, or the one whose event its handler handles, as
 /// each TSX window is an app of its own. Focus a node by its `id`, read its layout
 /// (`Command::Layout`), capture it, scripted input (with `AppOptions::debug`). App thread only.
+/// As `command` may be any, an app that calls this links every operating-system service; the
+/// methods of `AppHandle` link only their own.
 pub fn send(command: Command) {
+    tarve_native::host::install_services();
+    send_own(command);
+}
+
+/// `send` for tarve's own commands, which fill the slot of the service they ask for, if any.
+pub(crate) fn send_own(command: Command) {
     let command = match crate::api::current_window() {
         Some(window) if !matches!(command, Command::ToWindow { .. }) => Command::ToWindow {
             window: window.to_string(),

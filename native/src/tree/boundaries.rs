@@ -12,6 +12,28 @@ const MAX_DEFERRED_NODES: usize = 256;
 /// subtrees under it add.
 type Placements = HashMap<Option<NodeKey>, ((f64, f64), BoxRect)>;
 
+/// Taffy's measure of the tree's leaves (`measure_leaf`), counting the calls. Every layout passes
+/// this one type: taffy's layout code is compiled once, not once per caller.
+pub(super) fn leaf_measure<'a>(
+    text: &'a mut TextEngine,
+    nodes: &'a Entries,
+    images: &'a image_cache::ImageCache,
+    videos: &'a HashMap<String, crate::video::VideoFrame>,
+    measure_calls: &'a mut u64,
+) -> impl FnMut(
+    taffy::tree::LayoutInput,
+    taffy::NodeId,
+    Option<&mut NodeKey>,
+    &taffy::Style,
+    &mut taffy::InlineLayout,
+) -> taffy::tree::LayoutOutput
++ 'a {
+    move |inputs, _, context, style, inline| {
+        *measure_calls += 1;
+        measure_leaf(text, nodes, images, videos, inputs, context, style, inline)
+    }
+}
+
 /// Whether any of a box's own lengths is a share of its parent's (a percentage or `calc`).
 fn uses_percentages(style: &taffy::Style) -> bool {
     use taffy::MaybeResolve;
@@ -1002,10 +1024,7 @@ impl Tree {
                 .layout
                 .compute_subtree_layout_with_measure(
                     layout_id,
-                    |inputs, _, context, style, inline| {
-                        *measure_calls += 1;
-                        measure_leaf(text, nodes, images, videos, inputs, context, style, inline)
-                    },
+                    leaf_measure(text, nodes, images, videos, measure_calls),
                 )
                 .map_err(|e| e.to_string())?;
             if !same_size
@@ -2079,10 +2098,10 @@ impl Tree {
         let measure_calls = &mut self.measure_calls;
         let same_size = self
             .layout
-            .compute_subtree_layout_with_measure(layout_id, |inputs, _, context, style, inline| {
-                *measure_calls += 1;
-                measure_leaf(text, nodes, images, videos, inputs, context, style, inline)
-            })
+            .compute_subtree_layout_with_measure(
+                layout_id,
+                leaf_measure(text, nodes, images, videos, measure_calls),
+            )
             .map_err(|e| e.to_string())?;
         if !same_size {
             self.dirty.full = true;

@@ -55,15 +55,22 @@ export interface BuildOptions {
    */
   smol?: boolean;
   /**
-   * Bun's `--trim`: leave the Bun and Node.js APIs the app never calls out of the executable
-   * (about a third smaller). Used when the running Bun supports it; otherwise the build warns
-   * and keeps the full runtime. Node.js and txiki.js have no such setting and ignore it.
+   * Bun's `--trim`, on by default when the running Bun supports it: without `aot` it leaves Bun's
+   * command line (`bun install`, `bun test`, `bun build`, …) out of the executable, about a third
+   * smaller, and every Bun and Node.js API stays. Such an executable ends with exit code 70 when run
+   * as `bun` (BUN_BE_BUN), and on `Bun.build()` or with BUN_INSPECT where a package.json,
+   * tsconfig.json or jsconfig.json is in reach (see `trimBlocker`), so the default stays off for an
+   * app whose code may call `Bun.build()` or names BUN_BE_BUN; `true` trims it anyway. `false` keeps
+   * the whole runtime, as BUN_INSPECT in a project directory and later app packs that call
+   * `Bun.build()` need. With `aot` it stays off unless set (see `aot`). An explicit `true` on a Bun
+   * without it warns. Node.js and txiki.js have no such setting and ignore it.
    */
   trim?: boolean;
   /**
-   * Experimental, Bun's `--aot`: the app compiled to machine code at build time. With `trim`
+   * Experimental, Bun's `--aot`: the app compiled to machine code at build time. With `trim: true`
    * Bun then also drops the JIT and every API it can prove unused (examples/counter: about 66 MB
-   * instead of 100 MB). Needs a Bun with `--aot`; Node.js and txiki.js ignore it.
+   * instead of 100 MB), including APIs only code it cannot see uses (app packs, `eval`).
+   * Needs a Bun with `--aot`; Node.js and txiki.js ignore it.
    */
   aot?: boolean;
   /**
@@ -94,10 +101,74 @@ export function bunBuildSupports(flag: "--trim" | "--aot"): boolean {
   return new RegExp(`^\\s*${flag}\\s`, "m").test(bunBuildHelp);
 }
 
-// Level 12: within 1 MB of level 19 at a fiftieth of the compression time.
+/** Stands for the Bun global in trimBlocker's copy of the app. */
+const BUN_GLOBAL = "__tarveBunGlobal";
+// Bun 1.5.1 ("--trim removed run-time loading of package.json and tsconfig.json"): measured on Windows
+// with console and hidden-console executables, direct or computed access, with and without plugins.
+const BUNDLER = "the app may call Bun.build(), which in a trimmed executable ends with exit code 70 whenever a package.json, tsconfig.json or jsconfig.json is in the working directory, the directory of an entry point or a parent of either";
+const BE_BUN = "the app may start its executable as bun (BUN_BE_BUN), which a trimmed executable always ends with exit code 70";
+
+/**
+ * Why a trimmed (non-aot) executable could fail the app in `code` (the prebundled app), or
+ * undefined. `Bun.build()` there works only away from every package.json, tsconfig.json and
+ * jsconfig.json (none in the working directory, the entry points' directories or their parents),
+ * so building a project's files, which have one beside or above them, fails; running as `bun`
+ * (BUN_BE_BUN) always fails.
+ * esbuild resolves which references are the Bun global or the "bun" module; each counts unless it
+ * is provably not `build`: `typeof`, a test of it, a member or destructured key other than
+ * `build`. A CommonJS `require("bun")` counts whatever it takes. Reaching Bun through a variable
+ * that holds globalThis is not followed (Tarve's own runtime selection does that).
+ */
+export async function trimBlocker(code: string): Promise<string | undefined> {
+  if (code.includes("BUN_BE_BUN")) return BE_BUN;
+  // Each export of the "bun" module reads the global only when the app uses it (tree shaking).
+  const bunModule = [
+    `export default /* @__PURE__ */ (() => ${BUN_GLOBAL})();`,
+    ...Object.keys(Bun).filter(name => /^[A-Za-z_$][\w$]*$/.test(name) && name !== "default")
+      .map(name => `export const ${name} = /* @__PURE__ */ (() => ${BUN_GLOBAL}.${name})();`),
+  ].join("\n");
+  const esbuild = await import("esbuild");
+  const { outputFiles } = await esbuild.build({
+    stdin: { contents: code, loader: "js" },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "node",
+    target: "esnext",
+    logLevel: "silent",
+    define: Object.fromEntries(["Bun", "globalThis.Bun", "global.Bun", "self.Bun", "window.Bun"].map(name => [name, BUN_GLOBAL])),
+    plugins: [{
+      name: "tarve-bun-uses",
+      setup(builder) {
+        builder.onResolve({ filter: /^bun$/ }, () => ({ path: "bun", namespace: "tarve-bun" }));
+        builder.onResolve({ filter: /.*/ }, args => args.kind === "entry-point" ? undefined : { path: args.path, external: true });
+        builder.onLoad({ filter: /.*/, namespace: "tarve-bun" }, () => ({ contents: bunModule, loader: "js" }));
+      },
+    }],
+  });
+  const output = outputFiles[0]!.text;
+  // CommonJS `require("bun")`: esbuild's ESM output calls it through a helper of its own.
+  if (/(?<![\w$.])[A-Za-z_$][\w$]*\(\s*"bun"\s*\)/.test(output)) return BUNDLER;
+  for (const use of output.matchAll(new RegExp(`(?<![\\w$])${BUN_GLOBAL}(?![\\w$])`, "g"))) {
+    const before = output.slice(Math.max(0, use.index - 300), use.index);
+    const after = output.slice(use.index + BUN_GLOBAL.length, use.index + BUN_GLOBAL.length + 80);
+    const member = /^\s*(?:\?\.|\.)\s*([A-Za-z_$][\w$]*)|^\s*(?:\?\.\s*)?\[\s*(["'])([^"'\\]*)\2\s*\]/.exec(after);
+    if (member) {
+      if ((member[1] ?? member[3]) === "build") return BUNDLER;
+      continue;
+    }
+    // typeof Bun, !Bun, Bun ? a : b, Bun && a, if (Bun)
+    if (/\btypeof\s*$|!\s*$/.test(before) || /^\s*(?:\?(?![.?])|&&)/.test(after) || (/\bif\s*\(\s*$/.test(before) && /^\s*\)/.test(after))) continue;
+    // const { file, write: w } = Bun
+    const keys = /\{([^{}]*)\}\s*=\s*$/.exec(before)?.[1]!.split(",").map(entry => /^\s*([A-Za-z_$][\w$]*)\s*(?:[:=]|$)/.exec(entry)?.[1]);
+    if (keys?.every(key => key !== undefined && key !== "build")) continue;
+    return BUNDLER;
+  }
+  return undefined;
+}
+
+// Level 12, trimmed or not: level 19 saves about 0.6 MB but decompresses about 8 ms slower on first launch.
 const NATIVE_ZSTD_LEVEL = 12;
-/** `trim` asks for the smallest executable: level 19 saves another ~0.4 MB in about 4 s. */
-const NATIVE_ZSTD_LEVEL_TRIM = 19;
 
 function resolveNativeLibrary(target: BuildTarget, override?: string): string {
   if (override) {
@@ -179,7 +250,7 @@ export async function build(options: BuildOptions): Promise<string> {
   // macOS: the dylib sits in Contents/Frameworks, signed with the bundle, instead of being
   // extracted at run time (the hardened runtime refuses unsigned libraries).
   const macExecutable = mac ? join(packDirectory, bundleExecutableName(name)) : undefined;
-  if (!mac) writeFileSync(packedLibrary, Bun.zstdCompressSync(libraryBytes, { level: options.trim ? NATIVE_ZSTD_LEVEL_TRIM : NATIVE_ZSTD_LEVEL }));
+  if (!mac) writeFileSync(packedLibrary, Bun.zstdCompressSync(libraryBytes, { level: NATIVE_ZSTD_LEVEL }));
   const runtime: BunPlugin = {
     name: "tarve-native-runtime",
     setup(builder) {
@@ -216,13 +287,23 @@ export async function build(options: BuildOptions): Promise<string> {
       appEntrypoint: entrypoint, directory: packDirectory, define, compileJsx: options.compileJsx, updateBoot: updateBootModules(config.platform),
       boot: mac ? [mainThreadBoot()] : undefined,
     });
-    const trim = options.trim === true && bunBuildSupports("--trim");
     const aot = options.aot === true && bunBuildSupports("--aot");
+    // Without --aot, --trim only leaves out Bun's command line; with it, also the APIs the compiler
+    // sees no use of, which code it cannot see (app packs, eval) may still call.
+    let trim = (options.trim ?? !aot) && bunBuildSupports("--trim");
+    if (trim && options.trim === undefined) {
+      const blocker = await trimBlocker(readFileSync(bundle, "utf8"));
+      if (blocker) {
+        console.log(`Tarve: keeping Bun's whole runtime because ${blocker}; --trim (trim: true) trims it anyway.`);
+        trim = false;
+      }
+    }
     if (options.aot && !aot) console.warn(`Bun ${Bun.version} has no --aot; building without it.`);
     if (options.trim && !trim) console.warn(`Bun ${Bun.version} has no --trim; building with the full runtime.`);
     // Bytecode: Bun skips parsing the bundle at launch, about 8 ms of a small app's first
     // frame (18 → 10 ms to the app's first line). TARVE_BYTECODE=0 builds plain source.
-    const bytecode = process.env.TARVE_BYTECODE !== "0";
+    // --aot compiles the app to machine code instead, and Bun.build throws on both together.
+    const bytecode = !aot && process.env.TARVE_BYTECODE !== "0";
     const compileApp = (withBytecode: boolean) => Bun.build({
       entrypoints: [bundle],
       target: "bun",
@@ -334,10 +415,12 @@ async function withTrimmedNative(options: BuildOptions): Promise<{ options: Buil
     }
   } else {
     required = requested;
-    console.log(`Native features: ${required.length ? required.join(", ") : "core only"}`);
+    console.log(`Native features: ${required.join(", ")}`);
   }
   // TARVE_NATIVE_COMPILE=0: use the prebuilt variants even in a checkout with Cargo.
   if (process.env.TARVE_NATIVE_COMPILE !== "0" && features.canTrimNative(target)) {
+    const out = features.KEPT_UNLESS_AUTO.filter(feature => !required.includes(feature));
+    if (out.length) console.log(`Native library without ${out.join(" and ")}: auto found no use (--native-features all or any explicit list keeps them)`);
     return { options: { ...options, nativeLibrary: await features.buildTrimmedNative(target, required) }, features: required };
   }
   // Trimming is an optimization: any failure here builds with the full library.

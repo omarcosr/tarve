@@ -39,7 +39,7 @@ pub(crate) fn bounded_height(count: usize, row: f64, max: f64, extra: f64) -> f6
 /// Gives node `id` keyboard focus once this turn's changes are sent (render-scope.ts
 /// `requestFocus`).
 pub(crate) fn focus(id: String) {
-    crate::app::send(Command::Focus { id, prevent_scroll: false });
+    crate::app::send_own(Command::Focus { id, prevent_scroll: false });
 }
 
 /// Panics as TSX throws when two items share a value (`assertUniqueValues`).

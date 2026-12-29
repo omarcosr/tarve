@@ -173,8 +173,10 @@ mod pointer;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod primary_selection;
 mod remote_image;
+pub(crate) mod services;
 mod system_drag;
 mod system_requests;
+use services::Service;
 mod viewport;
 use os_window::{
     hide_window, os_cursor_in_client, os_cursor_over_popup, os_cursor_over_window,
@@ -5220,7 +5222,7 @@ impl App {
                 }
             }
             // Parked: nothing to show, and no scene to keep in memory.
-            if !retained_prepared && !self.parked {
+            if crate::renderer::PAINTS_VELLO_SCENE && !retained_prepared && !self.parked {
                 let device_scale = scale * crate::renderer::render_scale(dpi);
                 let size = crate::renderer::scaled_size(physical.width, physical.height, dpi);
                 self.glass = crate::glass::paint_scene(
@@ -5940,11 +5942,17 @@ impl ApplicationHandler<Command> for App {
                                 .push(nonfatal_error(format!("window opacity: {message}")));
                         }
                         self.apply_window_features(&window);
+                        // What the taskbar's commands kept while no window was open shows on this
+                        // one, through the slot they filled.
                         if !self.taskbar.is_default() {
-                            self.apply_taskbar();
+                            let (state, value) = (self.taskbar.progress, Some(self.taskbar.value));
+                            let command = Command::TaskbarProgress { state, value };
+                            self.serve(Service::Taskbar, event_loop, command);
                         }
                         if !self.thumbnail_buttons.is_empty() {
-                            self.apply_thumbnail_buttons();
+                            let buttons = std::mem::take(&mut self.thumbnail_buttons);
+                            let command = Command::ThumbnailButtons { buttons };
+                            self.serve(Service::Taskbar, event_loop, command);
                         }
                         if let Err(error) = self.prepare() {
                             self.handle_render_error(event_loop, error);
@@ -6287,49 +6295,6 @@ impl ApplicationHandler<Command> for App {
                     }
                 }
             }
-            Command::AppBar {
-                edge,
-                size,
-                overlap,
-            } => {
-                if let Some(window) = &self.window
-                    && let Err(message) = crate::window_ext::app_bar(
-                        window,
-                        edge,
-                        size.unwrap_or(48.0),
-                        overlap.unwrap_or(0.0),
-                    )
-                {
-                    self.events.push(error(format!("appBar: {message}")));
-                }
-            }
-            Command::AppBarEvents { enabled } => {
-                if let Some(window) = &self.window {
-                    let events = self.events.clone();
-                    let listener = enabled.then(|| -> crate::window_ext::AppBarListener {
-                        Arc::new(move |event: Event| events.push(event))
-                    });
-                    if let Err(message) = crate::window_ext::app_bar_events(window, listener) {
-                        self.events.push(crate::protocol::nonfatal_error(format!(
-                            "appBarEvents: {message}"
-                        )));
-                    }
-                }
-            }
-            Command::TaskbarState {
-                request_id,
-                auto_hide,
-                always_on_top,
-            } => {
-                let events = self.events.clone();
-                crate::window_ext::taskbar_state(
-                    self.window.as_deref(),
-                    request_id,
-                    auto_hide,
-                    always_on_top,
-                    move |answer| events.push(answer),
-                );
-            }
             Command::WindowLimits {
                 max_width,
                 max_height,
@@ -6414,25 +6379,6 @@ impl ApplicationHandler<Command> for App {
                             .push(error(format!("unknown window action {other}"))),
                     }
                 }
-            }
-            Command::Tray { id, tray } => {
-                let proxy = self.event_proxy.clone();
-                let result = self
-                    .tray
-                    .get_or_insert_with(|| crate::tray::Tray::new(proxy))
-                    .apply(id.as_deref().unwrap_or(crate::tray::DEFAULT_ID), tray);
-                // Ok carries the trayAvailability event (no tray host is a state, not an error).
-                let event = result.unwrap_or_else(|message| Some(error(message)));
-                event.into_iter().for_each(|event| self.events.push(event));
-            }
-            Command::TrayRect { request_id, id } => {
-                let tray = id.as_deref().unwrap_or(crate::tray::DEFAULT_ID);
-                let rect = match &self.tray {
-                    Some(icons) => icons.rect(tray),
-                    None => Err((true, format!("no tray icon \"{tray}\" is shown"))),
-                };
-                self.events
-                    .push(crate::tray::rect_answer(&request_id, tray, rect));
             }
             // Opened outside an input handler (after an await, a timer, a tray click) nothing
             // else updates assistive technology, which is to announce the menu at once.
@@ -6540,13 +6486,6 @@ impl ApplicationHandler<Command> for App {
             #[cfg(target_os = "android")]
             Command::AndroidWake => {}
             Command::DragWake => self.sync_system_drag(),
-            Command::StartDrag {
-                request_id,
-                id,
-                data,
-                drag_image,
-                effects,
-            } => self.start_system_drag(request_id, &id, data, drag_image, &effects),
             Command::Surface {
                 id,
                 action,
@@ -6613,55 +6552,6 @@ impl ApplicationHandler<Command> for App {
                         rgba,
                     }));
             }
-            Command::SystemMedia { session } => {
-                #[cfg(target_os = "windows")]
-                {
-                    if self.system_media.is_none()
-                        && session.is_some()
-                        && let Some(window) = self.window.as_ref()
-                    {
-                        match crate::smtc::SystemMedia::new(window, self.event_proxy.clone()) {
-                            Ok(controls) => self.system_media = Some(controls),
-                            Err(message) => {
-                                self.events.push(error(format!("system media: {message}")))
-                            }
-                        }
-                    }
-                    if let Some(controls) = self.system_media.as_mut()
-                        && let Err(message) = controls.update(session.as_ref())
-                    {
-                        self.events.push(error(format!("system media: {message}")));
-                    }
-                }
-                #[cfg(target_os = "android")]
-                crate::android::media::set_session(session);
-                #[cfg(target_os = "linux")]
-                match session {
-                    Some(session) if session.title.trim().is_empty() => self
-                        .events
-                        .push(error("system media: the title must not be empty")),
-                    Some(session) => {
-                        if self.media_player.is_none() {
-                            match self.start_media_player() {
-                                Ok(player) => self.media_player = Some(player),
-                                Err(message) => {
-                                    self.events.push(error(format!("system media: {message}")))
-                                }
-                            }
-                        }
-                        if let Some(player) = &self.media_player {
-                            player.update(session);
-                        }
-                    }
-                    None => self.media_player = None,
-                }
-                #[cfg(not(any(
-                    target_os = "windows",
-                    target_os = "android",
-                    target_os = "linux"
-                )))]
-                let _ = session;
-            }
             Command::SystemMediaEvent { action, time } => {
                 #[cfg(target_os = "android")]
                 for event in crate::android::media::action(&mut self.media, &action) {
@@ -6673,27 +6563,7 @@ impl ApplicationHandler<Command> for App {
                         time,
                     }));
             }
-            Command::Notify(request) => self.notify(request),
-            Command::ScheduleNotification(request) => self.schedule_notification(request),
-            Command::TaskbarProgress { state, value } => {
-                self.taskbar.set_progress(state, value);
-                self.apply_taskbar();
-            }
-            Command::TaskbarBadge { count, description } => {
-                self.taskbar.set_badge(count, description);
-                self.apply_taskbar();
-            }
-            Command::RequestAttention { kind } => {
-                if let Some(window) = &self.window
-                    && let Err(message) = crate::taskbar::request_attention(window, kind)
-                {
-                    self.events
-                        .push(error(format!("requestAttention: {message}")));
-                }
-            }
             Command::MessageBox(request) => self.message_box(request),
-            Command::JumpList(list) => self.jump_list(list),
-            Command::ThumbnailButtons { buttons } => self.set_thumbnail_buttons(buttons),
             Command::ImagesReady => self.images_ready(),
             #[cfg(target_os = "linux")]
             Command::PrimaryText { id, text } => {
@@ -6705,14 +6575,6 @@ impl ApplicationHandler<Command> for App {
             Command::RichReady => {
                 if self.tree.collect_rich() {
                     self.redraw();
-                }
-            }
-            #[cfg(target_os = "windows")]
-            Command::TrayRecreate => {
-                if let Some(tray) = self.tray.as_mut() {
-                    for event in tray.publish(true) {
-                        self.events.push(event);
-                    }
                 }
             }
             Command::TrayEdit { action } => self.run_menu_edit(action),
@@ -7097,104 +6959,74 @@ impl ApplicationHandler<Command> for App {
                         }));
                 }
             }
-            Command::WebSignIn(request) => self.web_sign_in(request),
-            Command::Permissions(request) => self.permissions(request),
-            Command::Share(request) => self.share(request),
-            Command::Location(request) => self.location(request),
-            Command::Speech(request) => self.speech(request),
-            Command::Authenticate(request) => self.authenticate(request),
-            Command::KeepAlive(request) => self.events.push(crate::device::keep_alive(&request)),
-            Command::SecureStore(request) => {
-                crate::device::secure_store_request(request, self.events.clone())
+            // The operating-system services, each through its slot (`services`).
+            command @ (Command::Tray { .. } | Command::TrayRect { .. }) => {
+                self.serve(Service::Tray, event_loop, command);
             }
-            Command::Clipboard(request) => self.clipboard_request(request),
-            Command::ClipboardWatch { watching } => self.watch_clipboard(watching),
-            Command::GlobalHotkey(request) => {
-                let events = self.events.clone();
-                let app_id = self
-                    .document
-                    .app_identity
-                    .as_ref()
-                    .map(|identity| identity.id.clone());
-                self.global_hotkeys
-                    .get_or_insert_with(|| {
-                        crate::global_hotkeys::GlobalHotkeys::new(
-                            Arc::new(move |event| events.push(event)),
-                            app_id,
-                        )
-                    })
-                    .request(request);
+            #[cfg(target_os = "windows")]
+            command @ Command::TrayRecreate => self.serve(Service::Tray, event_loop, command),
+            command @ (Command::Notify(_) | Command::ScheduleNotification(_)) => {
+                self.serve(Service::Notifications, event_loop, command);
             }
-            Command::StartAtLogin(request) => {
-                crate::system_state::start_at_login(request, &self.events)
+            command @ Command::SystemMedia { .. } => {
+                self.serve(Service::SystemMedia, event_loop, command);
             }
-            Command::KeepAwake(request) => self.system.keep_awake(request, &self.events),
-            Command::SystemWatch { topics } => {
-                // Linux follows the monitors on a thread of its own, which wakes the loop.
-                #[cfg(target_os = "linux")]
-                let (wake, wayland): (crate::system_state::Wake, _) = {
-                    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-                    let proxy = std::sync::Mutex::new(self.event_proxy.clone());
-                    let wake = move || {
-                        if let Ok(proxy) = proxy.lock() {
-                            let _ = proxy.send_event(Command::ScreensChanged);
-                        }
-                    };
-                    let wayland = match event_loop.display_handle().map(|handle| handle.as_raw()) {
-                        Ok(RawDisplayHandle::Wayland(handle)) => {
-                            Some(crate::system_state::WaylandDisplay(handle.display))
-                        }
-                        _ => None,
-                    };
-                    (Arc::new(wake), wayland)
-                };
-                #[cfg(not(target_os = "linux"))]
-                let (wake, wayland): (crate::system_state::Wake, _) = (Arc::new(|| {}), None);
-                self.system.watch(&topics, &self.events, &wake, wayland);
+            command @ (Command::TaskbarProgress { .. }
+            | Command::TaskbarBadge { .. }
+            | Command::RequestAttention { .. }
+            | Command::ThumbnailButtons { .. }) => {
+                self.serve(Service::Taskbar, event_loop, command);
             }
-            Command::SystemState(request) => self.system.state(request, &self.events),
-            Command::ShowInFolder(request) => {
-                crate::files::show_in_folder(request, self.events.clone())
+            command @ Command::JumpList(_) => self.serve(Service::JumpList, event_loop, command),
+            command @ Command::FileDialog(_) => {
+                self.serve(Service::FileDialog, event_loop, command);
             }
-            Command::MoveToTrash(request) => {
-                crate::files::move_to_trash(request, self.events.clone())
+            command @ (Command::AppBar { .. }
+            | Command::AppBarEvents { .. }
+            | Command::TaskbarState { .. }) => {
+                self.serve(Service::AppBar, event_loop, command);
             }
-            Command::FileIcon(request) => crate::files::file_icon(request, self.events.clone()),
-            Command::StandardDirectories { request_id } => {
-                crate::files::standard_directories(request_id, self.events.clone())
+            command @ Command::StartDrag { .. } => {
+                self.serve(Service::DragOut, event_loop, command);
             }
-            Command::Vibrate(request) => self.events.push(crate::device::vibrate(&request)),
-            Command::HapticFeedback(request) => {
-                self.events.push(crate::device::haptic_feedback(&request));
+            command @ (Command::Clipboard(_) | Command::ClipboardWatch { .. }) => {
+                self.serve(Service::Clipboard, event_loop, command);
             }
-            Command::Orientation(request) => {
-                self.events.push(crate::device::orientation(&request));
+            command @ Command::GlobalHotkey(_) => {
+                self.serve(Service::GlobalHotkeys, event_loop, command);
             }
-            Command::SystemBars(request) => self.system_bars(&request),
-            Command::PickMedia(request) => crate::device::pick_media(request, self.events.clone()),
-            Command::ReadContent(request) => {
-                // A document can be a video of hundreds of MB: frames and input go on meanwhile.
-                let events = self.events.clone();
-                let id = request.request_id.clone();
-                let read = std::thread::Builder::new()
-                    .name("tarve-read-content".into())
-                    .spawn(move || events.push(crate::device::read_content(&request)));
-                if let Err(error) = read {
-                    self.events.push(crate::event::Event::ReadContent(
-                        crate::event::BytesAnswer {
-                            data: None,
-                            error: Some(format!("could not start reading: {error}")),
-                            request_id: id,
-                            supported: true,
-                        },
-                    ));
-                }
+            command @ (Command::SystemWatch { .. }
+            | Command::SystemState(_)
+            | Command::KeepAwake(_)) => {
+                self.serve(Service::SystemState, event_loop, command);
             }
-            Command::FileDialog(crate::protocol::requests::FileDialog {
-                mode,
-                options,
-                request_id,
-            }) => self.file_dialog(request_id, &mode, options),
+            command @ Command::StartAtLogin(_) => {
+                self.serve(Service::StartAtLogin, event_loop, command);
+            }
+            command @ (Command::ShowInFolder(_)
+            | Command::MoveToTrash(_)
+            | Command::FileIcon(_)
+            | Command::StandardDirectories { .. }) => {
+                self.serve(Service::Files, event_loop, command);
+            }
+            command @ Command::Share(_) => self.serve(Service::Share, event_loop, command),
+            command @ Command::Location(_) => self.serve(Service::Location, event_loop, command),
+            command @ Command::Authenticate(_) => {
+                self.serve(Service::Authenticate, event_loop, command);
+            }
+            command @ Command::SecureStore(_) => {
+                self.serve(Service::SecureStore, event_loop, command);
+            }
+            command @ (Command::KeepAlive(_)
+            | Command::Speech(_)
+            | Command::Vibrate(_)
+            | Command::HapticFeedback(_)
+            | Command::Orientation(_)
+            | Command::SystemBars(_)
+            | Command::PickMedia(_)
+            | Command::ReadContent(_)
+            | Command::WebSignIn(_)
+            | Command::Permissions(_)) => self.serve(Service::Device, event_loop, command),
             Command::Input {
                 action,
                 x,

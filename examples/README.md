@@ -39,6 +39,7 @@ bun run editor-minimal
 The examples cover:
 
 - `counter`: a minimal native app plus global hotkeys, file/folder dialogs, save dialogs, and cancellable `Window.onCloseRequest`.
+- `rust-counter`: a pure Rust app on the `tarve` crate, no JavaScript. It needs only Rust, and neither the steps above nor Bun: `cd rust-counter`, then `cargo run`.
 - `basic`: core layout, text, buttons, images, scrolling, and common controls.
 - `components`: the broader component set, including `TreeView` and `DataGrid`.
 - `forms`: input and form controls, including native undo/redo, editor submit handling, and rich file/image clipboard paste payloads.

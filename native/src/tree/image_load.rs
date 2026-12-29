@@ -117,13 +117,13 @@ pub(super) fn render_svg(
     };
     let width = ((intrinsic.width() as f32 * scale).round() as u32).max(1);
     let height = ((intrinsic.height() as f32 * scale).round() as u32).max(1);
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
-        .ok_or_else(|| format!("SVG raster target is too large: {width}x{height}"))?;
-    resvg::render(
+    let pixels = crate::svg::render(
         tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-    let image = rgba_image_data(width, height, pixmap.take(), true)?;
+        width,
+        height,
+        resvg::usvg::Transform::from_scale(scale, scale),
+    )?
+    .ok_or_else(|| format!("SVG raster target is too large: {width}x{height}"))?;
+    let image = rgba_image_data(width, height, pixels, true)?;
     Ok((image, scene.varies().then_some(scene)))
 }

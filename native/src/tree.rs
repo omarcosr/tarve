@@ -6911,10 +6911,7 @@ impl Tree {
                     width: AvailableSpace::Definite(width),
                     height: AvailableSpace::Definite(height),
                 },
-                |inputs, _, context, style, inline| {
-                    *measure_calls += 1;
-                    measure_leaf(text, nodes, images, videos, inputs, context, style, inline)
-                },
+                boundaries::leaf_measure(text, nodes, images, videos, measure_calls),
             )
             .map_err(|e| e.to_string())
     }

@@ -76,10 +76,11 @@ function usage(target?: BuildTarget): string {
     `  --outfile ${output}              build, pack: output path`,
     "  --compile-jsx                   build: compile JSX into reusable templates (needs typescript 7)",
     "  --smol                          smaller JS heap, collected more often (bun, node)",
-    "  --trim                          build (bun): leave unused Bun/Node.js APIs out of the executable, when Bun supports it",
+    "  --no-trim                       build (bun): keep Bun's whole runtime; by default its command line is left out (--trim),",
+    "                                  when Bun supports it and the app cannot call Bun.build(); --no-trim also for BUN_INSPECT in a project directory",
     "  --aot                           build (bun, experimental): compile the app to machine code; with --trim also drops the JIT",
-    "  --native-features auto|all|core|<list> build: native subsystems (vello-gpu, syntax, markdown, net, media); auto = what the app uses, core = none",
-    "                                  a Rust crate (build, run, dev): syntax, markdown, net, media, scene3d on top of its Cargo.toml's tarve features",
+    "  --native-features auto|all|core|<list> build: native subsystems (vello-gpu, syntax, markdown, net, media, scene3d); auto = what the app uses, core = none; images and svg (image decoders, SVG renderer) stay in unless auto finds no use",
+    "                                  a Rust crate (build, run, dev): syntax, markdown, net, media, scene3d on top of its Cargo.toml's tarve features (images and svg link as it uses them)",
     "  --name App, --version 1.0.0     app metadata (executable, window, app identity)",
     "  --icon icon.png                 app icon: .png (square, 256 px+) or .ico",
     "  --app-id Acme.App               Windows AppUserModelID / Linux app id",
@@ -151,6 +152,7 @@ async function main(): Promise<number> {
   const { values, positionals: words, tokens } = parseArgs({
     args: process.argv.slice(2),
     allowPositionals: true,
+    allowNegative: true,
     tokens: true,
     options: {
       outfile: { type: "string" }, name: { type: "string" }, version: { type: "string" },
@@ -425,6 +427,8 @@ async function packageCommand(input: string | undefined, count: number, values: 
   const { parseFileTypeFlag } = await import("./associations-config");
   const list = (key: string) => Array.isArray(values[key]) ? values[key] as string[] : [];
   const string = (key: string) => typeof values[key] === "string" ? values[key] as string : undefined;
+  // --trim true, --no-trim false, neither undefined (the default).
+  const trim = typeof values.trim === "boolean" ? values.trim : undefined;
   const formats = parsePackageFormats(string("format"));
   const metadata = {
     name: string("name"), version: string("version"), description: string("description"), publisher: string("publisher"),
@@ -466,8 +470,8 @@ async function packageCommand(input: string | undefined, count: number, values: 
       const { packageSetup } = await import("./setup-build");
       print(await packageSetup({
         ...common, runtime: rustSetup && string("runtime") === undefined ? undefined : runtime, targetExecutable: string("target-executable"), nativeFeatures: string("native-features"),
-        // The installer is trimmed by default; --trim also trims the app above.
-        smol: values.smol === true, trim: values.trim === true ? true : undefined,
+        // The installer is trimmed by default, as the app above; --no-trim keeps both whole.
+        smol: values.smol === true, trim,
       }));
     }
     if (rustSetup) packagePlain();
@@ -493,7 +497,7 @@ async function packageCommand(input: string | undefined, count: number, values: 
         ? await (await import("./rust-build")).buildRust({ entrypoint: input, outfile, ...metadata, target, nativeFeatures: string("native-features") })
         : await build({
           entrypoint: input, outfile, ...metadata, target, runtime,
-          compileJsx: values["compile-jsx"] === true, smol: values.smol === true, trim: values.trim === true, aot: values.aot === true,
+          compileJsx: values["compile-jsx"] === true, smol: values.smol === true, trim, aot: values.aot === true,
           targetExecutable: string("target-executable"), nativeFeatures: string("native-features"),
           macos: { minimumSystemVersion: string("macos-minimum-version") },
         });

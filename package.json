@@ -274,6 +274,7 @@
   "dependencies": {
     "@tarve/android-runtime": "0.17.3",
     "esbuild": "0.28.2",
+    "libdeflate-wasm": "1.0.0",
     "resedit": "3.1.1"
   }
 }

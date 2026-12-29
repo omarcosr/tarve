@@ -8,7 +8,7 @@ use crate::elements::{CONTROL, ControlProps, ElementProps, tag};
 use crate::props::{IntoProp, Prop};
 use crate::style::{Style, StyleKey};
 use crate::surface::props;
-use tarve_native::host::Node as NativeNode;
+use tarve_native::host::{Node as NativeNode, SvgSource};
 use tarve_style::theme::ThemeColor;
 
 /// What a Spinner's builder holds beside its element.
@@ -34,7 +34,7 @@ fn look(el: &El) -> Style {
 }
 
 fn finish(_: &Dom, _: &El, node: &mut NativeNode, _: &mut Style) {
-    node.extra_mut().svg = SVG.to_string();
+    node.extra_mut().svg = SvgSource::new(SVG);
 }
 
 tag!(

@@ -1,15 +1,23 @@
-//! The image codecs are the app's only once it puts image data into the protocol: a counter fills
-//! neither slot, and each way image data goes in fills the one it needs (tarve_native
-//! `image_codecs`). Each case runs in a process of its own, as the slots are the process's.
+//! The image codecs and the SVG parser are the app's only once it puts image data or an SVG into
+//! the protocol: a counter fills no slot, and each way image data or an SVG goes in fills the ones
+//! it needs (tarve_native `image_codecs`, `svg`). Each case runs in a process of its own, as the
+//! slots are the process's.
 use super::Counter;
 use crate::prelude::*;
 use crate::testing::Headless;
 use std::sync::Arc;
-use tarve_native::host::{self, IconImage, Payload, SystemImage, image_codecs_installed};
+use tarve_native::host::{
+    self, IconImage, Payload, SystemImage, image_codecs_installed, svg_installed,
+};
 
-const NONE: (bool, bool) = (false, false);
-const ICON: (bool, bool) = (true, false);
-const FULL: (bool, bool) = (true, true);
+/// The icon slot, the full one, SVG's.
+type Slots = (bool, bool, bool);
+
+const NONE: Slots = (false, false, false);
+const ICON: Slots = (true, false, false);
+const SVG: Slots = (false, false, true);
+/// An image may be an SVG.
+const FULL: Slots = (true, true, true);
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
 
@@ -17,8 +25,13 @@ fn rgba() -> Arc<[u8]> {
     Arc::from(&[0u8, 0, 0, 255][..])
 }
 
+fn slots() -> Slots {
+    let (icon, full) = image_codecs_installed();
+    (icon, full, svg_installed())
+}
+
 /// The case named `name`: what it does, and the slots filled after.
-fn run(name: &str) -> (bool, bool) {
+fn run(name: &str) -> Slots {
     match name {
         "counter" => drop(Headless::new(Counter, None)),
         "img path" => drop(Headless::new(|| view! { <img id="a" src="a.png" /> }, None)),
@@ -61,12 +74,21 @@ fn run(name: &str) -> (bool, bool) {
         "canvas path" => drop(host::CanvasImageSource::Path {
             path: host::Src::new("a.png"),
         }),
+        "svg element" => drop(Headless::new(
+            || view! { <svg id="a"><path d="M0 0 L4 4" /></svg> },
+            None,
+        )),
+        "icon component" => drop(Headless::new(
+            || view! { <Icon id="a" name="check" /> },
+            None,
+        )),
+        "spinner" => drop(Headless::new(|| view! { <Spinner id="a" /> }, None)),
         other => panic!("no case {other}"),
     }
-    image_codecs_installed()
+    slots()
 }
 
-const CASES: &[(&str, (bool, bool))] = &[
+const CASES: &[(&str, Slots)] = &[
     ("counter", NONE),
     ("img path", FULL),
     ("image bytes", FULL),
@@ -78,6 +100,9 @@ const CASES: &[(&str, (bool, bool))] = &[
     ("icon pixels", NONE),
     ("image for the system", FULL),
     ("canvas path", FULL),
+    ("svg element", SVG),
+    ("icon component", SVG),
+    ("spinner", SVG),
 ];
 
 /// Runs in the process `each_way_in_fills_the_slots_it_needs` starts for one case.
@@ -86,17 +111,17 @@ fn one_case() {
     let Ok(name) = std::env::var("TARVE_CODECS_CASE") else {
         return;
     };
-    assert_eq!(
-        image_codecs_installed(),
-        NONE,
-        "{name}: filled before it ran"
-    );
+    assert_eq!(slots(), NONE, "{name}: filled before it ran");
     let expected = CASES
         .iter()
         .find(|(case, _)| *case == name)
         .expect("a case")
         .1;
-    assert_eq!(run(&name), expected, "{name}: (icon slot, full slot)");
+    assert_eq!(
+        run(&name),
+        expected,
+        "{name}: (icon slot, full slot, SVG slot)"
+    );
 }
 
 #[test]

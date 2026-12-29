@@ -122,7 +122,7 @@ mod tests {
             )
         };
         let node = app.node("art").unwrap();
-        assert!(node.extra().svg.ends_with(&format!("{body}{}", text("A&amp;B&lt;"))), "{}", node.extra().svg);
+        assert!(node.extra().svg.ends_with(&format!("{body}{}", text("A&amp;B&lt;"))), "{}", &*node.extra().svg);
         assert_eq!(node.style.to_json().get("textDirection").and_then(|value| value.as_str()), Some("rtl"));
         label.set("Hi".into());
         app.advance(std::time::Duration::ZERO);

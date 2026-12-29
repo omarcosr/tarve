@@ -567,6 +567,7 @@ async fn store(
     let alias = alias.to_string();
     let file =
         cfg!(target_os = "linux").then(|| sealed_path(&alias).to_string_lossy().into_owned());
+    host::install_secure_store();
     let answer = with_state(move |state| {
         state.request(
             &None,
@@ -841,6 +842,7 @@ fn unique_id(prefix: &str) -> String {
 methods! { METHODS;
     /// Opens the system's share sheet; completes once it is shown.
     pub fn share(&self, options: ShareOptions) -> Result<Request<DeviceResult>, Error> {
+        host::install_share();
         if options.text.is_none() && options.url.is_none() && options.files.is_empty() {
             return super::invalid("share needs text, a url or files");
         }
@@ -860,6 +862,7 @@ methods! { METHODS;
 
     /// One position fix (Android asks for the location permission first).
     pub fn get_current_position(&self, options: PositionOptions) -> Result<Request<PositionResult>, Error> {
+        host::install_location();
         let timeout_ms = finite_ms(options.timeout_ms, "timeout_ms")?.unwrap_or(30_000.0);
         let maximum_age_ms = finite_ms(options.maximum_age_ms, "maximum_age_ms")?.unwrap_or(0.0);
         Ok(on_app_thread(self, move |app| async move {
@@ -887,6 +890,7 @@ methods! { METHODS;
     /// only.
     pub fn watch_position(&self, callback: impl Fn(&PositionResult) + 'static, high_accuracy: bool) -> Subscription {
         self.app_thread("watch_position");
+        host::install_location();
         let id = unique_id("watch");
         let callback: Watch = Rc::new(callback);
         with_state(|state| state.device.watches.insert(id.clone(), callback.clone()));
@@ -915,6 +919,7 @@ methods! { METHODS;
 
     /// The biometric check (Windows Hello, Android's prompt) with `reason` as its message.
     pub fn authenticate(&self, reason: &str) -> Result<Request<AuthenticateResult>, Error> {
+        host::install_authenticate();
         if reason.trim().is_empty() {
             return super::invalid("authenticate needs a reason");
         }
@@ -931,6 +936,7 @@ methods! { METHODS;
     /// Dictation (Android asks for the microphone first). App thread only.
     pub fn recognize_speech(&self, options: SpeechOptions) -> Result<SpeechSession, Error> {
         self.app_thread("recognize_speech");
+        host::install_device();
         if options.language.as_ref().is_some_and(|language| language.trim().is_empty()) {
             return super::invalid("recognize_speech language must be a BCP 47 tag");
         }
@@ -969,6 +975,7 @@ methods! { METHODS;
 
     /// Holds the app running in the background (Android); `release` lets it go.
     pub fn keep_alive(&self, options: KeepAliveOptions) -> KeepAlive {
+        host::install_device();
         let (request, resolver) = Request::new();
         let (sender, receive) = std::sync::mpsc::channel();
         self.on_app(move |app| {
@@ -994,6 +1001,7 @@ methods! { METHODS;
 
     /// Vibrates `pattern` (ms on, off, on, ...).
     pub fn vibrate(&self, pattern: &[f64]) -> Result<Request<DeviceResult>, Error> {
+        host::install_device();
         if pattern.iter().any(|ms| !ms.is_finite() || *ms < 0.0) {
             return super::invalid("vibrate pattern must be milliseconds >= 0");
         }
@@ -1002,6 +1010,7 @@ methods! { METHODS;
     }
 
     pub fn haptic_feedback(&self, feedback: HapticFeedback) -> Request<HapticFeedbackResult> {
+        host::install_device();
         self.request(
             move |request_id| Command::HapticFeedback(host::HapticFeedback { request_id, feedback: feedback.name().into() }),
             |event| match event {
@@ -1012,14 +1021,17 @@ methods! { METHODS;
     }
 
     pub fn lock_orientation(&self, lock: OrientationLock) -> Request<DeviceResult> {
+        host::install_device();
         self.request(move |request_id| Command::Orientation(host::Orientation { request_id, lock: Some(lock.name().into()) }), request_answer("lock_orientation"))
     }
 
     pub fn unlock_orientation(&self) -> Request<DeviceResult> {
+        host::install_device();
         self.request(|request_id| Command::Orientation(host::Orientation { request_id, lock: None }), request_answer("unlock_orientation"))
     }
 
     pub fn set_system_bars(&self, options: SystemBarsOptions) -> Request<DeviceResult> {
+        host::install_device();
         self.request(
             move |request_id| {
                 Command::SystemBars(host::SystemBars {
@@ -1037,6 +1049,7 @@ methods! { METHODS;
 
     /// The system's photo picker.
     pub fn pick_media(&self, options: PickMediaOptions) -> Result<Request<PickMediaResult>, Error> {
+        host::install_device();
         let valid_mime = |mime: &str| {
             mime.split_once('/').is_some_and(|(kind, sub)| {
                 matches!(kind, "image" | "video") && !sub.is_empty() && sub.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '+' | '*' | '-'))
@@ -1061,6 +1074,7 @@ methods! { METHODS;
 
     /// A `content://` URI's bytes (Android).
     pub fn read_content(&self, uri: &str) -> Result<Request<ReadContentResult>, Error> {
+        host::install_device();
         if !uri.starts_with("content://") {
             return super::invalid("read_content needs a content:// URI");
         }

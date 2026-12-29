@@ -1,14 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { release, tmpdir, totalmem, type } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { bundleAndroidJs } from "./android-bundle";
 import { nativePath } from "./src/bridge/runtime";
 import { hostBuildTarget, targetConfig } from "./targets";
 import { NODE_SHIMS, assertAvailable, bundleQuickJs, fuse, txikiPayload } from "./txiki-build";
+import { cachedEmbeddedGzip, embeddedGzip } from "./txiki-gzip";
 import { Buffer as ShimBuffer } from "./txiki/shims/buffer";
 import { withWindowsEncodings } from "./txiki/text-decoder";
 import { utf16leResults } from "./txiki-utf16le-cases";
@@ -64,6 +65,171 @@ describe("txiki.js executable layout", () => {
     }
     expect(index[0]!.length).toBeLessThan(library.length);
   });
+});
+
+/** Text and code the way a library holds them: enough for the encoders to differ. */
+const sample = (salt = "") => new TextEncoder().encode(salt + ["txiki-build.ts", "build.ts", "txiki/prelude.ts"].map(file => readFileSync(join(import.meta.dirname, file), "utf8")).join("\n"));
+const same = (a: Uint8Array, b: Uint8Array) => Buffer.compare(a, b) === 0;
+
+/** Runs `call` on `input` under `runtime` from txiki-gzip.ts bundled into `directory`: what it wrote and printed. */
+async function gzipUnder(runtime: string[], directory: string, input: Uint8Array, call: "embeddedGzip" | "cachedEmbeddedGzip" = "embeddedGzip"): Promise<{ output?: Uint8Array; stderr: string }> {
+  if (!existsSync(join(directory, "txiki-gzip.mjs"))) {
+    const built = await Bun.build({ entrypoints: [join(import.meta.dirname, "txiki-gzip.ts")], outdir: directory, naming: "txiki-gzip.mjs", target: "node" });
+    if (!built.success) throw new AggregateError(built.logs, "txiki-gzip.ts did not bundle");
+    writeFileSync(join(directory, "input"), input);
+    writeFileSync(join(directory, "run.mjs"), `import { readFileSync, writeFileSync } from "node:fs";\nimport * as gzip from "./txiki-gzip.mjs";\nwriteFileSync(process.argv[2], gzip[process.argv[3]](readFileSync(${JSON.stringify(join(directory, "input"))}), "tarve_native.dll"));\n`);
+  }
+  const output = join(directory, `output-${runtime.length}-${call}-${Date.now()}`);
+  const child = Bun.spawn([...runtime, join(directory, "run.mjs"), output, call], { stdout: "ignore", stderr: "pipe" });
+  const [stderr] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+  return { output: existsSync(output) ? readFileSync(output) : undefined, stderr };
+}
+
+/** `run` with the build cache in a folder of its own and TARVE_TXIKI_FAST_GZIP unset, given the cache entries' paths. */
+async function isolated(run: (entries: () => string[]) => void | Promise<void>): Promise<void> {
+  const cache = mkdtempSync(join(tmpdir(), "tarve-gzip-cache-"));
+  const previous = { cache: process.env.TARVE_CACHE_DIR, fast: process.env.TARVE_TXIKI_FAST_GZIP };
+  process.env.TARVE_CACHE_DIR = cache;
+  delete process.env.TARVE_TXIKI_FAST_GZIP;
+  try {
+    await run(() => (readdirSync(cache, { recursive: true }) as string[]).map(entry => join(cache, entry)).filter(entry => /\.(?:gz|tmp)$/.test(entry)));
+  } finally {
+    for (const [name, value] of [["TARVE_CACHE_DIR", previous.cache], ["TARVE_TXIKI_FAST_GZIP", previous.fast]] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(cache, { recursive: true, force: true });
+  }
+}
+
+describe("txiki.js embedded gzip", () => {
+  test("is plain gzip, smaller than node:zlib's level 9", () => isolated(() => {
+    const data = sample();
+    const stored = embeddedGzip(data);
+    expect(same(gunzipSync(stored), data)).toBe(true);
+    expect(stored.length).toBeLessThan(gzipSync(data, { level: 9 }).length);
+  }));
+
+  test.skipIf(!node)("is the same bytes when the build runs under Node.js as under Bun", () => isolated(async () => {
+    // In the checkout, where libdeflate-wasm resolves from node_modules as it does beside an installed @tarve/core.
+    const work = join(resolve(import.meta.dirname, "../.."), "work");
+    mkdirSync(work, { recursive: true });
+    const directory = mkdtempSync(join(work, "txiki-gzip-"));
+    try {
+      const data = sample();
+      const [underNode, underBun] = [await gzipUnder([node!], directory, data), await gzipUnder([process.execPath], directory, data)];
+      expect({ node: underNode.stderr, bun: underBun.stderr }).toEqual({ node: "", bun: "" });
+      expect(same(underNode.output!, embeddedGzip(data))).toBe(true);
+      expect(same(underBun.output!, embeddedGzip(data))).toBe(true);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }));
+
+  test("falls back to node:zlib's level 9, and says so, when libdeflate-wasm cannot load", () => isolated(async () => {
+    // Outside the checkout: no node_modules holds libdeflate-wasm.
+    const directory = mkdtempSync(join(tmpdir(), "tarve-txiki-gzip-"));
+    try {
+      const data = sample();
+      for (const runtime of [...node ? [[node]] : [], [process.execPath, "--no-install"]]) {
+        const { output, stderr } = await gzipUnder(runtime, directory, data);
+        expect(stderr).toContain("libdeflate-wasm did not load");
+        expect(same(gunzipSync(output!), data)).toBe(true);
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }));
+
+  test("embeds node:zlib's level 9, says so and caches nothing when libdeflate's gzip does not decompress to the file", () => isolated(async entries => {
+    const data = sample();
+    // A libdeflate-wasm whose gzip is cut short, or of other bytes.
+    const broken = { truncated: "zlib.gzipSync(data).subarray(0, 20)", other: "zlib.gzipSync(Buffer.concat([data, Buffer.of(0)]))" };
+    for (const [kind, gzip] of Object.entries(broken)) {
+      const directory = mkdtempSync(join(tmpdir(), "tarve-txiki-gzip-"));
+      try {
+        const module = join(directory, "node_modules", "libdeflate-wasm");
+        mkdirSync(module, { recursive: true });
+        writeFileSync(join(module, "package.json"), JSON.stringify({ name: "libdeflate-wasm", version: "0.0.0-broken", main: "index.js" }));
+        writeFileSync(join(module, "libdeflate.wasm"), "");
+        writeFileSync(join(module, "index.js"), `const zlib = require("node:zlib");\nexports.initSync = () => {};\nexports.gzip = data => ${gzip};\n`);
+        for (const runtime of [...node ? [[node]] : [], [process.execPath, "--no-install"]]) {
+          for (const call of ["embeddedGzip", "cachedEmbeddedGzip"] as const) {
+            const { output, stderr } = await gzipUnder(runtime, directory, data, call);
+            expect({ kind, call, stderr }).toEqual({ kind, call, stderr: "Tarve: libdeflate's gzip of tarve_native.dll does not decompress to it; embedding gzip level 9 instead.\n" });
+            expect({ kind, call, same: same(gunzipSync(output!), data) }).toEqual({ kind, call, same: true });
+          }
+        }
+        expect(entries()).toEqual([]);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  }));
+
+  test("keeps the library's gzip between builds, and compresses again instead of embedding a partial or corrupt entry", () => isolated(entries => {
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const data = sample();
+      const first = cachedEmbeddedGzip(data, "tarve_native.dll");
+      expect(same(first, embeddedGzip(data))).toBe(true);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(String(log.mock.calls[0]![0])).toContain("the first build with this library takes a few seconds");
+      const [entry, ...others] = entries();
+      expect({ entry: entry?.endsWith(".gz"), others }).toEqual({ entry: true, others: [] });
+      expect(same(cachedEmbeddedGzip(data, "tarve_native.dll"), first)).toBe(true);
+      expect(log).toHaveBeenCalledTimes(1);
+
+      const flipped = Uint8Array.from(first);
+      flipped[flipped.length >> 1] ^= 0xff;
+      const broken = { partial: first.subarray(0, first.length >> 1), corrupt: flipped, other: embeddedGzip(sample("other ")), empty: new Uint8Array() };
+      for (const [kind, bytes] of Object.entries(broken)) {
+        writeFileSync(entry!, bytes);
+        expect({ kind, same: same(cachedEmbeddedGzip(data, "tarve_native.dll"), first) }).toEqual({ kind, same: true });
+        expect({ kind, entry: same(readFileSync(entry!), first) }).toEqual({ kind, entry: true });
+      }
+      expect(log).toHaveBeenCalledTimes(1 + Object.keys(broken).length);
+      expect(entries()).toEqual([entry!]);
+    } finally {
+      log.mockRestore();
+    }
+  }));
+
+  test("drops the cache entries no build used for 30 days when it writes a new one", () => isolated(entries => {
+    const log = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const entryOf = (data: Uint8Array) => entries().find(entry => entry.endsWith(`${createHash("sha256").update(data).digest("hex")}.gz`))!;
+      const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000);
+      const [used, unused, next] = [sample("used "), sample("unused "), sample("next ")];
+      cachedEmbeddedGzip(used, "tarve_native.dll");
+      cachedEmbeddedGzip(unused, "tarve_native.dll");
+      const directory = dirname(entryOf(used));
+      const olderEncoder = join(dirname(directory), "libdeflate-wasm-0.9.0-level-12");
+      const files = { used: entryOf(used), unused: entryOf(unused), interrupted: join(directory, "interrupted.gz.tmp"), stale: join(olderEncoder, "stale.gz"), recent: join(olderEncoder, "recent.gz") };
+      mkdirSync(olderEncoder);
+      for (const path of [files.interrupted, files.stale, files.recent]) writeFileSync(path, "");
+      for (const path of [files.used, files.unused, files.interrupted, files.stale]) utimesSync(path, daysAgo(31), daysAgo(31));
+      utimesSync(files.recent, daysAgo(29), daysAgo(29));
+
+      // Reusing an entry marks it used and writes nothing, so it drops nothing.
+      cachedEmbeddedGzip(used, "tarve_native.dll");
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(entries().length).toBe(5);
+
+      cachedEmbeddedGzip(next, "tarve_native.dll");
+      expect(entries().sort()).toEqual([files.used, files.recent, entryOf(next)].sort());
+    } finally {
+      log.mockRestore();
+    }
+  }));
+
+  test("TARVE_TXIKI_FAST_GZIP=1 embeds node:zlib's level 9 and leaves the cache alone", () => isolated(entries => {
+    process.env.TARVE_TXIKI_FAST_GZIP = "1";
+    const data = sample();
+    expect(same(cachedEmbeddedGzip(data, "tarve_native.dll"), gzipSync(data, { level: 9 }))).toBe(true);
+    expect(same(embeddedGzip(data), gzipSync(data, { level: 9 }))).toBe(true);
+    expect(entries()).toEqual([]);
+  }));
 });
 
 describe("txiki.js build guard", () => {
@@ -332,15 +498,18 @@ test.skipIf(!txiki || !hasNative)("txiki.js, built from @tarve/core as npm ships
       ].join("\n"),
     };
     const exits: Record<string, number | string> = {};
-    for (const [name, source] of Object.entries(apps)) {
-      writeFileSync(join(directory, `${name}.ts`), source);
-      const outfile = await build({ entrypoint: join(directory, `${name}.ts`), runtime: "txiki", outfile: join(directory, `${name}${targetConfig(hostBuildTarget()!).executableSuffix}`), nativeLibrary: nativePath() });
-      const child = Bun.spawn([outfile], { stdout: "ignore", stderr: "inherit" });
-      const timer = setTimeout(() => child.kill(), 60_000);
-      const code = await child.exited;
-      clearTimeout(timer);
-      exits[name] = child.signalCode ? `still running after 60 s (${child.signalCode})` : code;
-    }
+    // The first build compresses the library, the second takes it from the cache.
+    await isolated(async () => {
+      for (const [name, source] of Object.entries(apps)) {
+        writeFileSync(join(directory, `${name}.ts`), source);
+        const outfile = await build({ entrypoint: join(directory, `${name}.ts`), runtime: "txiki", outfile: join(directory, `${name}${targetConfig(hostBuildTarget()!).executableSuffix}`), nativeLibrary: nativePath() });
+        const child = Bun.spawn([outfile], { stdout: "ignore", stderr: "inherit" });
+        const timer = setTimeout(() => child.kill(), 60_000);
+        const code = await child.exited;
+        clearTimeout(timer);
+        exits[name] = child.signalCode ? `still running after 60 s (${child.signalCode})` : code;
+      }
+    });
     expect(exits).toEqual({ entry: 0, closes: 0 });
   } finally {
     rmSync(directory, { recursive: true, force: true });

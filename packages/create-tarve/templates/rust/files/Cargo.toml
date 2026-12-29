@@ -38,6 +38,10 @@ debug = "line-tables-only"
 lto = "fat"
 codegen-units = 1
 strip = true
+# About 4 MB smaller without unwinding, but then any panic ends the app at once: <ErrorBoundary>,
+# on_error and the runtime's guards (an image decoder or the 3D engine panicking) catch none.
+# Debug builds, tarve dev and cargo test keep unwinding. Tarve's README, Rust runtime, has the list.
+# panic = "abort"
 
 # TARVE_NATIVE_PROFILE=release-dev tarve build: thin LTO, a faster optimized build (for local runs).
 [profile.release-dev]

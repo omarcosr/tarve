@@ -1011,7 +1011,7 @@ fn type_ahead<T: ListItem>(
         return;
     };
     reveal(index);
-    crate::app::send(Command::Focus { id, prevent_scroll: false });
+    crate::app::send_own(Command::Focus { id, prevent_scroll: false });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

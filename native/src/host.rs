@@ -40,6 +40,20 @@ pub use crate::protocol::text_client::{
     ClientKeys, ClientLine, ClientRect, ClientSelection, TextClient,
 };
 pub use crate::protocol::text_hints::{AutoCapitalize, EnterKeyHint, InputMode, TextHints};
+/// Fill the slots of the operating-system services (native/src/runtime/services.rs): an app links
+/// a service only once it fills its slot. Tarve's API fills the one a call asks for as it sends
+/// its command, and `tarve::send` all of them (`install_services`); a service command sent through
+/// `Host::send` without its slot filled fails with an error naming the installer.
+pub use crate::runtime::services::{
+    install_all as install_services, install_app_bar, install_authenticate, install_clipboard,
+    install_device, install_drag_out, install_file_dialog, install_files, install_global_hotkeys,
+    install_jump_list, install_location, install_notifications, install_secure_store,
+    install_share, install_start_at_login, install_system_media, install_system_state,
+    install_taskbar, install_tray,
+};
+/// A node's SVG (`NodeExtra::svg`), which fills the SVG slot (usvg's parser, resvg, tiny-skia) as
+/// it is made; image values fill it too, as an image may be an SVG.
+pub use crate::svg::{SvgSource, installed as svg_installed};
 /// A node's `scene3d` (`NodeExtra::scene3d`): `<scene>` settings and entity properties.
 #[cfg(feature = "scene3d-props")]
 pub mod scene3d {

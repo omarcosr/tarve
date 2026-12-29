@@ -77,6 +77,7 @@ fn file_dialog<T: Send + 'static>(
     options: FileDialogOptions,
     pick: fn(Vec<String>) -> T,
 ) -> Result<Request<T>, Error> {
+    host::install_file_dialog();
     validate(&options)?;
     Ok(app.request(
         move |request_id| {
@@ -132,6 +133,7 @@ pub(crate) fn permissions(
     action: &'static str,
     names: Vec<String>,
 ) -> Request<BTreeMap<String, PermissionState>> {
+    host::install_device();
     if names.is_empty() {
         return Request::done(Ok(BTreeMap::new()));
     }
@@ -153,6 +155,7 @@ fn permissions_request(
     action: &'static str,
     names: &[String],
 ) -> Result<Request<BTreeMap<String, PermissionState>>, Error> {
+    host::install_device();
     check_names(names)?;
     if names.is_empty() {
         return Ok(Request::done(Ok(BTreeMap::new())));
@@ -194,6 +197,7 @@ methods! { METHODS;
     /// Android: signs in at `url` in the system's browser view; the cookies wanted of `cookie_url`
     /// once they are set (`None`: none was).
     pub fn web_sign_in(&self, options: WebSignInOptions) -> Result<Request<Option<String>>, Error> {
+        host::install_device();
         if !options.url.starts_with("https://") || !options.cookie_url.starts_with("https://") || options.cookies.is_empty() {
             return super::invalid("web_sign_in needs https url and cookie_url and at least one cookie name");
         }

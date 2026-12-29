@@ -1098,6 +1098,7 @@ methods! { METHODS;
 
     /// Drags `data` out of node `id` to other apps (while the button is held); how it ended.
     pub fn start_drag(&self, id: &str, data: DragOutData, options: DragOutOptions) -> Result<Request<DragOutResult>, Error> {
+        tarve_native::host::install_drag_out();
         let id = id_of(id, "start_drag")?;
         if data.text.is_none() && data.urls.is_empty() && data.paths.is_empty() && data.image.is_none() {
             return super::invalid("start_drag needs text, urls, paths or an image");

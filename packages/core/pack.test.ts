@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPack, hostPackConfig } from "./pack-build";
 import { encodePack, importPackContentKey, importPackPublicKey, inspectPack, openPack, packCompatible, readPackFile, validatePackHeader, type PackHeader, type PackSource } from "./src/pack";
-import { bootPack, packFile, packMarker, type PackHostConfig } from "./src/pack-host";
+import { bootPack, packFile, packMarker, packMismatch, type PackHostConfig } from "./src/pack-host";
 import { checkForUpdate, downloadUpdate, installUpdate, updatePlatform } from "./src/updates";
 import { generateUpdateKeys, release } from "./updates-build";
 
@@ -166,10 +166,10 @@ test("tarve pack bundles an app for an executable built with --packs, and the up
   const keyFile = join(root, "update.key");
   writeFileSync(keyFile, keys.privateKey);
   const options = { entrypoint: join(app, "app.ts"), name: "Packed", runtime: "bun" as const, nativeFeatures: "net", updateKey: keyFile };
-  const host = await hostPackConfig({ ...options, version: "1.0.0" }, "bun", ["net", "media"]);
+  const host = await hostPackConfig({ ...options, version: "1.0.0" }, "bun", ["net", "media", "images", "svg"]);
   const built = await buildPack({ ...options, version: "1.0.1", outfile: join(root, "out", "Packed.tarve") });
   const bytes = new Uint8Array(readFileSync(built));
-  expect(inspectPack(reader(bytes), bytes.length).header.requires).toEqual({ compat: host.compat, features: ["net"] });
+  expect(inspectPack(reader(bytes), bytes.length).header.requires).toEqual({ compat: host.compat, features: ["net", "images", "svg"] });
   expect(Buffer.from(bytes).includes(Buffer.from("__packRuns"))).toBe(false);
 
   const dir = directory();
@@ -200,6 +200,25 @@ test("tarve pack bundles an app for an executable built with --packs, and the up
   rmSync(packMarker(dir, "1.0.1", "bad"));
   expect(await checkForUpdate({ url: "https://example.test/latest.json", publicKey: keys.publicKey, currentVersion: "1.0.0", name: "Packed", fetch })).toBeNull();
   expect(createHash("sha256").update(bytes).digest("hex")).toBe(update!.sha256);
+}, 60_000);
+
+test("a pack that shows an image needs an executable whose library has the image decoders and SVG", async () => {
+  const app = join(root, "pictures");
+  mkdirSync(app, { recursive: true });
+  writeFileSync(join(app, "app.ts"), `import { Image } from "@tarve/core";\n(globalThis as any).__packImage = Image;`);
+  const keyFile = join(root, "update.key");
+  writeFileSync(keyFile, keys.privateKey);
+  const options = { entrypoint: join(app, "app.ts"), name: "Pictures", runtime: "bun" as const, nativeFeatures: "auto", updateKey: keyFile };
+  const built = await buildPack({ ...options, version: "1.0.1", outfile: join(root, "out", "Pictures.tarve") });
+  const bytes = new Uint8Array(readFileSync(built));
+  const { header } = inspectPack(reader(bytes), bytes.length);
+  expect(header.requires.features).toEqual(expect.arrayContaining(["images", "svg"]));
+  // The executable of an app that showed none, its library built without them, takes the whole executable instead.
+  const without = await hostPackConfig({ ...options, version: "1.0.0" }, "bun", []);
+  expect(packMismatch(header, without)).toBe("it needs a newer executable (another Tarve version, native features or plugin libraries)");
+  expect(packMismatch(header, await hostPackConfig({ ...options, version: "1.0.0" }, "bun", ["images", "svg"]))).toBeUndefined();
+  // The full library (no trimmed features) has them.
+  expect((await hostPackConfig({ ...options, version: "1.0.0" }, "bun", undefined)).features).toEqual(expect.arrayContaining(["images", "svg"]));
 }, 60_000);
 
 async function exitingBoot(code: number): Promise<string> {

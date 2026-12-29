@@ -46,7 +46,7 @@ fn svg_image(id: &str, source: &str) -> Node {
 
 fn inline_svg(id: &str, source: &str) -> Node {
     let mut svg = node(id, "svg", json!({"width":40,"height":20}), vec![]);
-    svg.extra_mut().svg = source.to_string();
+    svg.extra_mut().svg = crate::svg::SvgSource::new(source);
     svg
 }
 

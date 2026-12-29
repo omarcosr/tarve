@@ -14,7 +14,7 @@ crate-type = ["rlib"]
 workspace = true
 
 [features]
-default = ["mimalloc", "fxhash", "vello-gpu", "syntax", "markdown", "net", "media", "scene3d", "android-js"]
+default = ["mimalloc", "fxhash", "vello-gpu", "syntax", "markdown", "net", "media", "scene3d", "android-js", "images", "svg"]
 # Optional subsystems. `tarve build` compiles only the ones an app uses
 # (packages/core/native-features.ts); `tarve run` and the prebuilt library carry all of them.
 # Vello over wgpu (DX12/Vulkan/Metal). Windows renders on D3D11 without it.
@@ -38,6 +38,13 @@ scene3d = ["scene3d-props", "vello-gpu", "dep:bevy", "dep:wgpu"]
 # Internal, not an app feature (`tarve build` never names it): a node's `scene3d` read into its
 # types. `scene3d` renders them; tarve's `testing` reads them without Bevy.
 scene3d-props = []
+# What a TS or Go app's host fills as it starts (src/image_codecs.rs `install_host`): every image
+# format (decoders, encoders, animated frames) and the SVG renderer (usvg, resvg, tiny-skia). A
+# library built without one links none of it, and an image or SVG asked of it fails naming the
+# `--native-features` that builds it in. PNG and ICO icons decode without them. A Rust app links
+# both as it uses them, whatever these say.
+images = []
+svg = []
 mimalloc = ["dep:mimalloc"]
 fxhash = ["dep:rustc-hash"]
 # Prototype host (examples/qjs_host.rs): Tarve on an embedded QuickJS-ng, no Bun/Node/txiki.

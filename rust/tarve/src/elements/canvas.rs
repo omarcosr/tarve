@@ -130,7 +130,7 @@ pub fn canvas(props: ElementProps<CanvasEl>) -> Node {
                         }
                         canvas_rendered(window.as_deref(), &id, width, height, true);
                         match drawing {
-                            Ok(drawing) => crate::app::send(app.wrap(Command::CanvasDraw { id, drawing: Box::new(drawing) })),
+                            Ok(drawing) => crate::app::send_own(app.wrap(Command::CanvasDraw { id, drawing: Box::new(drawing) })),
                             Err(error) => crate::api::report(format!("canvas '{id}': {error}")),
                         }
                     });
